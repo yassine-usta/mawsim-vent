@@ -303,6 +303,24 @@ def served_fingerprint(base, read=read_json):
         return None
 
 
+STATIONS_WORKER = PREFIXE + "stations"  # relevés des stations : un Worker à part, publié par stations_publier.py, hors de ce site
+
+
+def add_stations(index, live, suffix, read=read_json):
+    """L'entrée "stations" de l'index : l'adresse du Worker des relevés des stations, que `stations.yml` renvoie toutes les
+    demi-heures sans toucher à l'index (une mise en ligne de l'index par ce passage-ci ne doit pas l'effacer). L'entrée est
+    écrite quand le Worker répond, et reprise de l'index en ligne quand il ne répond pas ce soir-là. Tant qu'il n'existe pas,
+    il n'y a pas d'entrée."""
+    base = base_url(STATIONS_WORKER, suffix)
+    try:
+        read(base + "latest.json")
+        entry = {"kind": "stations", "base": base, "latest": "latest.json", "source": "Source : Deutscher Wetterdienst", "kept": True}
+    except Exception:
+        entry = get_entry(live, "stations")
+    if entry:
+        index.setdefault("layers", {})["stations"] = entry
+
+
 def wrangler_command(folder):
     name = "wrangler.cmd" if os.name == "nt" else "wrangler"
     return [os.path.join(DOSSIER_OUTILS, "node_modules", ".bin", name), "deploy", "--config", os.path.join(folder, "wrangler.json")]
@@ -402,6 +420,8 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     if live is None and not options.sans_envoi:
         live = fetch_live(suffix, read)
     carried = carry_kept(index, live)
+    if not options.sans_envoi:
+        add_stations(index, live, suffix, read)
     print_report(families, carried)
 
     if options.sans_envoi:
