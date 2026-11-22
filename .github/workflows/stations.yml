@@ -1,0 +1,101 @@
+# Relevés des stations de la carte de Mawsim : lit les SYNOP du monde sur les données ouvertes du service météo
+# allemand (DWD), les décode, garde 24 heures par station et publie le résultat sur le Worker `mawsim-stations` de
+# Cloudflare. Léger (une douzaine de petits fichiers lus, un seul Worker renvoyé) et fréquent : aucun lien avec
+# les calculs d'ICON de vent.yml. Il ne peut pas vivre sur GitHub Pages, où chaque mise en ligne remplace tout le
+# site : publier les relevés toutes les demi-heures obligerait à renvoyer à chaque fois les tuiles (voir
+# stations_publier.py).
+#
+# Ce qui arrive du DWD pour l'heure H : 2 minutes à 40 minutes après H (médiane 17 minutes, 9 relevés sur 10 en 40
+# minutes, d'après le passage d'essai du 22 novembre 2026), un fichier toutes les 5 minutes. Deux passages par heure,
+# à :22 et :52, donc : le premier voit la moitié de l'heure H, le second presque tout, et chaque passage complète les
+# relevés du précédent (la fusion est sans danger si un relevé revient).
+#
+# L'état (tout ce qui a été décodé sur 24 heures, 1 Mo environ) passe d'un passage au suivant par le cache d'Actions,
+# une clé par passage ; sans cache (premier passage, cache perdu, ou état de plus de 22 heures), le passage relit les
+# 24 heures du DWD (500 fichiers, 23 Mo) : quelques minutes de plus.
+name: Stations
+
+on:
+  schedule:
+    - cron: "22,52 * * * *"
+  workflow_dispatch:
+    inputs:
+      repartir:
+        description: Relire les 24 heures du DWD sans reprendre l'état gardé
+        type: boolean
+        default: false
+
+# actions: write seulement pour garder la tâche planifiée en vie (GitHub la coupe après 60 jours sans activité).
+permissions:
+  contents: read
+  actions: write
+
+# Un seul passage à la fois ; celui qui tourne va à son terme (le suivant reprend l'état qu'il aura laissé).
+concurrency:
+  group: stations
+  cancel-in-progress: false
+
+jobs:
+  stations:
+    # Comme publier-cloudflare de vent.yml : tant que Cloudflare n'est pas allumé, rien à publier.
+    if: vars.CLOUDFLARE_ACTIF == 'oui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Garder la tâche en vie
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/stations.yml/enable" || true
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-stations.txt
+
+      - name: Installer le décodeur BUFR
+        run: pip install --quiet -r requirements-stations.txt
+
+      # Le dernier état gardé, quel qu'il soit : la clé change à chaque passage, restore-keys prend le plus récent.
+      - uses: actions/cache/restore@v6
+        id: etat-avant
+        if: inputs.repartir != true
+        with:
+          path: stations-etat
+          key: stations-etat-absente
+          restore-keys: stations-etat-
+
+      - name: Décoder les relevés du DWD
+        env:
+          REPARTIR: ${{ inputs.repartir }}
+        run: |
+          set --
+          if [ "$REPARTIR" = "true" ]; then set -- --repartir; fi
+          python stations.py stations-site --etat stations-etat "$@"
+
+      # L'état est gardé avant la publication : si Cloudflare tombe, le travail de décodage n'est pas perdu.
+      - uses: actions/cache/save@v6
+        with:
+          path: stations-etat
+          key: stations-etat-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      # wrangler et toutes ses dépendances, figés par cloudflare/package-lock.json (jamais de npx sans verrou).
+      - name: Installer wrangler
+        run: npm ci --prefix cloudflare --no-audit --no-fund
+
+      - name: Publier sur Cloudflare
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          python stations_publier.py stations-site --dossier cloudflare-envoi-stations
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}

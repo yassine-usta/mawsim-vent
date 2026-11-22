@@ -1,0 +1,5 @@
+# Dépendances du passage des stations (stations.yml) : le décodeur BUFR de l'ECMWF (ecCodes, Apache 2.0).
+# Sous Windows la roue embarque la bibliothèque ; ailleurs elle vient de la roue eccodeslib (manylinux, cp312 et cp313).
+eccodes==2.50.1
+eccodeslib==2.50.0.34; platform_system != "Windows"
+numpy>=2.0
