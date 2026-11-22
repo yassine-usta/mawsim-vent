@@ -212,6 +212,61 @@ le reste sont publiés quand même, sans la famille `f/` (l'application retombe 
 
 Essai, un jour : `python feu.py sortie --days 1`. Essais sans réseau : `python -m pytest` (ou `python -m unittest test_feu`).
 
+## Les stations (SYNOP du service météo allemand)
+
+Un passage à part, qui n'a rien à voir avec les calculs d'ICON : il publie les relevés mesurés des stations du monde pour
+les bulles de la carte et la feuille de 24 heures. Il tourne dans son propre workflow, `.github/workflows/stations.yml`, à
+:22 et :52 de chaque heure, et ne publie que le Worker `mawsim-stations` de Cloudflare.
+
+**Source.** Le dossier de données ouvertes du Deutscher Wetterdienst (DWD), sans inscription :
+`https://opendata.dwd.de/weather/weather_reports/synoptic/international/` (le sous-dossier `germany/`, qui ne couvre que
+l'Allemagne, n'est pas lu). Il garde 24 heures en fichiers écrits toutes les cinq minutes, de deux sortes :
+
+- `Z__C_EDZW_AAAAMMJJhhmmss_bda01,synop_bufr_..._MW_NNN.bin` : des messages BUFR (le monde, avec le nom et la position
+  des stations) ;
+- `gda01-synop-AAAAMMJJhhmm.txt` : des bulletins SYNOP en clair (`AAXX`). **Ce sont les seuls à porter la Tunisie**, le Maroc,
+  l'Algérie, la Libye et quelques autres pays, qui n'envoient pas de BUFR au DWD.
+
+Un message pour l'heure H arrive de 2 à 100 minutes après H (médiane 17 minutes, 9 sur 10 en moins de 40 minutes ; les
+stations de l'INM tunisien arrivent ensemble, 18 minutes après l'heure ; elles ne relèvent que toutes les trois heures).
+
+**Modules.** `synop_dwd.py` (liste du dossier, téléchargement ménagé : un fichier à la fois, 0,25 s de pause, cache ; seuls
+les fichiers apparus depuis le passage d'avant sont lus), `synop_bufr.py` (BUFR par ecCodes, `pip install eccodes`, licence
+Apache 2.0 ; découpe des messages par leur longueur et leur "7777", pour qu'un message abîmé ne retienne pas les autres),
+`synop_tac.py` (bulletins en clair), `stations_catalogue.py` et `catalogue-stations.json` (nom et position des stations
+dont le relevé n'arrive qu'en clair : NOAA ISD, plus le réseau de l'INM ; se refait à la main par
+`python stations_catalogue.py isd-history.csv catalogue-stations.json`), `stations.py` (fusion, état, fichiers écrits),
+`stations_publier.py` (le Worker). Les dépendances sont dans `requirements-stations.txt`, à part de `requirements.txt` pour
+ne pas alourdir le passage des tuiles.
+
+**Fusion.** Un même relevé (station, heure) peut arriver en BUFR et en clair, et plusieurs fois : on le fusionne valeur par
+valeur, le BUFR l'emportant sur le clair. Accord des deux décodeurs sur 7 732 relevés lus des deux façons le 22 novembre
+2026 (9 h à 18 h UTC) : nébulosité 100 %, temps présent 99,9 %, vent 99 %, température, point de rosée et pression 98 %,
+direction 97 %, visibilité 93 %, rafale 90 %, à une tolérance de 0,15 °C, 0,15 hPa, 0,6 m/s ou 5 degrés. Les écarts de
+température et de pression viennent surtout de stations australiennes (94xxx, 95xxx), ceux de visibilité de la Corée (47xxx) et
+de l'Arménie (37xxx) où les deux messages ne disent pas la même chose.
+
+**Fichiers écrits** (`couloirs/format-stations-a5.md` en donne le détail pour l'app) :
+
+- `latest.json` : date, nombre de stations, liste des cases, gabarits des chemins, mention de source ;
+- `dernier/N35E005.json` : les stations d'une case de 5 degrés (coin sud-ouest à 35 N et 5 E), avec leur position, leur nom
+  et leur dernier relevé ;
+- `serie/60715.json` : les relevés des 24 dernières heures d'une station, en colonnes.
+
+**L'état** (tout ce qui a été décodé sur 24 heures, environ 1,5 Mo) passe d'un passage au suivant par le cache d'Actions
+(`stations-etat/`, clé `stations-etat-<passage>`, le plus récent est repris). Sans état, ou avec un état de plus de 22
+heures, le passage relit les 24 heures du DWD (500 fichiers, 23 Mo). `python stations.py SORTIE --etat ETAT --cache CACHE`,
+et pour les essais `--maintenant`, `--depuis`, `--jusqua`, `--limit`.
+
+**Cloudflare.** Un seul Worker à fichiers statiques, `mawsim-stations` (`python stations_publier.py SORTIE`), de même
+nature que ceux des tuiles. L'index n'est pas renvoyé par ce passage : `publier.py` (fonction `add_stations`) écrit
+l'entrée `layers.stations` (`kind`, `base`, `latest`, `source`, `kept`) quand le Worker répond, et la reprend de l'index en
+ligne sinon. Une app installée qui lit `layers` y trouve une famille sans `path` et sans `times`, qu'elle ignore.
+
+**Pourquoi pas sur GitHub Pages.** Chaque mise en ligne de Pages remplace tout le site. Publier les relevés toutes les demi-heures y
+obligerait à renvoyer à chaque fois les 800 Mo de tuiles, ou à les effacer ; et GitHub limite les mises en ligne de Pages à
+une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `mawsim-stations` ne touche à aucun autre.
+
 ## Publication
 
 `prepare.py` ne publie rien : il écrit le site dans un dossier. `publier.py` le vérifie (index lisible, champs de la
@@ -342,6 +397,14 @@ l'atelier ne modifie pas ce que lit l'application.
 
 Données météo : [Open-Meteo](https://open-meteo.com) (CC BY 4.0), modèle ICON du Deutscher Wetterdienst.
 Open-Meteo ne garantit ni l'exactitude ni la continuité de ces fichiers.
+
+Relevés des stations : "Source : Deutscher Wetterdienst". Le DWD publie ses données ouvertes sous licence Creative Commons
+BY 4.0 (conditions d'utilisation : https://www.dwd.de/EN/service/legal_notice/legal_notice_node.html ; règles de mention de la
+source : https://www.dwd.de/EN/service/legal_notice/templates_dwd_as_source.html). Pour des données modifiées, il demande
+"Based on data from Deutscher Wetterdienst", suivi de la nature de la modification ; `latest.json` porte les deux mentions
+(`source` et `source_note`). Les relevés eux-mêmes viennent des services météorologiques nationaux et sont échangés par la
+Veille météorologique mondiale ; les noms et positions du catalogue viennent de NOAA NCEI (ISD, domaine public) et, pour
+la Tunisie, de l'INM.
 
 Danger de feu : "Contient des informations modifiées du service Copernicus de gestion des urgences (2026).
 Indice forêt-météo d'ECMWF." L'année est celle des données ; `index.json` porte la même mention dans

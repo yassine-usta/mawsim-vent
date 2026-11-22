@@ -311,3 +311,30 @@ def test_the_bulletin_reader_ignores_the_transmission_lines_and_reads_every_bull
     assert [entete[:2] for entete, _ in found] == [("SMTS01", "DTTA"), ("SMSQ01", "LZIB"), ("SMMZ01", "FQMA"), ("SMML01", "LMMM"),
                                                   ("SMAA17", "LFVW"), ("SIBZ36", "SBBR")]
     assert all("\x01" not in body and "0000" not in body.split("\n")[0] for _, body in found)
+
+
+def test_traces_of_rain_are_published_as_minus_one_tenth_by_both_decoders():
+    base = {"year": 2026, "month": 11, "day": 22, "hour": 12, "blockNumber": 7, "stationNumber": 1, "airTemperature": 280.0}
+    bufr = synop_bufr._assembler(dict(base), [], [(60, -0.1), (180, 0.4)])
+    assert bufr["pr"] == -0.1 and bufr["prp"] == 1  # le cumul le plus court : traces
+    clair = synop_tac.decode_text("AAXX 22124\n60715 12560 22718 10281 20074 30153 40166 69905=\n", RECEPTION)[0][0]
+    assert clair["pr"] == -0.1 and clair["prp"] == 1  # 6 990 5 : traces en une heure
+    clair = synop_tac.decode_text("AAXX 22124\n60715 12560 22718 10281 20074 30153 40166 69937=\n", RECEPTION)[0][0]
+    assert clair["pr"] == 0.3 and clair["prp"] == 3  # 6 993 7 : 0,3 mm en trois heures
+
+
+def test_present_weather_is_published_as_a_ww_code_whatever_the_station_kind():
+    assert [synop_bufr._present(v) for v in (None, 0, 61, 99, 100, 101, 130, 149, 150, 163, 199, 200, 508, 509)] == \
+        [None, 0, 61, 99, 0, None, None, None, 50, 63, 99, None, None, None]
+
+
+def test_values_that_cannot_exist_are_dropped_by_both_decoders():
+    # Trois erreurs de la source relevées le 22 novembre 2026 : vent de 97 m/s, cumul de 604 mm en 12 h, variation de pression de -30 hPa en 3 h.
+    base = {"year": 2026, "month": 11, "day": 22, "hour": 12, "blockNumber": 7, "stationNumber": 1, "airTemperature": 280.0}
+    r = synop_bufr._assembler({**base, "windSpeed": 97.0, "windDirection": 290, "3HourPressureChange": -3000.0}, [], [(720, 604.0)])
+    assert r["ws"] is None and r["wd"] is None and r["pr"] is None and r["dp3"] is None
+    assert r["ecarts"] == {"ws": 1, "dp3": 1, "pr": 1}
+    clair = synop_tac.decode_text("AAXX 22124\n60715 12560 22918 10281 20074 30153 40166 58300 66042=\n", RECEPTION)[0][0]
+    assert clair["dp3"] is None and clair["slp"] == 1016.6  # 58300 : -30,0 hPa
+    clair = synop_tac.decode_text("AAXX 22121\n60715 12560 22997 10281=\n", RECEPTION)[0][0]
+    assert clair["ws"] is None and clair["wd"] is None and clair["t"] == 28.1  # 97 m/s : le vent est écarté, le reste est gardé

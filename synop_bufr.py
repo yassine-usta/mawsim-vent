@@ -46,12 +46,13 @@ BORNES = {
     "rh": (0.0, 100.0),
     "slp": (870.0, 1090.0),
     "sp": (100.0, 1100.0),
-    "ws": (0.0, 120.0),
+    "ws": (0.0, 80.0),  # un vent moyen de plus de 80 m/s n'existe pas (un message du 22 novembre 2026 donnait 97 m/s)
     "wd": (0.0, 360.0),
     "wg": (0.0, 150.0),
     "cc": (0, 9),
     "vis": (0.0, 200000.0),
-    "pr": (0.0, 1000.0),
+    "pr": (-0.1, 500.0),  # -0,1 : traces ; un cumul de 604 mm en 12 h (Antarctique, 22 novembre 2026) est une erreur de la source
+    "dp3": (-25.0, 25.0),  # variation de pression sur trois heures : -30 hPa dans un message du 22 novembre 2026
 }
 # Durée (heures) des cumuls de pluie gardés, du plus court au plus long : le relevé garde le plus court qui existe.
 DUREES_PLUIE = (1, 3, 6, 12, 24)
@@ -303,7 +304,7 @@ def _assembler(premier, rafales, pluies):
         if found:
             rain = (hours, found[0])
             break
-    precip = None if rain is None else max(rain[1], 0.0)  # -0,1 : traces (le champ "trace" le dit)
+    precip = None if rain is None else (-0.1 if rain[1] < 0 else rain[1])  # -0,1 : traces (le message écrit déjà -0,1)
     record = {
         "id": identifiant,
         "name": premier.get("stationOrSiteName"),
@@ -316,7 +317,7 @@ def _assembler(premier, rafales, pluies):
         "rh": _arrondi(_bornee("rh", premier.get("relativeHumidity"), ecarts), 0),
         "slp": _arrondi(_bornee("slp", hpa("pressureReducedToMeanSeaLevel"), ecarts)),
         "sp": _arrondi(_bornee("sp", hpa("nonCoordinatePressure"), ecarts)),
-        "dp3": _arrondi(hpa("3HourPressureChange")),
+        "dp3": _arrondi(_bornee("dp3", hpa("3HourPressureChange"), ecarts)),
         "ws": _arrondi(wind_speed),
         "wd": None if wind_dir is None else int(wind_dir),
         "wg": _arrondi(_bornee("wg", gust[1], ecarts)) if gust else None,
@@ -326,19 +327,29 @@ def _assembler(premier, rafales, pluies):
         "ww": _present(premier.get("presentWeather")),
         "pr": None if precip is None else _arrondi(_bornee("pr", precip, ecarts)),
         "prp": None if rain is None else rain[0],
-        "trace": bool(rain and rain[1] < 0),
         "ecarts": ecarts,
     }
     return record
 
 
 def _present(value):
-    """Temps présent (table 020003) : 0 à 99 (ww), 100 à 199 (stations automatiques) ; 508 et 509 veulent dire "pas de
-    phénomène" et "pas d'observation"."""
+    """Temps présent en code ww de l'OMM (0 à 99), le seul que publie l'atelier.
+
+    La table 020003 écrit 0 à 99 pour une station avec observateur (le code ww), et 100 à 199 pour une station automatique
+    (100 plus le code wawa de la table 4680, qui n'est pas le même que ww en dessous de 50). On garde 100 (aucun phénomène :
+    ww 0) et 150 à 199 (bruine, pluie, neige, averses, orage : les mêmes sens que ww 50 à 99) ; les autres codes automatiques
+    (brume, brouillard, précipitation sans précision, phénomènes de l'heure passée) ne sont pas traduits. 508 et 509 veulent
+    dire "pas de phénomène" et "pas d'observation" : pas de temps présent."""
     if value is None:
         return None
     value = int(value)
-    return value if 0 <= value <= 199 else None
+    if 0 <= value <= 99:
+        return value
+    if value == 100:
+        return 0
+    if 150 <= value <= 199:
+        return value - 100
+    return None
 
 
 def decode_message(raw):
@@ -363,11 +374,10 @@ def decode_message(raw):
 
 
 def decode_file(data):
-    """(relevés, bilan) d'un fichier du DWD. Le bilan compte : messages, lus, illisibles, ecartes (suites BUFR qui n'en sont
-    pas), hors_terre (messages d'une autre catégorie), valeurs_ecartees."""
+    """(relevés, bilan) d'un fichier du DWD. Le bilan compte : messages, illisibles (ecCodes ne les lit pas), ecartes (suites "BUFR"
+    qui ne sont pas un message entier), valeurs_ecartees (hors des bornes physiques) et releves."""
     messages, ecartes = split_messages(data)
-    records, bilan = [], {"messages": len(messages), "illisibles": 0, "ecartes": ecartes, "sans_station": 0,
-                          "valeurs_ecartees": 0}
+    records, bilan = [], {"messages": len(messages), "illisibles": 0, "ecartes": ecartes, "valeurs_ecartees": 0}
     for raw, entete in messages:
         try:
             found = decode_message(raw)

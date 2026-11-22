@@ -28,7 +28,8 @@ DUREES_PLUIE = (1, 3, 6, 12, 24)
 ENTETE = re.compile(r"^([A-Z]{4}\d{2}) ([A-Z]{4}) (\d{6})(?: ([A-Z]{3}))?\s*$")
 LONGUEUR = re.compile(r"^\d{10}\s*$")
 BORNES = {"t": (-90.0, 60.0), "td": (-100.0, 50.0), "rh": (0.0, 100.0), "slp": (870.0, 1090.0), "sp": (100.0, 1100.0),
-          "ws": (0.0, 120.0), "wg": (0.0, 150.0), "pr": (0.0, 1000.0)}
+          "ws": (0.0, 80.0), "wg": (0.0, 150.0), "pr": (-0.1, 500.0),
+          "dp3": (-25.0, 25.0)}  # mêmes bornes que synop_bufr.py ; pr : -0,1 pour des traces
 # Groupes qui ouvrent une section ou en sautent une : la lecture de la section 1 s'arrête au premier.
 SECTIONS = ("222", "333", "444", "555")
 
@@ -98,19 +99,24 @@ def decode_report(tokens, day, hour, knots, ecarts):
     if tokens[1] == "NIL":
         return None
     groups = tokens[1:]
+    if re.fullmatch(r"\d{6}Z", groups[0]):
+        groups = groups[1:]  # date et heure "221200Z" écrites après l'indicatif par certains pays (Guatemala, Costa Rica...)
+    if len(groups) < 2:
+        return None
     # Section 1 : iRiXhVV, puis Nddff, puis les groupes numérotés 1 à 9 dans l'ordre.
     first, wind = groups[0], groups[1] if len(groups) > 1 else ""
     if not _groupe(first) or not _groupe(wind):
         return None
-    # iR vaut 0 à 4 et iX 1 à 7 (ou "/") : un groupe qui commence par 99 est une position (message de bouée ou de navire,
-    # BBXX), et toute autre valeur est un groupe abîmé. Dans les deux cas on ne devine pas.
-    if first[0] not in "01234/" or first[1] not in "1234567/":
+    # Un groupe qui commence par 99 est une position (message de bouée ou de navire, BBXX), pas iRiXhVV : pas de relevé. Les
+    # autres valeurs de iR et de iX hors table (3 0, 8 3, 8 2...) sont des usages nationaux (Inde, Russie, Arménie...) qui gardent
+    # la suite des groupes de l'OMM : on les lit, mais sans temps présent, que seul iX = 1 ou 4 garantit.
+    if first.startswith("99") or first[0] not in "0123456789/" or first[1] not in "0123456789/":
         return None
     ix = first[1]
     record = {"id": tokens[0], "name": None, "lat": None, "lon": None, "elev": None, "day": day, "hour": hour,
               "t": None, "td": None, "rh": None, "slp": None, "sp": None, "dp3": None, "ws": None, "wd": None,
               "wg": None, "wgp": None, "cc": None, "vis": visibilite(first[3:5]), "ww": None, "pr": None,
-              "prp": None, "trace": False, "ecarts": ecarts}
+              "prp": None, "ecarts": ecarts}
     cloud = wind[0]
     if cloud.isdigit() and int(cloud) <= 9:
         record["cc"] = int(cloud)
@@ -181,12 +187,14 @@ def decode_report(tokens, day, hour, knots, ecarts):
             choice = found[0]
             break
     if choice:  # _pluie écrit (heures, mm, traces)
-        record["prp"], record["pr"], record["trace"] = choice
-    for champ in ("t", "td", "rh", "slp", "sp", "ws", "wg", "pr"):
+        record["prp"], record["pr"] = choice[0], -0.1 if choice[2] else choice[1]  # -0,1 : traces, comme dans le BUFR
+    for champ in ("t", "td", "rh", "slp", "sp", "ws", "wg", "pr", "dp3"):
         value = _borne(champ, record[champ])
         if value is None and record[champ] is not None:
             ecarts[champ] = ecarts.get(champ, 0) + 1
         record[champ] = value
+    if record["ws"] is None:
+        record["wd"] = None  # une direction sans vitesse n'est pas gardée (même règle que synop_bufr.py)
     return record
 
 

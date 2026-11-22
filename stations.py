@@ -24,6 +24,7 @@ import gzip
 import json
 import math
 import os
+import shutil
 import sys
 import time
 
@@ -191,16 +192,37 @@ def sans_vide(dictionnaire):
     return {nom: valeur for nom, valeur in dictionnaire.items() if valeur is not None}
 
 
+ECART_CATALOGUE_KM = 5.0  # au-delà, la position du message et celle du catalogue ne sont pas la même station
+
+
+def distance_km(a, b):
+    """Distance approchée en kilomètres entre deux points {"lat", "lon"} (assez juste sous 100 km pour décider de 5 km)."""
+    return 111.2 * math.hypot(a["lat"] - b["lat"], (a["lon"] - b["lon"]) * math.cos(math.radians(a["lat"])))
+
+
+def rythme(serie):
+    """Les minutes entre les deux derniers relevés d'une station (son rythme : 60 pour un relevé horaire, 180 pour un relevé toutes
+    les trois heures), ou None si elle n'en a qu'un. Dit à l'app à partir de quand un relevé est vieux pour cette station."""
+    cles = sorted(serie)[-2:]
+    if len(cles) < 2:
+        return None
+    return int((heure_lue(cles[1]) - heure_lue(cles[0])).total_seconds() // 60)
+
+
 def ecrire_site(jeu, catalogue, sortie, maintenant):
     """Écrit `latest.json`, `dernier/` et `serie/` dans [sortie]. Rend le bilan : stations écrites, sans position, cases,
     relevés, poids."""
     generated = heure_texte(maintenant)
+    for ancien in ("dernier", "serie"):  # un site refait de zéro : pas de fichier d'une station disparue depuis le passage d'avant
+        shutil.rmtree(os.path.join(sortie, ancien), ignore_errors=True)
     cases, ecrites, sans_position, releves, poids = {}, 0, [], 0, 0
     for identifiant, serie in sorted(jeu.releves.items()):
         meta = jeu.stations.get(identifiant)
         connue = catalogue.get(identifiant)
         if meta is None and connue:
             meta = {"name": connue["name"], "lat": connue["lat"], "lon": connue["lon"], "elev": connue["elev"]}
+        elif meta is not None and connue and distance_km(meta, connue) > ECART_CATALOGUE_KM:
+            connue = None  # le numéro désigne une autre station dans le catalogue (numéro réattribué) : ni son nom ni son code OACI
         if meta is None:
             sans_position.append(identifiant)
             continue
@@ -215,7 +237,7 @@ def ecrire_site(jeu, catalogue, sortie, maintenant):
         dernier = serie[dernier_cle]
         entree = {"id": identifiant, "name": nom, "lat": round(meta["lat"], 4), "lon": round(meta["lon"], 4),
                   "elev": meta.get("elev") if meta.get("elev") is not None else (connue or {}).get("elev"),
-                  "icao": (connue or {}).get("icao"), "time": dernier_cle, "n": len(serie)}
+                  "icao": (connue or {}).get("icao"), "time": dernier_cle, "n": len(serie), "step": rythme(serie)}
         entree.update(sans_vide({champ: dernier.get(champ) for champ, _ in CHAMPS}))
         if dernier.get("pr") is None:
             # La pluie n'est écrite qu'aux heures de synthèse (cumul de 3 ou de 6 heures) : un relevé horaire plus récent n'en

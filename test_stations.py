@@ -274,6 +274,7 @@ def test_a_station_entry_has_its_position_name_last_report_and_the_raw_text_of_a
     tunis = next(s for s in cellule["stations"] if s["id"] == "60715")
     assert tunis["name"] == "Tunis-Carthage" and tunis["lat"] == 36.851 and tunis["lon"] == 10.227 and tunis["elev"] == 7
     assert tunis["icao"] == "DTTA" and tunis["time"] == "2026-11-22T12:00Z" and tunis["n"] == 1 and tunis["src"] == "c"
+    assert "step" not in tunis  # un seul relevé : pas de rythme connu
     assert tunis["t"] == 28.1 and tunis["slp"] == 1016.6 and tunis["ws"] == 9.3 and tunis["wd"] == 270 and tunis["wg"] == 17.5
     assert tunis["wgp"] == 60 and tunis["cc"] == 2 and tunis["vis"] == 10000 and tunis["pr"] == 0.0 and tunis["prp"] == 6
     assert tunis["raw"].startswith("AAXX 22124 60715 12560")
@@ -291,6 +292,21 @@ def test_a_clear_only_station_without_catalogue_entry_has_no_position_and_is_lef
     sortie, bilan = ecrire(tmp_path, catalogue={})
     assert "60715" in bilan["sans_position"]  # aucun message BUFR, pas de catalogue : on n'invente pas une position
     assert not os.path.exists(os.path.join(sortie, "serie", "60715.json"))
+
+
+def test_a_catalogue_entry_that_is_another_station_gives_neither_its_code_nor_its_name(tmp_path):
+    # Cas vu le 22 novembre 2026 : le message BUFR du 02245 dit Vilhelmina (64,58 N, 16,84 E), le catalogue y met Lycksele (ESNL), à 100 km.
+    jeu = stations.Jeu()
+    jeu.stations["02245"] = {"name": "VILHELMINA", "lat": 64.5798, "lon": 16.8386, "elev": 348.0}
+    jeu.ajouter([releve(id="02245", t=-4.9, src="b")], MAINTENANT)
+    autre = {"02245": {"name": "Lycksele", "lat": 64.548, "lon": 18.716, "elev": 223, "icao": "ESNL"}}
+    sortie, _ = ecrire(tmp_path, jeu, autre)
+    entree = lire_json(os.path.join(sortie, "dernier", "N60E015.json"))["stations"][0]
+    assert entree["name"] == "Vilhelmina" and "icao" not in entree and entree["elev"] == 348
+    # la même station à 1 km du catalogue : le code OACI est repris
+    autre["02245"].update(lat=64.585, lon=16.85)
+    sortie, _ = ecrire(tmp_path / "2", jeu, autre)
+    assert lire_json(os.path.join(sortie, "dernier", "N60E015.json"))["stations"][0]["icao"] == "ESNL"
 
 
 def test_the_tunisian_network_names_win_over_the_catalogue_source(tmp_path):
@@ -313,6 +329,8 @@ def test_a_series_is_a_table_of_columns_sorted_by_time(tmp_path):
     colonne_t = serie["cols"].index("t")
     assert [ligne[colonne_t] for ligne in serie["rows"]] == [14.0, 13.5, 13.0]
     assert all(len(ligne) == len(serie["cols"]) for ligne in serie["rows"]) and serie["rows"][0][serie["cols"].index("rh")] is None
+    entree = lire_json(os.path.join(sortie, "dernier", "N45W005.json"))["stations"][0]
+    assert entree["n"] == 3 and entree["step"] == 60  # relevés horaires : une heure entre les deux derniers
 
 
 def test_the_latest_rain_total_is_carried_to_a_later_hourly_report_with_its_own_time(tmp_path):
@@ -335,6 +353,16 @@ def test_a_rain_total_older_than_six_hours_is_not_carried(tmp_path):
     jeu.ajouter([releve(time=H12 - dt.timedelta(hours=7), t=20.0, pr=1.2, prp=6), releve(time=H12, t=21.0)], MAINTENANT)
     sortie, _ = ecrire(tmp_path, jeu, {})
     assert "pr" not in lire_json(os.path.join(sortie, "dernier", "N35E010.json"))["stations"][0]
+
+
+def test_a_site_rewritten_in_the_same_folder_keeps_no_file_of_a_vanished_station(tmp_path):
+    jeu = jeu_reel()
+    sortie, _ = ecrire(tmp_path, jeu)
+    assert os.path.isfile(os.path.join(sortie, "serie", "60715.json"))
+    del jeu.releves["60715"]
+    stations.ecrire_site(jeu, stations_catalogue.charger(), sortie, MAINTENANT)
+    assert not os.path.exists(os.path.join(sortie, "serie", "60715.json"))
+    assert all("60715" not in [e["id"] for e in lire_json(os.path.join(sortie, "dernier", f))["stations"]] for f in os.listdir(os.path.join(sortie, "dernier")))
 
 
 def test_the_whole_real_hour_site_is_consistent_between_cells_series_and_manifest(tmp_path):
