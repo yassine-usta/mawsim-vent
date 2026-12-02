@@ -4,12 +4,14 @@
     python satellite.py essai --dossier DOSSIER --heure 2026-12-02T12:40 [--fond DOSSIER]   (local, rien n'est envoyé)
 
 Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. Le passage :
-  1. relit ce que servent les deux Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 à 2, fond de ciel clair,
-     état des empreintes etat.json ; `mawsim-satellite-fin` : niveaux 3 et 4, son etat.json) ;
+  1. relit ce que servent les trois Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 (0,16°) et 5 (0,08°),
+     fond de ciel clair, état des empreintes etat.json ; `mawsim-satellite-disque` : niveaux 1 et 2 ; `mawsim-satellite-fin` :
+     niveaux 3 et 4 ; chacun son etat.json) ;
   2. attend chez EUMETView l'image qui suit la dernière publiée (capacités relues toutes les 15 s, ATTENTE au plus) ;
   3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible, l'infrarouge et la pluie H40B,
-     écarte une image rayée, calcule l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 375 tuiles ;
-  4. envoie `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste dans la même version que ses tuiles) par l'API
+     écarte une image rayée, calcule l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 411 tuiles ;
+  4. envoie `mawsim-satellite-fin`, `mawsim-satellite-disque`, puis `mawsim-satellite` (manifeste dans la même version que
+     ses tuiles) par l'API
      d'envoi direct (satellite_envoi.py) : seuls les fichiers neufs partent ;
   5. s'il reste du temps, rattrape une image manquée des 6 dernières heures (jamais remplacée par une voisine) et renvoie.
 
@@ -37,6 +39,9 @@ import satellite_lecture as lecture
 
 WORKER_PRINCIPAL = "mawsim-satellite"
 WORKER_FIN = "mawsim-satellite-fin"
+WORKER_DISQUE = "mawsim-satellite-disque"  # niveaux 1 et 2 : le principal dépasserait 15 000 fichiers avec le niveau 0,08°
+WORKERS = {"principal": WORKER_PRINCIPAL, "disque": WORKER_DISQUE, "fin": WORKER_FIN}
+ORDRE_ENVOI = (WORKER_FIN, WORKER_DISQUE, WORKER_PRINCIPAL)  # le manifeste en dernier, avec ses tuiles
 MANIFESTE = "satellite.json"
 ETAT = "etat.json"
 DATE_COMPATIBILITE = "2026-11-01"
@@ -58,9 +63,10 @@ EN_TETES = {
     WORKER_PRINCIPAL: ("/s/*\n" + IMMUABLE + "/satellite.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
                        "/etat.json\n" + SANS_CACHE + "/fond/*\n" + SANS_CACHE),
     WORKER_FIN: "/s/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
+    WORKER_DISQUE: "/s/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
 }
 # Le Worker de chaque niveau.
-WORKER_DU_NIVEAU = {lv["id"]: WORKER_PRINCIPAL if lv["worker"] == "principal" else WORKER_FIN for lv in calc.LEVELS}
+WORKER_DU_NIVEAU = {lv["id"]: WORKERS[lv["worker"]] for lv in calc.LEVELS}
 
 
 def fmt(moment):
@@ -113,9 +119,11 @@ def complete_levels(counts):
     return {level for level, n in counts.items() if n == len(calc.tiles_of(level))}
 
 
-def prune(state, newest, keep_fine=()):
+def prune(state, newest, keep=None):
     """Retire d'un état les tuiles des heures qui ne sont plus gardées (newest : la plus récente des images publiées).
-    [keep_fine] : heures dont on garde aussi les niveaux fins (le Worker fin garde celles du manifeste encore en ligne)."""
+    [keep] : {niveau: heures} gardées en plus (un Worker envoyé avant le principal garde les heures que cite encore le
+    manifeste en ligne, à leur niveau : entre les deux envois, ce manifeste ne cite jamais une tuile disparue)."""
+    keep = keep or {}
     out = {}
     for path, value in state.items():
         parts = path.strip("/").split("/")
@@ -123,25 +131,29 @@ def prune(state, newest, keep_fine=()):
             moment = dt.datetime.strptime(parts[1], "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
             coarse, fine = kept(moment, newest)
             level = int(parts[2])
-            if not ((level in calc.LEVEL_FINE and (fine or moment in keep_fine)) or (level not in calc.LEVEL_FINE and coarse)):
+            normal = fine if level in calc.LEVEL_FINE else coarse
+            if not (normal or moment in keep.get(level, ())):
                 continue
         out[path] = value
     return out
 
 
-def manifest(state_main, state_fine, rain_times, received, created, base_main, base_fine):
-    """Le manifeste (2), tiré des fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tuiles y sont, et
-    seulement si elle a au moins les niveaux 0 et 1 ; les niveaux fins ne listent que les heures des 6 dernières heures."""
-    counts = files_by_time(state_main)
-    for moment, levels in files_by_time(state_fine).items():
-        counts.setdefault(moment, {}).update(levels)
+def manifest(states, rain_times, received, created, bases):
+    """Le manifeste (2), tiré des fichiers eux-mêmes ([states] : {Worker: état}, [bases] : {Worker: adresse}) : une heure n'est
+    listée à un niveau que si toutes ses tuiles y sont, et seulement si elle a au moins les niveaux 0 et 1 ; les niveaux fins
+    ne listent que les heures des 6 dernières heures. Chaque niveau a sa liste "times", vide s'il n'a aucune heure (le niveau 4
+    la nuit) : absente, elle voudrait dire "toutes les heures". Niveaux rangés du plus grossier au plus fin."""
+    counts = {}
+    for state in states.values():
+        for moment, levels in files_by_time(state).items():
+            counts.setdefault(moment, {}).update(levels)
     complete = {moment: complete_levels(levels) for moment, levels in counts.items()}
     times = sorted(m for m, levels in complete.items() if {0, 1} <= levels)
     newest = times[-1] if times else None
     levels_out = []
-    for lv in calc.LEVELS:
+    for lv in calc.LEVELS_BY_STEP:
         listed = [m for m in times if lv["id"] in complete[m] and (lv["id"] not in calc.LEVEL_FINE or kept(m, newest)[1])]
-        base = base_main if WORKER_DU_NIVEAU[lv["id"]] == WORKER_PRINCIPAL else base_fine
+        base = bases[WORKER_DU_NIVEAU[lv["id"]]]
         levels_out.append({**{k: lv[k] for k in ("id", "step", "rows", "cols")}, "base": base,
                            **{k: lv[k] for k in ("row_min", "row_max", "col_min", "col_max")},
                            "times": [fmt(m) for m in listed]})
@@ -156,6 +168,8 @@ def manifest(state_main, state_fine, rain_times, received, created, base_main, b
         "opacity": {"channel": "red", "scale": 255, "unit": "1"},
         "brightness": {"channel": "green", "kind": "linear", "min": calc.IR_LOW, "max": calc.IR_HIGH, "nodata": 0, "unit": "°C"},
         "rain": {"channel": "blue", "kind": "sqrt", "max": calc.RAIN_MAX, "unit": "mm/h"},
+        # Zone de la grille de H40B (degrés) : hors d'elle, un bleu à 0 veut dire "pluie inconnue", pas "pas de pluie".
+        "rain_area": dict(calc.RAIN_AREA),
     }
 
 
@@ -346,7 +360,8 @@ def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
     if "g4" in out:
         levels[4] = out["g4"]
     levels[2] = tuple(calc.average_down(a, 2) for a in out["g3"])
-    levels[0] = tuple(calc.level0_from_level1(a) for a in out["g1"])
+    levels[0] = tuple(calc.coarse_from_level1(a, 0) for a in out["g1"])
+    levels[5] = tuple(calc.coarse_from_level1(a, 5) for a in out["g1"])
     durations["calcul"] = time.time() - started
     return levels, rain_ok, knots, durations
 
@@ -393,11 +408,11 @@ class Passage:
     def __init__(self, folder, suffix, read=read_live, clock=time.time):
         self.folder, self.suffix, self.read, self.clock = folder, suffix, read, clock
         self.started = clock()
-        self.base = {w: worker_base(w, suffix) for w in (WORKER_PRINCIPAL, WORKER_FIN)}
+        self.base = {w: worker_base(w, suffix) for w in ORDRE_ENVOI}
         data = read(self.base[WORKER_PRINCIPAL] + MANIFESTE)
         self.manifest = json.loads(data) if data else None
         self.state = {}
-        for worker in (WORKER_PRINCIPAL, WORKER_FIN):
+        for worker in ORDRE_ENVOI:
             data = read(self.base[worker] + ETAT)
             self.state[worker] = json.loads(data) if data else {"version": 1, "fichiers": {}}
         if self.manifest is None and self.state[WORKER_PRINCIPAL]["fichiers"]:
@@ -437,19 +452,22 @@ class Passage:
 
     def bundle(self, newest, received):
         """Les deux manifestes d'envoi ({chemin: (empreinte, taille)}) et le manifeste de l'app, gardes comprises."""
-        old_fine = set()
+        online = {}
         if self.manifest:
             for lv in self.manifest.get("levels", []):
-                if lv.get("id") in calc.LEVEL_FINE:
-                    old_fine.update(parse(t) for t in lv.get("times", []))
-        main = prune(self.state[WORKER_PRINCIPAL]["fichiers"], newest)
-        fine = prune(self.state[WORKER_FIN]["fichiers"], newest, keep_fine=old_fine)
-        main = {p: v for p, v in main.items() if p not in (f"/{MANIFESTE}", f"/{ETAT}")}
-        app = manifest(main, fine, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base[WORKER_PRINCIPAL], self.base[WORKER_FIN])
+                if isinstance(lv.get("id"), int):
+                    online[lv["id"]] = {parse(t) for t in lv.get("times", self.manifest.get("times", []))}
+        states = {}
+        for worker in ORDRE_ENVOI:
+            kept_online = None if worker == WORKER_PRINCIPAL else online
+            states[worker] = prune(self.state[worker]["fichiers"], newest, keep=kept_online)
+        states[WORKER_PRINCIPAL] = {p: v for p, v in states[WORKER_PRINCIPAL].items() if p not in (f"/{MANIFESTE}", f"/{ETAT}")}
+        app = manifest(states, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base)
         listed = set(app["times"])
         self.rain_times &= listed
         files = {}
-        for worker, state in ((WORKER_FIN, fine), (WORKER_PRINCIPAL, main)):
+        for worker in ORDRE_ENVOI:
+            state = states[worker]
             extra = {}
             if worker == WORKER_PRINCIPAL:
                 extra[f"/{MANIFESTE}"] = json.dumps(app, ensure_ascii=False, separators=(",", ":")).encode()
@@ -494,7 +512,7 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
         return None
     folder = os.path.join(passage.folder, "tuiles")
     files, writing = write_tiles(moment, levels, folder)
-    for worker in (WORKER_PRINCIPAL, WORKER_FIN):
+    for worker in ORDRE_ENVOI:
         mine = {p: v for p, v in files.items() if WORKER_DU_NIVEAU[int(p.split("/")[3])] == worker}
         passage.add(worker, mine, {p: os.path.join(folder, *p.strip("/").split("/")) for p in mine})
     for (name, knot), values in knots.items():
@@ -510,9 +528,9 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
 
 
 def send(passage, newest, received, api, log=print):
-    """Envoie le Worker fin puis le principal (manifeste avec ses tuiles). Rend 0 si tout est en ligne."""
+    """Envoie le Worker fin, celui du disque, puis le principal (manifeste avec ses tuiles). Rend 0 si tout est en ligne."""
     files, app = passage.bundle(newest, received)
-    for worker in (WORKER_FIN, WORKER_PRINCIPAL):
+    for worker in ORDRE_ENVOI:
         started = time.time()
         result = envoi.publier_worker(api, worker, files[worker], passage.content(worker), EN_TETES[worker],
                                       DATE_COMPATIBILITE, nouveau=passage.first)

@@ -56,8 +56,11 @@ def test_tuile_png_rvb_sans_alpha(tmp_path):
 # --- Géométrie (section 3) -------------------------------------------------------------------------------------------------
 
 def test_zones_et_nombre_de_tuiles():
-    assert [len(calc.tiles_of(i)) for i in range(5)] == [12, 100, 40, 160, 63]
-    assert sum(len(calc.tiles_of(i)) for i in range(5)) == 375
+    assert [len(calc.tiles_of(i)) for i in range(6)] == [12, 100, 40, 160, 63, 36]
+    assert sum(len(calc.tiles_of(i)) for i in range(6)) == 411  # 375 du contrat, plus 36 au niveau 0,08°
+    g5 = calc.level_grid(5)
+    assert (g5.lat_s, g5.lat_n, g5.lon_o, g5.lon_e) == pytest.approx((-90, 90, -90, 90))
+    assert [lv["step"] for lv in calc.LEVELS_BY_STEP] == [0.16, 0.08, 0.04, 0.02, 0.01, 0.005]
     g4 = calc.level_grid(4)
     assert (g4.lat_s, g4.lat_n, g4.lon_o, g4.lon_e) == pytest.approx((30, 43.125, 3.75, 20.625))
     assert g4.shape == (7 * 375 + 1, 9 * 375 + 1)
@@ -65,7 +68,7 @@ def test_zones_et_nombre_de_tuiles():
     assert (g0.lat_s, g0.lat_n, g0.lon_o, g0.lon_e) == pytest.approx((-90, 90, -120, 120))
 
 
-@pytest.mark.parametrize("level", range(5))
+@pytest.mark.parametrize("level", range(6))
 def test_tuile_et_points(level):
     """Le point (y, x) de l'image de la tuile (row, col) est bien celui du tableau du niveau à la même position."""
     grid = calc.level_grid(level)
@@ -237,21 +240,27 @@ def test_manifeste_coherent_avec_les_fichiers():
     newest = t("2026-12-02T12:40")
     fine_times = [newest - k * sat.PAS for k in range(3)]
     old = t("2026-12-01T09:00")
-    main = full_state(fine_times + [old])
+    main = full_state(fine_times + [old], levels=(0, 5))
+    disc = full_state(fine_times + [old], levels=(1, 2))
     fin = full_state(fine_times[:2], levels=(3, 4)) | full_state(fine_times[2:], levels=(3,))
-    del main[sat.tile_path(fine_times[1], 2, *calc.tiles_of(2)[5])]  # une tuile manque au niveau 2
-    app = sat.manifest(main, fin, {sat.fmt(newest)}, newest, newest, "https://p/", "https://f/")
+    del disc[sat.tile_path(fine_times[1], 2, *calc.tiles_of(2)[5])]  # une tuile manque au niveau 2
+    states = {sat.WORKER_PRINCIPAL: main, sat.WORKER_DISQUE: disc, sat.WORKER_FIN: fin}
+    bases = {sat.WORKER_PRINCIPAL: "https://p/", sat.WORKER_DISQUE: "https://d/", sat.WORKER_FIN: "https://f/"}
+    app = sat.manifest(states, {sat.fmt(newest)}, newest, newest, bases)
     assert app["times"] == [sat.fmt(m) for m in [old] + fine_times[::-1]]
     by_level = {lv["id"]: lv["times"] for lv in app["levels"]}
-    assert by_level[0] == by_level[1] == app["times"]
+    assert by_level[0] == by_level[5] == by_level[1] == app["times"]
     assert by_level[2] == [sat.fmt(fine_times[2]), sat.fmt(newest)]
     assert by_level[3] == [sat.fmt(m) for m in fine_times[::-1]]
     assert by_level[4] == [sat.fmt(fine_times[1]), sat.fmt(newest)]
     assert app["rain_times"] == [sat.fmt(newest)]
-    assert [lv["base"] for lv in app["levels"]] == ["https://p/"] * 3 + ["https://f/"] * 2
+    assert [lv["id"] for lv in app["levels"]] == [0, 5, 1, 2, 3, 4]  # du plus grossier au plus fin
+    assert [lv["base"] for lv in app["levels"]] == ["https://p/"] * 2 + ["https://d/"] * 2 + ["https://f/"] * 2
+    assert app["rain_area"] == {"south": -70.0, "north": 70.0, "west": -70.0, "east": 70.0}
     # Chaque heure listée a toutes ses tuiles à ce niveau, et seulement elles.
+    by_base = {"https://p/": main, "https://d/": disc, "https://f/": fin}
     for lv in app["levels"]:
-        state = main if lv["base"] == "https://p/" else fin
+        state = by_base[lv["base"]]
         for text in lv["times"]:
             for row, col in calc.tiles_of(lv["id"]):
                 assert sat.tile_path(sat.parse(text), lv["id"], row, col) in state
@@ -262,7 +271,8 @@ def test_elagage_et_worker_fin_qui_garde_les_heures_encore_en_ligne():
     gone = newest - dt.timedelta(hours=6)  # sorti de la fenêtre fine avec cette image
     state = full_state([gone, newest], levels=(3,))
     assert all("/202612020640/" not in p for p in sat.prune(state, newest))
-    assert any("/202612020640/" in p for p in sat.prune(state, newest, keep_fine={gone}))
+    assert any("/202612020640/" in p for p in sat.prune(state, newest, keep={3: {gone}}))
+    assert all("/202612020640/" not in p for p in sat.prune(state, newest, keep={4: {gone}}))  # à son niveau seulement
 
 
 # --- Passage, sans réseau : ordre des envois, état des empreintes ---------------------------------------------------------------
@@ -298,9 +308,9 @@ def make_passage(tmp_path, live):
 
 
 def fake_compute(moment, t2m, read_knot, log=print):
-    shape = {lid: calc.level_grid(lid).shape for lid in range(5)}
+    shape = {lid: calc.level_grid(lid).shape for lid in range(6)}
     levels = {lid: (np.full(shape[lid], 0.5, np.float32), np.full(shape[lid], 100.0, np.float32), np.zeros(shape[lid], np.float32))
-              for lid in range(5)}
+              for lid in range(6)}
     knot = read_knot("g3", 12)
     return levels, True, {("g3", 12): knot + 1}, {"lecture": 0.0, "calcul": 0.0}
 
@@ -316,17 +326,17 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     sat.send(first, newest, newest, api, log=lambda *_: None)
     sessions = [c for c in api.calls if c[1].endswith("assets-upload-session")]
     puts = [c[1] for c in api.calls if c[0] == "PUT"]
-    assert [p.split("/")[-1] for p in puts] == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL]  # le fin d'abord
-    assert len(sessions) == 2
-    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == 2  # premier envoi : adresse workers.dev
+    assert [p.split("/")[-1] for p in puts] == [sat.WORKER_FIN, sat.WORKER_DISQUE, sat.WORKER_PRINCIPAL]  # le manifeste en dernier
+    assert len(sessions) == 3
+    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == 3  # premier envoi : adresse workers.dev
     app = first.manifest
     assert app["times"] == [sat.fmt(newest)]
     # Ce que le second passage relira : le manifeste et les deux états, tels qu'envoyés.
     live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): first.new["/" + sat.MANIFESTE],
-            (sat.WORKER_PRINCIPAL, sat.ETAT): first.new["/" + sat.ETAT],
-            (sat.WORKER_FIN, sat.ETAT): first.new["/" + sat.ETAT] if False else None}
-    fin_state = {"version": 1, "fichiers": first.state[sat.WORKER_FIN]["fichiers"]}
-    live[(sat.WORKER_FIN, sat.ETAT)] = json.dumps(fin_state).encode()
+            (sat.WORKER_PRINCIPAL, sat.ETAT): first.new["/" + sat.ETAT]}  # le principal part en dernier : son état
+    for worker in (sat.WORKER_FIN, sat.WORKER_DISQUE):
+        live[(worker, sat.ETAT)] = json.dumps({"version": 1, "fichiers": first.state[worker]["fichiers"]}).encode()
+    assert len(first.state[sat.WORKER_DISQUE]["fichiers"]) == 140 and len(first.state[sat.WORKER_FIN]["fichiers"]) == 223
     for path in sat.fond_paths("g3", 12):
         live[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = first.new[path]
     second = make_passage(tmp_path / "b", live)
@@ -338,7 +348,7 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     files, app = second.bundle(following, following)
     assert app["times"] == [sat.fmt(newest), sat.fmt(following)]
     total_new = sum(1 for p in second.new if p.startswith("/s/"))
-    assert total_new == 375
+    assert total_new == 411
     sat.send(second, following, following, api, log=lambda *_: None)
     assert not any(c[1].endswith("/subdomain") for c in api.calls)
 
@@ -597,3 +607,23 @@ def test_image_absente_notee_seulement_si_elle_est_vieille(tmp_path, monkeypatch
 
     assert sat.process(passage, fresh, "index", log=lambda *_: None, compute=striped) is None
     assert sat.fmt(fresh) in passage.absent  # rayée : jamais relue
+
+
+
+def test_niveau_008_cale_sur_le_niveau_1_et_niveau_4_vide_la_nuit():
+    g1 = calc.G1
+    lat1, lon1 = np.meshgrid(g1.lats(), g1.lons(), indexing="ij")
+    out = calc.coarse_from_level1((lat1 - lon1).astype(np.float32), 5)
+    g5 = calc.level_grid(5)
+    lat5, lon5 = np.meshgrid(g5.lats(), g5.lons(), indexing="ij")
+    inside = (np.abs(lat5) < 74) & (np.abs(lon5) < 74)
+    assert out[inside] == pytest.approx((lat5 - lon5)[inside], abs=1e-3)
+    assert np.isnan(out[np.abs(lat5) > 76]).all()
+    # La nuit : pas de niveau 4 ; sa liste "times" est vide, jamais absente (absente voudrait dire "toutes").
+    newest = t("2026-12-02T18:40")
+    states = {sat.WORKER_PRINCIPAL: full_state([newest], levels=(0, 5)), sat.WORKER_DISQUE: full_state([newest], levels=(1, 2)),
+              sat.WORKER_FIN: full_state([newest], levels=(3,))}
+    app = sat.manifest(states, set(), newest, newest, {w: w for w in states})
+    level4 = next(lv for lv in app["levels"] if lv["id"] == 4)
+    assert "times" in level4 and level4["times"] == []
+    assert all(isinstance(lv.get("times"), list) for lv in app["levels"])
