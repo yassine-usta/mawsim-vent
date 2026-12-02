@@ -4,14 +4,12 @@
     python satellite.py essai --dossier DOSSIER --heure 2026-12-02T12:40 [--fond DOSSIER]   (local, rien n'est envoyé)
 
 Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. Le passage :
-  1. relit ce que servent les trois Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 (0,16°) et 5 (0,08°),
-     fond de ciel clair, état des empreintes etat.json ; `mawsim-satellite-disque` : niveaux 1 et 2 ; `mawsim-satellite-fin` :
-     niveaux 3 et 4 ; chacun son etat.json) ;
+  1. relit ce que servent les deux Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 à 2, fond de ciel clair,
+     état des empreintes etat.json ; `mawsim-satellite-fin` : niveaux 3, 4 et 5 (0,08°), son etat.json) ;
   2. attend chez EUMETView l'image qui suit la dernière publiée (capacités relues toutes les 15 s, ATTENTE au plus) ;
   3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible, l'infrarouge et la pluie H40B,
      écarte une image rayée, calcule l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 411 tuiles ;
-  4. envoie `mawsim-satellite-fin`, `mawsim-satellite-disque`, puis `mawsim-satellite` (manifeste dans la même version que
-     ses tuiles) par l'API
+  4. envoie `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste dans la même version que ses tuiles) par l'API
      d'envoi direct (satellite_envoi.py) : seuls les fichiers neufs partent ;
   5. s'il reste du temps, rattrape une image manquée des 6 dernières heures (jamais remplacée par une voisine) et renvoie.
 
@@ -39,9 +37,8 @@ import satellite_lecture as lecture
 
 WORKER_PRINCIPAL = "mawsim-satellite"
 WORKER_FIN = "mawsim-satellite-fin"
-WORKER_DISQUE = "mawsim-satellite-disque"  # niveaux 1 et 2 : le principal dépasserait 15 000 fichiers avec le niveau 0,08°
-WORKERS = {"principal": WORKER_PRINCIPAL, "disque": WORKER_DISQUE, "fin": WORKER_FIN}
-ORDRE_ENVOI = (WORKER_FIN, WORKER_DISQUE, WORKER_PRINCIPAL)  # le manifeste en dernier, avec ses tuiles
+WORKERS = {"principal": WORKER_PRINCIPAL, "fin": WORKER_FIN}
+ORDRE_ENVOI = (WORKER_FIN, WORKER_PRINCIPAL)  # le manifeste en dernier, avec ses tuiles
 MANIFESTE = "satellite.json"
 ETAT = "etat.json"
 DATE_COMPATIBILITE = "2026-11-01"
@@ -63,7 +60,6 @@ EN_TETES = {
     WORKER_PRINCIPAL: ("/s/*\n" + IMMUABLE + "/satellite.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
                        "/etat.json\n" + SANS_CACHE + "/fond/*\n" + SANS_CACHE),
     WORKER_FIN: "/s/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
-    WORKER_DISQUE: "/s/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
 }
 # Le Worker de chaque niveau.
 WORKER_DU_NIVEAU = {lv["id"]: WORKERS[lv["worker"]] for lv in calc.LEVELS}
@@ -141,8 +137,9 @@ def prune(state, newest, keep=None):
 def manifest(states, rain_times, received, created, bases):
     """Le manifeste (2), tiré des fichiers eux-mêmes ([states] : {Worker: état}, [bases] : {Worker: adresse}) : une heure n'est
     listée à un niveau que si toutes ses tuiles y sont, et seulement si elle a au moins les niveaux 0 et 1 ; les niveaux fins
-    ne listent que les heures des 6 dernières heures. Chaque niveau a sa liste "times", vide s'il n'a aucune heure (le niveau 4
-    la nuit) : absente, elle voudrait dire "toutes les heures". Niveaux rangés du plus grossier au plus fin."""
+    ne listent que les heures des 6 dernières heures. "times" d'un niveau (contrat, 2) : absent quand le niveau a toutes les
+    images du manifeste (niveaux 0, 0,08° et 1), vide ([]) quand il n'en a aucune (le niveau 4 la nuit), sinon la liste.
+    Niveaux rangés du plus grossier au plus fin."""
     counts = {}
     for state in states.values():
         for moment, levels in files_by_time(state).items():
@@ -154,9 +151,11 @@ def manifest(states, rain_times, received, created, bases):
     for lv in calc.LEVELS_BY_STEP:
         listed = [m for m in times if lv["id"] in complete[m] and (lv["id"] not in calc.LEVEL_FINE or kept(m, newest)[1])]
         base = bases[WORKER_DU_NIVEAU[lv["id"]]]
-        levels_out.append({**{k: lv[k] for k in ("id", "step", "rows", "cols")}, "base": base,
-                           **{k: lv[k] for k in ("row_min", "row_max", "col_min", "col_max")},
-                           "times": [fmt(m) for m in listed]})
+        entry = {**{k: lv[k] for k in ("id", "step", "rows", "cols")}, "base": base,
+                 **{k: lv[k] for k in ("row_min", "row_max", "col_min", "col_max")}}
+        if listed != times or not times:
+            entry["times"] = [fmt(m) for m in listed]
+        levels_out.append(entry)
     year = (newest or created).year
     return {
         "version": 1, "kind": "satellite", "created": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -167,9 +166,8 @@ def manifest(states, rain_times, received, created, bases):
         "levels": levels_out,
         "opacity": {"channel": "red", "scale": 255, "unit": "1"},
         "brightness": {"channel": "green", "kind": "linear", "min": calc.IR_LOW, "max": calc.IR_HIGH, "nodata": 0, "unit": "°C"},
-        "rain": {"channel": "blue", "kind": "sqrt", "max": calc.RAIN_MAX, "unit": "mm/h"},
-        # Zone de la grille de H40B (degrés) : hors d'elle, un bleu à 0 veut dire "pluie inconnue", pas "pas de pluie".
-        "rain_area": dict(calc.RAIN_AREA),
+        # zone : la grille de H40B (degrés) ; hors d'elle, un bleu à 0 veut dire "pluie inconnue", pas "pas de pluie".
+        "rain": {"channel": "blue", "kind": "sqrt", "max": calc.RAIN_MAX, "unit": "mm/h", "zone": dict(calc.RAIN_ZONE)},
     }
 
 
@@ -543,7 +541,7 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
 
 
 def send(passage, newest, received, api, log=print):
-    """Envoie le Worker fin, celui du disque, puis le principal (manifeste avec ses tuiles). Rend 0 si tout est en ligne."""
+    """Envoie le Worker fin puis le principal (manifeste avec ses tuiles). Rend 0 si tout est en ligne."""
     files, app = passage.bundle(newest, received)
     for worker in ORDRE_ENVOI:
         started = time.time()
@@ -630,6 +628,31 @@ def passage_received(passage):
     return parse(received) if received else None
 
 
+def write_trial_manifest(folder, moment, rain_ok, suffix=None):
+    """Essai local : le manifeste que publierait un passage, tiré de toutes les tuiles du dossier (une ou plusieurs images
+    composées par des essais successifs), écrit dans DOSSIER/satellite.json. Les heures de la pluie sont gardées d'un essai à
+    l'autre dans DOSSIER/pluie.json."""
+    rain_path = os.path.join(folder, "pluie.json")
+    rain = set(json.load(open(rain_path, encoding="utf-8"))) if os.path.isfile(rain_path) else set()
+    rain = (rain | {fmt(moment)}) if rain_ok else (rain - {fmt(moment)})
+    with open(rain_path, "w", encoding="utf-8") as out:
+        json.dump(sorted(rain), out)
+    states = {worker: {} for worker in ORDRE_ENVOI}
+    root = os.path.join(folder, "tuiles")
+    for directory, _, names in os.walk(root):
+        for name in names:
+            path = "/" + os.path.relpath(os.path.join(directory, name), root).replace(os.sep, "/")
+            parts = path.strip("/").split("/")
+            if len(parts) == 4 and parts[0] == "s":
+                states[WORKER_DU_NIVEAU[int(parts[2])]][path] = ["", 0]
+    suffix = suffix or os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/") or "exemple.workers.dev"
+    now = dt.datetime.now(dt.timezone.utc).replace(microsecond=0)
+    app = manifest(states, rain, now, now, {w: worker_base(w, suffix) for w in ORDRE_ENVOI})
+    with open(os.path.join(folder, MANIFESTE), "w", encoding="utf-8") as out:
+        json.dump(app, out, ensure_ascii=False, indent=1)
+    return app
+
+
 def run_trial(args, log=print):
     """Essai local : compose une image réelle, écrit ses tuiles et le fond dans le dossier, sans rien envoyer."""
     moment = parse(args.heure)
@@ -662,6 +685,7 @@ def run_trial(args, log=print):
             with open(target, "wb") as out:
                 out.write(data)
     size = sum(v[1] for v in files.values())
+    write_trial_manifest(args.dossier, moment, rain_ok)
     np.savez_compressed(os.path.join(args.dossier, f"valeurs-{time_key(moment)}.npz"),
                         **{f"n{k}_{c}": v[i].astype(np.float32) for k, v in levels.items() for i, c in enumerate(("op", "gris", "pluie"))})
     log(f"Essai {fmt(moment)} : {len(files)} tuiles, {size / 1048576:.1f} Mio ; lecture {durations['lecture']:.0f} s, calcul "

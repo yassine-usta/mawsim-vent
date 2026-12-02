@@ -438,14 +438,14 @@ l'heure nominale H vers H + 17 min 30 s à H + 18 min 30 s (relevé du 2 décemb
 4. compose l'opacité sur trois grilles (niveau 4, niveau 3, niveau 1 moyenné depuis le disque à 0,02°), puis fait le niveau
    2 (0,02°) depuis le 3, et les niveaux 5 (0,08°, tuiles de 30°, 90° S à 90° N, 90° O à 90° E) et 0 (0,16°) depuis le 1, par
    moyenne des points fins (demi-poids aux bords de la maille) ;
-5. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3 et 4),
-   `mawsim-satellite-disque` (niveaux 1 et 2), puis `mawsim-satellite` (niveaux 0 et 0,08°, manifeste `satellite.json`, fond
-   de ciel clair, état) ; s'il reste du temps, rattrape une image manquée des 6 dernières heures.
+5. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3, 4 et 0,08°)
+   puis `mawsim-satellite` (niveaux 0 à 2, manifeste `satellite.json`, fond de ciel clair, état) ; s'il reste du temps,
+   rattrape une image manquée des 6 dernières heures.
 
 Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
-liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 5 et 1. Le manifeste range les niveaux du
-plus grossier au plus fin et donne la zone de la grille de H40B (`rain_area`, 70° S à 70° N, 70° O à 70° E) : hors d'elle,
-la pluie est inconnue. Une image absente, voisine ou rayée n'est pas remplacée : elle manque au
+liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 0,08° et 1 (ces trois niveaux omettent
+`times` : toutes les images). Le manifeste range les niveaux du plus grossier au plus fin et donne la zone de la grille de
+H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image absente, voisine ou rayée n'est pas remplacée : elle manque au
 manifeste (et `etat.json` la note pour ne pas la relire). Le manifeste est tiré des fichiers eux-mêmes : une heure n'y est
 listée à un niveau que si toutes ses tuiles y sont.
 
@@ -472,9 +472,9 @@ fichiers (chemin, empreinte, taille), Cloudflare ne réclame que les empreintes 
 sans code (`excludeScript=true`). Empreinte : celle de wrangler 4.166.0, BLAKE3 du contenu en base64 suivi de l'extension,
 32 caractères. L'état des empreintes publiées (`etat.json`, servi par chaque Worker) est relu au passage suivant ; un ancien
 fichier que Cloudflare réclamerait est relu sur le Worker en ligne. Les Workers envoyés avant le principal gardent les heures
-que cite encore le manifeste en ligne. Garde : pas plus de 15 000 fichiers par Worker (au plus 5 162 pour `mawsim-satellite`,
-11 881 pour `mawsim-satellite-disque`, 8 252 pour `mawsim-satellite-fin`), rien n'est envoyé au-delà ; avec le niveau 0,08°,
-les niveaux 0, 0,08 et 1 ensemble en feraient 15 362, d'où le troisième Worker. Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
+que cite encore le manifeste en ligne. Garde : pas plus de 15 000 fichiers par Worker (au plus 13 130 pour `mawsim-satellite`,
+11 996 pour `mawsim-satellite-fin`), rien n'est envoyé au-delà ; le niveau 0,08° est dans le Worker fin, car avec le principal
+celui-ci en compterait 16 802. Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
 
 **L'index.** `publier.py` (fonction `add_satellite`) écrit l'entrée fixe `layers.satellite` (`kind`, `base`, `latest`,
 `source`, `kept`) quand `mawsim-satellite` répond, sur le modèle des stations. Le passage du satellite ne touche jamais à

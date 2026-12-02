@@ -23,19 +23,21 @@ CELLS = 375  # mailles par tuile : 376 points de côté (2)
 # Niveaux du contrat (3) : maille, tuiles du globe, zone publiée en indices de tuiles (bornes comprises), Worker.
 LEVELS = [
     {"id": 0, "step": 0.16, "rows": 3, "cols": 6, "row_min": 0, "row_max": 2, "col_min": 1, "col_max": 4, "worker": "principal"},
-    {"id": 1, "step": 0.04, "rows": 12, "cols": 24, "row_min": 1, "row_max": 10, "col_min": 7, "col_max": 16, "worker": "disque"},
-    {"id": 2, "step": 0.02, "rows": 24, "cols": 48, "row_min": 15, "row_max": 19, "col_min": 22, "col_max": 29, "worker": "disque"},
+    {"id": 1, "step": 0.04, "rows": 12, "cols": 24, "row_min": 1, "row_max": 10, "col_min": 7, "col_max": 16, "worker": "principal"},
+    {"id": 2, "step": 0.02, "rows": 24, "cols": 48, "row_min": 15, "row_max": 19, "col_min": 22, "col_max": 29, "worker": "principal"},
     {"id": 3, "step": 0.01, "rows": 48, "cols": 96, "row_min": 30, "row_max": 39, "col_min": 44, "col_max": 59, "worker": "fin"},
     {"id": 4, "step": 0.005, "rows": 96, "cols": 192, "row_min": 64, "row_max": 70, "col_min": 98, "col_max": 106, "worker": "fin"},
     # Ajouté le 2 décembre 2026 à la demande de la relecture de l'app (C6) : un pas de finesse de 2 entre 0,16° et 0,04° au lieu
     # de 4. Tuiles de 30°, 90° S à 90° N et 90° O à 90° E (le disque et sa marge). Identifiant 5 pour ne changer ni les chemins
-    # ni les identifiants des autres niveaux ; le manifeste range les niveaux du plus grossier au plus fin.
-    {"id": 5, "step": 0.08, "rows": 6, "cols": 12, "row_min": 0, "row_max": 5, "col_min": 3, "col_max": 8, "worker": "principal"},
+    # ni les identifiants des autres niveaux ; le manifeste range les niveaux du plus grossier au plus fin. Dans le Worker fin :
+    # avec le principal, celui-ci passerait la garde de 15 000 fichiers (16 802).
+    {"id": 5, "step": 0.08, "rows": 6, "cols": 12, "row_min": 0, "row_max": 5, "col_min": 3, "col_max": 8, "worker": "fin"},
 ]
 LEVEL_FINE = (2, 3, 4)  # niveaux qui n'ont que les images à 10 minutes des 6 dernières heures (5)
 LEVELS_BY_STEP = sorted(LEVELS, key=lambda lv: -lv["step"])
-# La grille de la pluie H40B chez EUMETView (9 000 x 9 000 points de 0,01556°) : hors d'elle, la pluie est inconnue.
-RAIN_AREA = {"south": -70.0, "north": 70.0, "west": -70.0, "east": 70.0}
+# La grille de la pluie H40B chez EUMETView (9 000 x 9 000 points de 0,01556°) : hors d'elle, la pluie est inconnue
+# (contrat, rain.zone).
+RAIN_ZONE = {"south": -70.0, "north": 70.0, "west": -70.0, "east": 70.0}
 
 # Codage des canaux (4).
 IR_LOW, IR_HIGH = -80.0, 30.0

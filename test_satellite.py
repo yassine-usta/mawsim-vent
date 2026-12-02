@@ -240,28 +240,29 @@ def test_manifeste_coherent_avec_les_fichiers():
     newest = t("2026-12-02T12:40")
     fine_times = [newest - k * sat.PAS for k in range(3)]
     old = t("2026-12-01T09:00")
-    main = full_state(fine_times + [old], levels=(0, 5))
-    disc = full_state(fine_times + [old], levels=(1, 2))
-    fin = full_state(fine_times[:2], levels=(3, 4)) | full_state(fine_times[2:], levels=(3,))
-    del disc[sat.tile_path(fine_times[1], 2, *calc.tiles_of(2)[5])]  # une tuile manque au niveau 2
-    states = {sat.WORKER_PRINCIPAL: main, sat.WORKER_DISQUE: disc, sat.WORKER_FIN: fin}
-    bases = {sat.WORKER_PRINCIPAL: "https://p/", sat.WORKER_DISQUE: "https://d/", sat.WORKER_FIN: "https://f/"}
+    main = full_state(fine_times + [old], levels=(0, 1, 2))
+    fin = full_state(fine_times + [old], levels=(5,)) | full_state(fine_times[:2], levels=(3, 4)) | full_state(fine_times[2:], levels=(3,))
+    del main[sat.tile_path(fine_times[1], 2, *calc.tiles_of(2)[5])]  # une tuile manque au niveau 2
+    states = {sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}
+    bases = {sat.WORKER_PRINCIPAL: "https://p/", sat.WORKER_FIN: "https://f/"}
     app = sat.manifest(states, {sat.fmt(newest)}, newest, newest, bases)
     assert app["times"] == [sat.fmt(m) for m in [old] + fine_times[::-1]]
-    by_level = {lv["id"]: lv["times"] for lv in app["levels"]}
-    assert by_level[0] == by_level[5] == by_level[1] == app["times"]
+    # "times" absent : toutes les images du manifeste (niveaux 0, 0,08° et 1, contrat 2).
+    assert all("times" not in lv for lv in app["levels"] if lv["id"] in (0, 5, 1))
+    by_level = {lv["id"]: lv.get("times", app["times"]) for lv in app["levels"]}
     assert by_level[2] == [sat.fmt(fine_times[2]), sat.fmt(newest)]
     assert by_level[3] == [sat.fmt(m) for m in fine_times[::-1]]
     assert by_level[4] == [sat.fmt(fine_times[1]), sat.fmt(newest)]
     assert app["rain_times"] == [sat.fmt(newest)]
     assert [lv["id"] for lv in app["levels"]] == [0, 5, 1, 2, 3, 4]  # du plus grossier au plus fin
-    assert [lv["base"] for lv in app["levels"]] == ["https://p/"] * 2 + ["https://d/"] * 2 + ["https://f/"] * 2
-    assert app["rain_area"] == {"south": -70.0, "north": 70.0, "west": -70.0, "east": 70.0}
+    assert [lv["base"] for lv in app["levels"]] == ["https://p/", "https://f/", "https://p/", "https://p/", "https://f/", "https://f/"]
+    assert app["rain"]["zone"] == {"south": -70.0, "north": 70.0, "west": -70.0, "east": 70.0}
+    assert "rain_area" not in app
     # Chaque heure listée a toutes ses tuiles à ce niveau, et seulement elles.
-    by_base = {"https://p/": main, "https://d/": disc, "https://f/": fin}
+    by_base = {"https://p/": main, "https://f/": fin}
     for lv in app["levels"]:
         state = by_base[lv["base"]]
-        for text in lv["times"]:
+        for text in by_level[lv["id"]]:
             for row, col in calc.tiles_of(lv["id"]):
                 assert sat.tile_path(sat.parse(text), lv["id"], row, col) in state
 
@@ -326,17 +327,16 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     sat.send(first, newest, newest, api, log=lambda *_: None)
     sessions = [c for c in api.calls if c[1].endswith("assets-upload-session")]
     puts = [c[1] for c in api.calls if c[0] == "PUT"]
-    assert [p.split("/")[-1] for p in puts] == [sat.WORKER_FIN, sat.WORKER_DISQUE, sat.WORKER_PRINCIPAL]  # le manifeste en dernier
-    assert len(sessions) == 3
-    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == 3  # premier envoi : adresse workers.dev
+    assert [p.split("/")[-1] for p in puts] == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL]  # le manifeste en dernier
+    assert len(sessions) == 2
+    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == 2  # premier envoi : adresse workers.dev
     app = first.manifest
     assert app["times"] == [sat.fmt(newest)]
     # Ce que le second passage relira : le manifeste et les deux états, tels qu'envoyés.
     live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): first.new["/" + sat.MANIFESTE],
             (sat.WORKER_PRINCIPAL, sat.ETAT): first.new["/" + sat.ETAT]}  # le principal part en dernier : son état
-    for worker in (sat.WORKER_FIN, sat.WORKER_DISQUE):
-        live[(worker, sat.ETAT)] = json.dumps({"version": 1, "fichiers": first.state[worker]["fichiers"]}).encode()
-    assert len(first.state[sat.WORKER_DISQUE]["fichiers"]) == 140 and len(first.state[sat.WORKER_FIN]["fichiers"]) == 223
+    live[(sat.WORKER_FIN, sat.ETAT)] = json.dumps({"version": 1, "fichiers": first.state[sat.WORKER_FIN]["fichiers"]}).encode()
+    assert len(first.state[sat.WORKER_FIN]["fichiers"]) == 160 + 63 + 36
     for path in sat.fond_paths("g3", 12):
         live[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = first.new[path]
     second = make_passage(tmp_path / "b", live)
@@ -624,12 +624,14 @@ def test_niveau_008_cale_sur_le_niveau_1_et_niveau_4_vide_la_nuit():
     assert np.isnan(out[np.abs(lat5) > 76]).all()
     # La nuit : pas de niveau 4 ; sa liste "times" est vide, jamais absente (absente voudrait dire "toutes").
     newest = t("2026-12-02T18:40")
-    states = {sat.WORKER_PRINCIPAL: full_state([newest], levels=(0, 5)), sat.WORKER_DISQUE: full_state([newest], levels=(1, 2)),
-              sat.WORKER_FIN: full_state([newest], levels=(3,))}
+    states = {sat.WORKER_PRINCIPAL: full_state([newest], levels=(0, 1, 2)), sat.WORKER_FIN: full_state([newest], levels=(3, 5))}
     app = sat.manifest(states, set(), newest, newest, {w: w for w in states})
     level4 = next(lv for lv in app["levels"] if lv["id"] == 4)
     assert "times" in level4 and level4["times"] == []
-    assert all(isinstance(lv.get("times"), list) for lv in app["levels"])
+    assert [lv["id"] for lv in app["levels"] if "times" in lv] == [4]  # les autres ont toutes les images : champ omis
+    # Aucune image : chaque niveau dit "aucune" ([]), jamais "toutes".
+    empty = sat.manifest({w: {} for w in states}, set(), newest, newest, {w: w for w in states})
+    assert all(lv.get("times") == [] for lv in empty["levels"])
 
 
 
