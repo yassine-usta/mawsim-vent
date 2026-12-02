@@ -484,6 +484,19 @@ def test_an_online_entry_with_every_hour_past_is_not_kept(site, tmp_path, suffix
     assert "plus d'heure à venir" in capsys.readouterr().out
 
 
+def test_an_entry_already_kept_with_every_hour_past_is_removed(site, tmp_path, suffix, capsys):
+    """Au deuxième passage sans vagues, l'entrée en ligne est déjà "kept" : elle ne reste pas pour toujours, heures passées."""
+    wrangler = FakeWrangler()
+    live = {"layers": {"waves": {**waves_entry(), "kept": True}}}
+    late = dt.datetime(2026, 11, 22, tzinfo=dt.timezone.utc)
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live=live, read=wrangler.read, now=late) == 0
+    assert "waves" not in published_index(options(tmp_path).dossier)["layers"]
+    assert "plus d'heure à venir" in capsys.readouterr().out
+    # Tant qu'il lui reste une heure, elle reste, et reste marquée.
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live=live, read=wrangler.read, now=NOW) == 0
+    assert published_index(options(tmp_path).dossier)["layers"]["waves"] == live["layers"]["waves"]
+
+
 def test_waves_present_in_the_site_replace_the_online_entry(site, tmp_path, suffix):
     add_waves(site)
     wrangler = FakeWrangler()

@@ -320,15 +320,16 @@ def carry_kept(index, live, now=None):
     for key, entry in ((live or {}).get("layers") or {}).items():
         if not isinstance(entry, dict) or key in index.get("layers", {}):
             continue
-        if entry.get("kept"):
-            index.setdefault("layers", {})[key] = entry
-            carried.append(key)
-        elif key in CLOUDFLARE_SEUL and entry.get("path"):
+        if key in CLOUDFLARE_SEUL and entry.get("path"):
+            # Marquée "kept" ou non (une entrée déjà gardée au passage d'avant l'est), elle doit avoir une heure à venir.
             if expired(entry, now):
                 print(f"{worker_name(key)} : absente du site, et l'entrée en ligne n'a plus d'heure à venir : retirée de l'index", flush=True)
                 continue
             print(f"{worker_name(key)} : absente du site (calcul pas prêt ?), l'index garde l'entrée en ligne, marquée kept", flush=True)
             index.setdefault("layers", {})[key] = {**entry, "kept": True}
+            carried.append(key)
+        elif entry.get("kept"):
+            index.setdefault("layers", {})[key] = entry
             carried.append(key)
     return carried
 
