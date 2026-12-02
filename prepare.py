@@ -186,11 +186,23 @@ def prepare_models_only(args, chosen):
     ctx = Contexte(out=args.out, work=work, model=None, limit=args.limit, keep_files=bool(args.cache), weights=args.poids,
                    received=parse_time(args.received) if args.received else None)
     entries = source_modeles.prepare_models(ctx, chosen, log=lambda text: print(text, flush=True))
+    result = {"version": VERSION, "created": format_time(dt.datetime.now(dt.timezone.utc)), "models": entries}
+    height = prepare_icon_height(ctx)
+    if height:
+        result["height"] = height
     with open(os.path.join(args.out, "modeles.json"), "w", encoding="utf-8") as out:
-        json.dump({"version": VERSION, "created": format_time(dt.datetime.now(dt.timezone.utc)), "models": entries}, out,
-                  ensure_ascii=False, indent=1)
+        json.dump(result, out, ensure_ascii=False, indent=1)
     print_models(ctx, started)
     return 0 if entries else 1
+
+
+def prepare_icon_height(ctx):
+    """L'altitude d'ICON mondial (h/), qui accompagne les modèles fins : None si elle n'a pu être faite."""
+    try:
+        return source_modeles.icon_height(ctx, log=lambda text: print(text, flush=True))
+    except Exception as error:
+        print(f"Altitude d'ICON mondial laissée ({type(error).__name__} : {error})", flush=True)
+        return None
 
 
 def print_models(ctx, started):
@@ -242,6 +254,10 @@ def main(argv=None):
         sub = Contexte(out=ctx.out, work=ctx.work, model=None, limit=ctx.limit, keep_files=ctx.keep_files,
                        weights=ctx.weights)
         index["models"] = source_modeles.prepare_models(sub, chosen, log=lambda text: print(text, flush=True))
+        # Champ ajouté le 2 décembre 2026 (couloir A4) : l'altitude d'ICON mondial et sa part de mer (h/), tuiles fixes.
+        height = prepare_icon_height(sub)
+        if height:
+            index["height"] = height
         print_models(sub, models_started)
     if "vent" not in entries:
         print("Attention : ce site n'a pas le vent, il ne doit pas être publié.", flush=True)

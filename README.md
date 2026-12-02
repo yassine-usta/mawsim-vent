@@ -192,6 +192,10 @@ python prepare.py sortie --modeles icon2i,iconeu --seulement-modeles --limit 2 -
 - **Choix du calcul** : le dernier complet ; pour ICON-EU, le dernier calcul principal (0, 6, 12, 18 h : les autres ne vont
   qu'à 30 h) ; pour GFS, le dernier que les deux jeux ont complet. Un calcul plus ancien que `latest.json` est décrit par la
   liste des fichiers du serveur.
+- **L'altitude et la part de mer** de chaque modèle (fichier fixe `HSURF.om`, la mer y vaut -999), en tuiles sans heure :
+  `<clé>/h/` (`models.<clé>.height`) et, pour ICON mondial, `h/` (champ racine `height`), écrites avec les modèles. Rouge et
+  vert : altitude en demi-mètres depuis -500 m ; bleu : part de mer. L'app s'en sert pour corriger la température par le
+  relief et séparer la terre de la mer comme le modèle les voit.
 - Un modèle qui échoue est laissé, sans retenir les autres ni ICON mondial.
 - Les tuiles sont encodées par plusieurs fils (`WRITERS`, au plus 8) : Pillow lâche le verrou de Python pendant l'encodage.
 

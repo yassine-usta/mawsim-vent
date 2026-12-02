@@ -224,6 +224,93 @@ def write_hour(ctx, layout, hour, valid, span, coordinates):
     return done
 
 
+# L'altitude de chaque modèle et sa part de mer (tuiles fixes, sans heure), pour que l'app corrige la température par le
+# relief (l'écart entre l'altitude du modèle et celle du lieu) et sépare la terre de la mer comme le modèle les voit.
+
+HSURF = "https://openmeteo.s3.us-west-2.amazonaws.com/data/{dataset}/static/HSURF.om"
+HEIGHT_FOLDER = "h"
+HEIGHT_LOW = -500.0  # m (la mer Morte est vers -430 m)
+HEIGHT_QUANTUM = 0.5  # m par pas : jusqu'à 32 267 m sur deux octets
+SEA_MARK = -998.0  # Open-Meteo met -999 aux mailles de mer du modèle (relevé du 2 décembre 2026, tous les jeux)
+
+
+def read_hsurf(path):
+    """L'altitude du modèle (m), à plat, du fichier fixe d'Open-Meteo (HSURF.om : la racine est le tableau)."""
+    from omfiles import OmFileReader
+
+    reader = OmFileReader.from_path(path)
+    try:
+        return np.asarray(reader.read_array(tuple(slice(None) for _ in reader.shape)), dtype=np.float32).reshape(-1)
+    finally:
+        reader.close()
+
+
+def fetch_hsurf(folder, dataset, download, cells=None, log=print):
+    """L'altitude de [dataset], téléchargée une fois dans [folder] ; retéléchargée une fois si elle est illisible ou n'a
+    pas [cells] points."""
+    os.makedirs(folder, exist_ok=True)
+    path = os.path.join(folder, f"altitude-{dataset}.om")
+    for attempt in (1, 2):
+        if not os.path.exists(path):
+            download(HSURF.format(dataset=dataset), path)
+        try:
+            values = read_hsurf(path)
+        except Exception as error:
+            if attempt == 2:
+                raise grilles.GridError(f"altitude illisible ({error})") from error
+        else:
+            if cells is None or values.size == cells:
+                return values
+            if attempt == 2:
+                raise grilles.GridError(f"altitude de {values.size} points, la grille en a {cells}")
+        log(f"  Altitude gardée de {dataset} illisible ou d'une autre grille : retéléchargée.")
+        os.remove(path)
+
+
+def height_fields(values):
+    """(altitude, part de mer) d'une altitude d'Open-Meteo : la mer (-999) compte 0 m et 1 de mer."""
+    sea = values <= SEA_MARK
+    return np.where(sea, 0.0, values).astype(np.float32), sea.astype(np.float32)
+
+
+def height_channels(elevation, sea):
+    """Rouge et vert : altitude sur deux octets (demi-mètres depuis -500 m) ; bleu : part de mer (0 à 255)."""
+    high, low = outils.encode_wide(elevation, HEIGHT_LOW, HEIGHT_QUANTUM)
+    return [high, low, np.round(np.clip(sea, 0.0, 1.0) * 255.0).astype(np.uint8)]
+
+
+def height_encoding():
+    return {"height": {"channels": "red,green", "low": HEIGHT_LOW, "quantum": HEIGHT_QUANTUM, "unit": "m"},
+            "sea": {"channel": "blue", "scale": 255, "unit": "part de la maille en mer, de 0 à 1"},
+            "tile": {"cells": outils.CELLS, "north_up": True}}
+
+
+def model_height(ctx, layout, nearest, folder, log=print):
+    """Les tuiles fixes de l'altitude d'un modèle fin et leur entrée (models.<clé>.height)."""
+    model = layout.model
+    values = fetch_hsurf(folder, model.dataset, ctx.tools.download, model.source.cells, log)
+    elevation, sea = height_fields(nearest.apply(values))
+    write_family(layout, os.path.join(ctx.out, model.key, HEIGHT_FOLDER), [elevation, sea], [False, False], height_channels)
+    return {"dataset": model.dataset, "path": f"{model.key}/{HEIGHT_FOLDER}/{{level}}/{{row}}-{{col}}.png",
+            **height_encoding(), "levels": [level_entry(layout, level) for level in model.levels],
+            "zone": zone_entry(layout.zone)}
+
+
+def icon_height(ctx, dataset="dwd_icon_global_native", log=print):
+    """Les tuiles fixes de l'altitude d'ICON mondial (h/, niveaux 0 à 2 comme le vent) et leur entrée (index["height"]),
+    regrillées par les poids d'ICON (regrille.py) : la même maille que ses tuiles."""
+    folder = ctx.weights or ctx.work
+    values = fetch_hsurf(os.path.join(folder, "modeles"), dataset, ctx.tools.download, log=log)
+    weights = regrille.load_or_build(folder, dataset, values.size, ctx.tools.download, log=log)
+    elevation, sea = height_fields(weights.apply(values, regrille.NEAREST))
+    outils.write_tiles(lambda factor: height_channels(outils.coarser(elevation, factor), outils.coarser(sea, factor)),
+                       weights.step, os.path.join(ctx.out, HEIGHT_FOLDER))
+    return {"dataset": dataset, "path": HEIGHT_FOLDER + "/{level}/{row}-{col}.png", **height_encoding(),
+            "levels": [{"id": i, "step": step, "span": step * outils.CELLS, "rows": int(round(180 / (step * outils.CELLS))),
+                        "cols": int(round(360 / (step * outils.CELLS)))} for i, step in enumerate(outils.LEVELS)],
+            "zone": None}
+
+
 MODULES = {"vent": vent, "air": air, "ciel": ciel, "nuages": nuages, "precipitations": precipitations, "soleil": soleil}
 
 
@@ -313,6 +400,11 @@ def prepare_model(ctx, model, log=print):
     if model.native_zone:
         zone = grilles.inner_zone(nearest.covered(model.km), window, model.zone)
     layout = Layout(model, window, zone)
+    try:
+        height = model_height(ctx, layout, nearest, folder, log)
+    except Exception as error:  # l'altitude manque : les couches du modèle restent utiles
+        log(f"  Altitude de {model.key} laissée ({type(error).__name__} : {error})")
+        height = None
     extra = None
     if model.complement:
         dataset, source, names = model.complement
@@ -371,7 +463,7 @@ def prepare_model(ctx, model, log=print):
             layers["wind" if name == "vent" else MODULES[name].LAYER] = family_entry(sub, layout, name, done[name])
     return {"name": model.name, "dataset": model.dataset, "km": model.km, "grid": model.source.kind,
             **sub.provenance(), "source": model.attribution, "zone": zone_entry(zone),
-            "levels": list(model.levels), "layers": layers}
+            "levels": list(model.levels), "layers": layers, **({"height": height} if height else {})}
 
 
 def prepare_models(ctx, models, log=print):

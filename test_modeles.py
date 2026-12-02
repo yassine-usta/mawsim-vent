@@ -259,6 +259,13 @@ class TestGrandeurs:
         h.close()
         assert h.readers[0][0].closed
 
+    def test_height_fields_mark_the_sea(self):
+        elevation, sea = source_modeles.height_fields(np.array([-999.0, -24.0, 1500.0], dtype=np.float32))
+        assert elevation.tolist() == [0.0, -24.0, 1500.0] and sea.tolist() == [1.0, 0.0, 0.0]
+        high, low, blue = source_modeles.height_channels(elevation, sea)
+        steps = high.astype(int) * 256 + low
+        assert (-500.0 + steps * 0.5).tolist() == [0.0, -24.0, 1500.0] and blue.tolist() == [255, 0, 0]
+
     def test_needed_reads_only_what_the_dataset_has(self):
         names = source_modeles.needed(modeles.MODELS["icon2i"], ("wind_speed_10m", "wind_direction_10m", "temperature_2m",
                                                                   "shortwave_radiation", "weather_code"))
@@ -330,6 +337,14 @@ def write_hour_file(path, fields, shape):
     writer.close(writer.write_group("", children))
 
 
+def write_hsurf(path, values, shape):
+    """Un HSURF.om d'essai, rangé comme celui d'Open-Meteo : la racine est le tableau."""
+    writer = omfiles.OmFileWriter.at_path(str(path))
+    root = writer.write_array(np.asarray(values, dtype=np.float32).reshape(shape), chunks=[16, 16], scale_factor=1.0,
+                              name="")
+    writer.close(root)
+
+
 class Server:
     def __init__(self, files):
         self.files = files
@@ -369,6 +384,16 @@ class TestPassage:
         info["variables"] = ["wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "temperature_2m", "cloud_cover",
                              "pressure_msl", "cloud_cover_low", "cloud_cover_mid", "cloud_cover_high", "precipitation",
                              "snowfall_water_equivalent", "shortwave_radiation", "direct_radiation"]
+        downloads = []
+
+        def download(url, path, tries=4):
+            downloads.append(url)
+            if url != source_modeles.HSURF.format(dataset="essai_reg"):
+                raise OSError(f"hors ligne : {url}")  # ICON mondial : son altitude est laissée
+            # La moitié sud (30 à 35° N) en mer, puis 100 m par degré au-delà de 35° N.
+            write_hsurf(path, np.where(lat < 35.0, -999.0, (lat - 35.0) * 100.0), ESSAI.source.shape)
+
+        monkeypatch.setattr(outils, "download", download)
         monkeypatch.setattr(outils, "fetch_json", lambda url, timeout=60: info)
         monkeypatch.setattr(lecture_natif, "fetch_range", server.fetch)
         monkeypatch.setattr(lecture_natif, "fetch_tail", server.tail)
@@ -378,6 +403,7 @@ class TestPassage:
                              "--received", "2026-12-02T15:00Z", *extra_args])
         assert code == 0
         with open(os.path.join(site, "modeles.json"), encoding="utf-8") as source:
+            self.downloads = downloads
             return site, json.load(source)
 
     def test_entry_has_its_own_run_zone_levels_and_layers(self, tmp_path, monkeypatch):
@@ -428,6 +454,23 @@ class TestPassage:
         assert (rain[1] / 255) ** 2 * precipitations.RATE_MAX == pytest.approx(0.5, abs=0.1)
         sun = np.asarray(Image.open(os.path.join(site, "essai", "r", stamp, "2", "2-4.png")))[::-1][140, 40].astype(float)
         assert sun[0] * soleil.RADIATION_QUANTUM == pytest.approx(300.0, abs=5.0)  # direct 200 + diffus 100
+
+    def test_model_height_and_sea_share(self, tmp_path, monkeypatch):
+        site, index = self.site(tmp_path, monkeypatch)
+        height = index["models"]["essai"]["height"]
+        assert height["path"] == "essai/h/{level}/{row}-{col}.png" and height["dataset"] == "essai_reg"
+        assert height["height"]["low"] == source_modeles.HEIGHT_LOW and [lv["id"] for lv in height["levels"]] == [1, 2]
+        assert "height" not in index  # l'altitude d'ICON mondial n'a pu être téléchargée : laissée, sans rien retenir
+        tile = np.asarray(Image.open(os.path.join(site, "essai", "h", "2", "2-4.png")))[::-1].astype(int)
+        land, sea = tile[152, 40], tile[128, 40]  # 38° N (300 m) et 32° N (mer)
+        assert -500.0 + (land[0] * 256 + land[1]) * 0.5 == pytest.approx(300.0) and land[2] == 0
+        assert -500.0 + (sea[0] * 256 + sea[1]) * 0.5 == 0.0 and sea[2] == 255
+        coarse = np.asarray(Image.open(os.path.join(site, "essai", "h", "1", "1-2.png")))[::-1].astype(int)
+        assert 0 < coarse[70, 20, 2] < 255  # 35° N au demi-degré : la côte, une part de mer entre les deux
+        # Un second passage relit l'altitude gardée sans la retélécharger.
+        first = self.downloads.count(source_modeles.HSURF.format(dataset="essai_reg"))
+        self.site(tmp_path, monkeypatch)
+        assert first == 1 and self.downloads.count(source_modeles.HSURF.format(dataset="essai_reg")) == 0
 
     def test_a_failing_model_leaves_the_others(self, tmp_path, monkeypatch):
         monkeypatch.setattr(outils, "fetch_json", lambda url, timeout=60: (_ for _ in ()).throw(OSError("hors ligne")))
