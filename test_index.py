@@ -65,7 +65,9 @@ class TestChampsAnciens:
 
     def test_old_fields_are_all_still_there_only_new_ones_were_added(self, small_site):
         _, index = small_site
-        assert set(index) - set(OLD_ROOT) == {"received", "source_modified", "created", "layers"}
+        # source_model (2 décembre 2026) : le jeu de données lu, ICON sur sa grille native ; "model" garde "dwd_icon".
+        assert set(index) - set(OLD_ROOT) == {"received", "source_modified", "created", "layers", "source_model"}
+        assert index["model"] == "dwd_icon" and index["source_model"] == "dwd_icon_global_native"
         assert set(index["layers"]["air"]) - set(OLD_LAYERS["air"]) == {"model", "run", "received", "source_modified"}
         assert set(index["layers"]["sky"]) - set(OLD_LAYERS["sky"]) == {"model", "run", "received", "source_modified"}
 

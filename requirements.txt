@@ -1,3 +1,5 @@
 omfiles>=1.2.0
 numpy>=2.0
 pillow>=11.0
+# Calcul des poids du regrillage de la grille native d'ICON (regrille.py), une fois puis gardés en cache.
+scipy>=1.13

@@ -8,14 +8,15 @@ sa carte.
 Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouveau calcul du modèle ICON
 (quatre par jour). Si oui, deux temps, séparés :
 
-1. **Préparer** (`prepare.py`) : télécharge, heure par heure, le fichier mondial de la prévision (un seul
-   téléchargement par heure, partagé par les familles qui le lisent), écrit les tuiles PNG de 181 x 181 points
-   à trois finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site
-   est écrit dans un dossier.
+1. **Préparer** (`prepare.py`) : lit, heure par heure, le fichier mondial de la prévision (une seule lecture par
+   heure, partagée par les familles qui le lisent ; pour ICON, seules les grandeurs utiles, regrillées depuis la
+   grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
+   finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
+   dans un dossier.
 2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur GitHub Pages (voir "Publication").
 
-Un calcul pèse environ 130 Mo. L'application ne télécharge que les tuiles de la partie de la carte qu'elle
-montre : quelques dizaines de Ko par image.
+Une heure d'ICON pèse environ 130 Mo chez Open-Meteo, dont l'atelier ne lit qu'une vingtaine. L'application ne
+télécharge que les tuiles de la partie de la carte qu'elle montre : quelques dizaines de Ko par image.
 
 ## Les familles
 
@@ -28,7 +29,7 @@ d'index. La liste des familles est `FAMILIES`, dans `prepare.py`, et nulle part 
 | `air`      | `familles/air.py`      | ICON : température, nébulosité      | `a/`   | `layers.air`       |
 | `ciel`     | `familles/ciel.py`     | ICON : pression, pluie              | `s/`   | `layers.sky`       |
 | `nuages`   | `familles/nuages.py`   | ICON : nuages bas, moyens, hauts    | `n/`   | `layers.clouds`    |
-| `precipitations` | `familles/precipitations.py` | ICON : pluie, neige, neige roulée | `p/` | `layers.precipitation` |
+| `precipitations` | `familles/precipitations.py` | ICON : pluie, neige, reste du total | `p/` | `layers.precipitation` |
 | `soleil`   | `familles/soleil.py`   | ICON : rayonnement, ensoleillement  | `r/`   | `layers.sun`       |
 | `poussiere` | `familles/poussiere.py` | CAMS : poussière au sol, épaisseur optique | `d/` | `layers.dust` |
 | `uv`       | `familles/uv.py`       | CAMS : indice UV, indice UV par ciel clair | `u/` | `layers.uv` |
@@ -37,13 +38,15 @@ d'index. La liste des familles est `FAMILIES`, dans `prepare.py`, et nulle part 
 | `feu`      | `familles/feu.py`      | GWIS : danger de feu                | `f/`   | `layers.fire`      |
 
 Les familles `vent`, `air`, `ciel`, `nuages`, `precipitations` et `soleil` lisent le même fichier horaire d'ICON :
-`source_icon.py` le télécharge une fois par heure et le prête à chacune. `poussiere` et `uv` lisent le fichier horaire de CAMS (`cams_global` chez Open-Meteo, son propre calcul) :
+`source_icon.py` le lit une fois par heure (les grandeurs de `NATIVE_FIELDS`, regrillées) et le prête à chacune. `poussiere` et `uv` lisent le fichier horaire de CAMS (`cams_global` chez Open-Meteo, son propre calcul) :
 `source_cams.py` le télécharge une fois par heure pour les deux. `eau`, `courants` et `feu` ont chacune leur
 source ; leur logique est dans `mer.py` et `feu.py`, les modules de `familles/` en sont l'entrée.
 
 Options de `prepare.py` : `--limit N` (nombre d'heures, pour les essais), `--cache DOSSIER` (garde les fichiers
 téléchargés), `--no-sea`, `--no-fire`, `--published URL` (rien n'est refait si ce calcul est déjà publié),
-`--fire-cache DOSSIER`, et pour les essais `--familles vent,air` (seulement ces familles : un site sans le vent
+`--fire-cache DOSSIER`, `--model` (le jeu de données d'Open-Meteo du modèle principal : `dwd_icon_global_native` par
+défaut ; `dwd_icon`, l'ancienne grille régulière, figée depuis le 30 novembre 2026), `--poids DOSSIER` (où garder les
+poids du regrillage ; par défaut le dossier des téléchargements), et pour les essais `--familles vent,air` (seulement ces familles : un site sans le vent
 n'est pas publiable, `publier.py` le refuse) et `--received AAAA-MM-JJThh:mmZ` (voir "L'index").
 
 ### Ajouter une famille
@@ -103,6 +106,54 @@ Sens de `received` selon la famille :
 Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
 jours et demi.
 
+## ICON sur sa grille native
+
+Depuis le 30 novembre 2026, le service météo allemand (DWD) ne publie plus ICON sur grille régulière, seulement sur sa
+grille native icosaédrique ([annonce du DWD](https://www.dwd.de/DE/leistungen/opendata/neuigkeiten/opendata_november2026_1.html),
+[ticket d'Open-Meteo](https://github.com/open-meteo/open-meteo/issues/2377)). `data_spatial/dwd_icon` chez Open-Meteo est
+figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_spatial/dwd_icon_global_native` (variable
+`MODELE` de `vent.yml` et du minuteur) et le regrille lui-même.
+
+- **La grille native** (R03B07) : 2 949 120 triangles d'environ 13 km. Chaque fichier horaire donne, pour chacune de ses
+  123 grandeurs, un tableau (1, 2 949 120) : une valeur par triangle, prise à son centre. La position des centres est dans
+  un fichier fixe d'Open-Meteo, `data/dwd_icon_global_native/static/coordinates.om` (latitude et longitude, 18 Mo).
+- **Lecture partielle** (`lecture_natif.py`) : un fichier horaire pèse environ 130 Mo, mais le format .om range chaque
+  grandeur d'un seul tenant. omfiles lit le fichier à travers une petite source de type fsspec qui demande au serveur des
+  blocs de 1 Mio (requêtes `Range`) et ne redemande jamais un bloc reçu ; les 15 grandeurs des familles sont lues en
+  parallèle. Mesure : 16 à 26 Mo par heure au lieu de 128 à 139 Mo pour le fichier natif entier (165 Mo pour
+  l'ancien fichier régulier). Avec `--cache`, les blocs reçus sont gardés
+  (`<modèle>-<calcul>-<heure>.blocs.npz`).
+- **Regrillage** (`regrille.py`) : vers la grille régulière d'avant, 0,125° (1441 lignes du pôle Sud au pôle Nord,
+  2880 colonnes depuis -180°), que les familles reçoivent comme avant. Deux méthodes, choisies par grandeur
+  (`regrille.METHODS`, et `regrille.DEFAULT` pour les autres) :
+  - plus proche voisin, par défaut : la valeur de la cellule native la plus proche. C'est ce qu'était l'ancienne grille
+    régulière d'ICON chez Open-Meteo (mesure du 2 décembre 2026 : 0,0005 °C d'écart moyen, tuiles identiques à 99,5 %
+    des octets) et ce que rend l'API au point : la carte montre le même chiffre que l'accueil de l'app ;
+  - barycentrique (linéaire), disponible : les centres des triangles sont reliés par une triangulation de Delaunay sur
+    la sphère (l'enveloppe convexe des points de la sphère unité, par scipy), et chaque point régulier prend la moyenne
+    pondérée des trois centres du triangle qui le contient. Continue et sans dépassement, elle lisse un peu et s'écarte
+    de l'API (0,12 °C d'écart moyen à l'ancienne grille, 12,96 °C à Tunis contre 12,1 °C) ; c'est pourquoi elle n'est
+    pas la méthode par défaut.
+- **Les poids** : le plus proche voisin seul tant qu'aucune grandeur n'est en barycentrique (16 Mio, 2 s, 0,5 Gio de
+  mémoire) ; la partie barycentrique (trois centres et trois poids par point) n'est calculée que si une grandeur la
+  demande (111 Mio, 40 s environ, 2,2 Gio). Ils sont gardés dans le dossier `--poids`, que `vent.yml` garde dans le cache
+  d'Actions (clé `poids-<modèle>-<empreinte de regrille.py>-<ETag des coordonnées>`). Ils sont refaits quand ils ne
+  conviennent plus : autre version, autre maille, autre nombre de centres que le fichier horaire (les coordonnées sont
+  alors retéléchargées), partie barycentrique manquante, ou coordonnées republiées par Open-Meteo avec d'autres centres
+  (ETag changé et empreinte `grid_hash` différente). Une faute qui demeure lève `regrille.GridError`, et non une
+  `ValueError` : le journal dit que la grille a changé, pas qu'une grandeur manque. Les appliquer prend quelques dizaines
+  de millisecondes par grandeur.
+- **Le réseau** : environ 28 requêtes par heure, 2 600 par passage. La taille du fichier vient de l'en-tête
+  `Content-Range` de la première requête, qui demande le dernier bloc (pas de requête HEAD). Chaque requête est reprise
+  quatre fois en tout après une erreur passagère (coupure, délai, 5xx, réponse tronquée en plein corps ou plus courte que
+  la plage) ; 403, 404 et 416 ne sont pas repris. Une coupure qui persiste fait échouer l'heure avec son erreur, jamais
+  avec "grandeur absente".
+- **L'index** garde `"model": "dwd_icon"`, que l'app connaît (elle affiche "ICON"), à la racine et dans chaque famille
+  d'ICON ; il gagne à la racine `"source_model": "dwd_icon_global_native"`, le jeu de données lu. Chemins, canaux, codages
+  et autres champs ne changent pas.
+- Pour comparer, `python prepare.py sortie --model dwd_icon --limit 2` refait encore les tuiles depuis l'ancienne grille
+  régulière (le calcul du 30 novembre 12 h, tant qu'Open-Meteo le garde).
+
 ## Lire une tuile
 
 Le nord est en haut. Chaque tuile partage sa dernière ligne et sa dernière colonne avec ses voisines.
@@ -120,8 +171,10 @@ Trois familles horaires d'ICON pour les couches Nuages et Soleil de l'applicatio
 tuiles que l'air et le ciel. La note de format complète (décodage, plages, exemples) est tenue à côté de l'application.
 
 - `n/` (nuages) : rouge, nuages bas ; vert, moyens ; bleu, hauts. De 0 à 100 %, octet = % x 2,5. Valeurs de l'instant.
-- `p/` (précipitations) : rouge, pluie (pluie et averses) ; vert, neige (en eau) ; bleu, neige roulée (le reste du total
-  d'ICON, gardé au-delà de 0,25 mm sur le pas pour ne pas prendre les arrondis pour de la neige roulée). En mm par heure,
+- `p/` (précipitations) : rouge, pluie (pluie et averses) ; vert, neige (en eau) ; bleu, le reste du total d'ICON,
+  gardé au-delà de 0,25 mm sur le pas (clé d'index `graupel`). Ce reste, pris d'abord pour de la neige roulée, n'était que
+  la pluie ou la neige faibles que perdait l'ancienne grille régulière ; sur la grille native il ne dépasse pas 0,10 mm et
+  le canal bleu reste vide (mesure du 2 décembre 2026). En mm par heure,
   moyenne du pas écoulé, racine jusqu'à 60 comme la pluie du ciel : `valeur = (octet / 255)² x 60`. La pluie du ciel (`s/`)
   reste le total, inchangée.
 - `r/` (soleil) : rouge, rayonnement global (direct + diffus, W/m², octet x 5) ; vert, ensoleillement (minutes de soleil par
@@ -384,10 +437,13 @@ La tâche planifiée de `vent.yml` reste un filet de secours, si le minuteur se 
 
 ```
 pip install -r requirements.txt pytest
-python prepare.py sortie --limit 2
+python prepare.py sortie --limit 2 --cache cache --poids poids
 python prepare.py sortie --limit 2 --familles vent,air --no-fire
 python -m pytest
 ```
+
+Le premier passage calcule les poids du regrillage (2 s environ au plus proche voisin) ; les suivants les relisent du
+dossier `--poids`.
 
 `python comparer.py ANCIEN NOUVEAU` compare deux sites préparés : mêmes tuiles octet pour octet, mêmes champs
 d'index (hors `created`), et liste les champs que le nouveau ajoute. C'est la preuve qu'un changement de
@@ -395,8 +451,8 @@ l'atelier ne modifie pas ce que lit l'application.
 
 ## Sources et licence des données
 
-Données météo : [Open-Meteo](https://open-meteo.com) (CC BY 4.0), modèle ICON du Deutscher Wetterdienst.
-Open-Meteo ne garantit ni l'exactitude ni la continuité de ces fichiers.
+Données météo : [Open-Meteo](https://open-meteo.com) (CC BY 4.0), modèle ICON du Deutscher Wetterdienst, lu sur sa
+grille native et regrillé par l'atelier. Open-Meteo ne garantit ni l'exactitude ni la continuité de ces fichiers.
 
 Relevés des stations : "Source : Deutscher Wetterdienst". Le DWD publie ses données ouvertes sous licence Creative Commons
 BY 4.0 (conditions d'utilisation : https://www.dwd.de/EN/service/legal_notice/legal_notice_node.html ; règles de mention de la

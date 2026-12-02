@@ -1,6 +1,7 @@
 """Contrôle de vent.yml ("Y a-t-il un nouveau calcul ?") : faut-il préparer et publier ?
 
-Usage (dans le workflow) : python controle.py --source URL --modele dwd_icon --index URL [--index URL...] [--forcer]
+Usage (dans le workflow) : python controle.py --source URL --modele dwd_icon_global_native --index URL [--index URL...]
+        [--forcer]
 Écrit `publier=oui|non` et `vu=AAAA-MM-JJThh:mmZ` dans $GITHUB_OUTPUT (ou les affiche hors de GitHub).
 
 - Le calcul en ligne est le PLUS ANCIEN des index donnés (Pages, et Cloudflare quand il est allumé) : un hébergement

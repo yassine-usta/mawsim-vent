@@ -79,7 +79,9 @@ def icon_fields(gust=True):
 
 
 def install_fake_icon(monkeypatch, latest=None, fields=None):
-    """Remplace le réseau et omfiles : latest.json, le téléchargement et la lecture des fichiers."""
+    """Remplace le réseau et omfiles : latest.json, le téléchargement et la lecture des fichiers. Vaut pour les deux
+    formes du modèle : la régulière (fichier entier téléchargé puis lu par open_reader) et la native (lue par
+    open_native, ici remplacée par le même faux lecteur, déjà regrillé : regrille.py a ses propres essais)."""
     latest = latest or fake_latest()
     fields = fields or icon_fields()
     downloads = []
@@ -89,9 +91,14 @@ def install_fake_icon(monkeypatch, latest=None, fields=None):
         with open(path, "wb") as out:
             out.write(b"om")
 
+    def open_native(ctx, url, stem):
+        downloads.append(url)
+        return source_icon.open_reader(stem + ".om")  # lu à l'appel : un essai peut remplacer open_reader
+
     monkeypatch.setattr(prepare, "fetch_json", lambda url, timeout=60: latest)
     monkeypatch.setattr(outils, "download", download)
     monkeypatch.setattr(source_icon, "open_reader", lambda path: FakeReader(fields))
+    monkeypatch.setattr(source_icon, "open_native", open_native)
     return downloads
 
 

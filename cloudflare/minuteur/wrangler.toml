@@ -17,8 +17,9 @@ crons = ["*/5 * * * *"]
 
 [vars]
 SOURCE = "https://openmeteo.s3.us-west-2.amazonaws.com/data_spatial"
-# Le modèle principal, le même que MODELE dans vent.yml, et celui de CAMS.
-MODELE = "dwd_icon"
+# Le modèle principal, le même que MODELE dans vent.yml (ICON sur sa grille native depuis le 2 décembre 2026 : "dwd_icon"
+# est figé chez Open-Meteo), et celui de CAMS.
+MODELE = "dwd_icon_global_native"
 MODELE_CAMS = "cams_global"
 GITHUB_API = "https://api.github.com"
 BRANCHE = "main"

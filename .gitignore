@@ -11,3 +11,7 @@ node_modules/
 stations-site/
 stations-etat/
 cloudflare-envoi-stations/
+poids/
+poids-icon/
+cache/
+*.blocs.npz
