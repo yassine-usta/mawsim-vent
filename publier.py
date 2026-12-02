@@ -118,6 +118,13 @@ WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "preci
 # Les familles d'un autre calcul que celui d'ICON (clés d'index), dont l'entrée en ligne est gardée quand le site ne les a
 # pas (carry_kept). Le nom vient du temps où GitHub Pages ne les recevait pas.
 CLOUDFLARE_SEUL = ("waves",)
+# Ordre d'envoi (clés d'index) : les familles les moins regardées d'abord, le vent (None) en dernier, juste avant l'index.
+# Avec les chemins versionnés, un Worker envoyé sert déjà les nouveaux dossiers alors que l'index en ligne donne encore
+# les anciens : ses tuiles pas encore sur le téléphone rendent 404 jusqu'à l'index. Le vent, couche d'ouverture de la
+# carte, n'a plus que le temps de l'envoi de l'index (une vingtaine de secondes). Une famille absente de la liste (un
+# modèle ajouté) part la première.
+ORDRE_ENVOI = ("fire", "dust", "uv", "sun", "current", "sea", "waves", "sky", "clouds", "precipitation", "air", None)
+ESSAIS_INDEX = 2  # envois de l'index après un échec, de deux essais de wrangler chacun : quatre essais en tout
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
 # Limites des fichiers statiques des Workers, offre gratuite (https://developers.cloudflare.com/workers/platform/limits/).
@@ -401,18 +408,30 @@ def print_report(families, carried):
     print(f"{'total':<26}{total_files:>10}{total_bytes / 1048576:>10.1f}", flush=True)
 
 
+def send_order(families):
+    """Les familles dans l'ordre d'envoi (ORDRE_ENVOI) : inconnues d'abord, dans leur ordre, le vent en dernier."""
+    rank = {key: place for place, key in enumerate(ORDRE_ENVOI)}
+    return sorted(families, key=lambda family: rank.get(family["key"], -1))
+
+
 def publish_families(families, index, live, deploy, read):
-    """Envoie les familles et tient leur entrée à jour dans [index]. Rend les noms des familles en échec, et si l'index
-    reste publiable (faux seulement si le vent échoue sans entrée en ligne à garder). Laisse passer
-    RefusAuthentification."""
+    """Envoie les familles (dans l'ordre de send_order) et tient leur entrée à jour dans [index]. Rend les noms des
+    familles en échec, et si l'index reste publiable (faux seulement si le vent échoue sans entrée en ligne à garder).
+    Laisse passer RefusAuthentification."""
     failures, publishable = [], True
-    for family in families:
+    for family in send_order(families):
         key = family["key"]
         if served_fingerprint(family["base"], read) == family["deployed"]:
             print(f"{family['worker']} : inchangé (d'après l'empreinte qu'il sert), pas renvoyé", flush=True)
             continue
         print(f"{family['worker']} : envoi de {family['files']} fichiers ({family['bytes'] / 1048576:.0f} Mio)", flush=True)
         if deploy(family["folder"]):
+            continue
+        # wrangler a pu échouer après la mise en ligne (délai dépassé pendant l'attente de la réponse) : si le Worker sert
+        # déjà le nouvel envoi, l'ancienne entrée pointerait vers des dossiers qu'il n'a plus. La nouvelle est gardée.
+        if served_fingerprint(family["base"], read) == family["deployed"]:
+            print(f"{family['worker']} : wrangler a échoué, mais le Worker sert déjà le nouvel envoi : nouvelle entrée gardée",
+                  flush=True)
             continue
         failures.append(family["label"])
         online = get_entry(live, key)
@@ -425,6 +444,17 @@ def publish_families(families, index, live, deploy, read):
             print(f"{family['worker']} : échec, famille retirée de l'index", flush=True)
             index.get("layers", {}).pop(key, None)
     return failures, publishable
+
+
+def deploy_index(deploy, folder):
+    """Envoie l'index, jusqu'à ESSAIS_INDEX fois : les familles sont déjà en ligne, et un index en retard laisse l'app sur
+    des chemins que leurs Workers ne servent plus."""
+    for attempt in range(1, ESSAIS_INDEX + 1):
+        if deploy(folder):
+            return True
+        if attempt < ESSAIS_INDEX:
+            print(f"L'index n'est pas parti (envoi {attempt} sur {ESSAIS_INDEX}) : nouvel envoi.", flush=True)
+    return False
 
 
 def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_json, now=None):
@@ -483,7 +513,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
             print("Le vent n'a pas pu être envoyé, et aucun index en ligne ne dit ce que sert son Worker : l'index n'est pas "
                   "renvoyé.")
             return 1
-        if not deploy(write_index(envoi, index)):
+        if not deploy_index(deploy, write_index(envoi, index)):
             print("L'index n'a pas pu être envoyé : l'app lit encore celui d'avant.")
             return 1
     except RefusAuthentification as refused:

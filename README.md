@@ -471,12 +471,14 @@ touchées.
    `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
    ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
    le job finit en échec. Pour le vent, qui porte l'index, cela arrête tout avant le premier envoi ;
-2. envoie par `wrangler deploy` les familles qui ont changé, puis l'index, toujours en dernier. Chaque Worker de
+2. envoie par `wrangler deploy` les familles qui ont changé, les moins regardées d'abord et le vent en dernier
+   (`ORDRE_ENVOI`), puis l'index, toujours en dernier (deux envois de deux essais au plus). Chaque Worker de
    famille sert un fichier `empreinte.json` (ses tuiles, ses en-têtes et sa configuration) : une famille dont le Worker
    sert déjà la même empreinte n'est pas renvoyée (le feu, refait une fois par jour), et une empreinte illisible fait
    envoyer. La décision croit donc ce que sert le Worker, pas l'index ;
-3. si l'envoi d'une famille échoue (deux essais), l'index garde l'entrée en ligne de cette famille, que son Worker
-   sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
+3. si l'envoi d'une famille échoue (deux essais), son `empreinte.json` est relu : s'il dit déjà le nouvel envoi
+   (wrangler a dépassé son délai après la mise en ligne), la nouvelle entrée est gardée. Sinon l'index garde l'entrée
+   en ligne de cette famille, que son Worker sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
    ligne, une couche est retirée de l'index ; pour le vent, l'index n'est pas renvoyé. Le job finit en échec. Si
    Cloudflare refuse le jeton, plus rien n'est envoyé dans ce passage, et l'index en ligne n'est pas touché.
 
@@ -492,10 +494,11 @@ on la découpera **par niveaux** : les niveaux 0 à 2 dans `mawsim-<famille>`, l
 (au besoin découpé par bandes de lignes), et l'entrée d'index gagnera un champ `level_bases` (`{"3": adresse}`) que
 l'app lira avant `base`. Une même tuile reste alors toujours dans le même Worker, d'un calcul à l'autre.
 
-Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index (2 min 17 s
-au plus pour le vent, envoyé le premier, le 2 décembre 2026 à 12 h), une app qui tient l'index d'avant reçoit un 404
+Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index, une app qui tient l'index d'avant reçoit un 404
 net pour cette famille, au lieu de tuiles d'un autre calcul au même chemin (le vent de 12 h sous les heures de l'index
-de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. L'index part toujours en dernier, il garde
+de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. Le 2 décembre 2026 à 12 h, le vent, alors envoyé le
+premier, a eu 2 min 17 s de ce trou ; envoyé en dernier, il n'a plus que le temps de l'index (4 s mesurées, une
+vingtaine au plus avec les essais). L'index part toujours en dernier, il garde
 l'entrée en ligne d'une famille ratée (son `path` compris, que son Worker sert encore), et une famille n'est sautée que
 si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION` entre dans l'empreinte d'envoi : un
 Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des

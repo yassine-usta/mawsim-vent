@@ -118,8 +118,11 @@ class FakeWrangler:
     """Retient les Workers envoyés, dans l'ordre ; échoue pour ceux qu'on lui donne. Tient aussi ce que "sert" chaque
     Worker après un envoi réussi (son empreinte.json), que lit read() à la place du réseau."""
 
-    def __init__(self, failing=(), served=None, refused=()):
+    def __init__(self, failing=(), served=None, refused=(), late=(), flaky=()):
+        """[late] : en ligne, mais wrangler rend un échec (délai dépassé après l'envoi). [flaky] : échoue au premier envoi
+        seulement."""
         self.sent, self.failing, self.refused = [], set(failing), set(refused)
+        self.late, self.flaky = set(late), set(flaky)
         self.served = {} if served is None else served
 
     def __call__(self, folder):
@@ -129,11 +132,14 @@ class FakeWrangler:
             raise publier.RefusAuthentification(name)
         if name in self.failing:
             return False
+        if name in self.flaky:
+            self.flaky.discard(name)
+            return False
         marker = os.path.join(folder, "public", publier.EMPREINTE)
         if os.path.isfile(marker):
             with open(marker, encoding="utf-8") as source:
                 self.served[publier.base_url(name, SUFFIX) + publier.EMPREINTE] = json.load(source)
-        return True
+        return name not in self.late
 
     def read(self, url):
         return self.served[url]  # KeyError : Worker absent, comme un 404
@@ -384,7 +390,36 @@ def test_a_failed_wind_without_online_entry_never_sends_the_index(site, tmp_path
 
 
 def test_a_failed_index_is_a_failure(site, tmp_path, suffix):
-    assert publish(site, tmp_path, FakeWrangler(failing={"mawsim-index"}), {}) == 1
+    wrangler = FakeWrangler(failing={"mawsim-index"})
+    assert publish(site, tmp_path, wrangler, {}) == 1
+    assert wrangler.sent.count("mawsim-index") == publier.ESSAIS_INDEX  # deux envois, de deux essais de wrangler chacun
+
+
+def test_the_index_is_sent_again_after_a_failure(site, tmp_path, suffix):
+    wrangler = FakeWrangler(flaky={"mawsim-index"})
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    assert wrangler.sent[-2:] == ["mawsim-index", "mawsim-index"]
+
+
+def test_a_worker_online_despite_a_failed_wrangler_keeps_its_new_entry(site, tmp_path, suffix):
+    """wrangler rend un échec, mais le Worker sert déjà le nouvel envoi (son empreinte.json le dit) : l'index prend la
+    nouvelle entrée, celle dont le Worker sert les dossiers, pas celle en ligne."""
+    publish(site, tmp_path, FakeWrangler(), {})
+    live = published_index(options(tmp_path).dossier)
+    live.update(fingerprint="ancienne", path="ancienne/t/{time}/{level}/{row}-{col}.png")
+    wrangler = FakeWrangler(late={"mawsim-vent"})
+    assert publish(site, tmp_path, wrangler, live) == 0
+    index = published_index(options(tmp_path).dossier)
+    assert index["fingerprint"] != "ancienne" and index["path"].startswith(index["fingerprint"] + "/")
+
+
+def test_the_wind_goes_last_just_before_the_index(site, tmp_path, suffix):
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    assert wrangler.sent[-2:] == ["mawsim-vent", "mawsim-index"]
+    families = [{"key": key} for key in ("air", None, "nouvelle", "fire", "sky")]
+    assert [family["key"] for family in publier.send_order(families)] == ["nouvelle", "fire", "sky", "air", None]
+    assert set(publier.WORKERS) <= set(publier.ORDRE_ENVOI)  # toute famille connue a sa place
 
 
 def test_a_family_over_the_margin_sends_nothing(site, tmp_path, suffix, monkeypatch):
