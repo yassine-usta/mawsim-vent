@@ -16,8 +16,9 @@ createWorkerUploadForm, lus le 2 décembre 2026) :
      jeton de fin. Si le jeton dit "wrangler_single_asset_uploads", chaque fichier part seul, brut, vers
      /workers/assets/upload/{empreinte} ;
   3. PUT /accounts/{compte}/workers/scripts/{nom}?excludeScript=true&bindings_inherit=strict, formulaire multipart avec la
-     seule partie "metadata" d'un Worker sans code : {"assets": {"jwt": jeton de fin, "config": {..., "_headers": texte}},
-     "compatibility_date": ...}.
+     seule partie "metadata" : {"assets": {"jwt": jeton de fin, "config": {..., "_headers": texte}}, "compatibility_date": ...}.
+     C'est l'absence de "main_module" dans "metadata" qui fait un Worker de fichiers statiques seuls ; excludeScript=true
+     demande seulement que la réponse ne renvoie pas le code (paramètres pris tels quels de wrangler).
 Empreinte d'un fichier : BLAKE3 du contenu en base64 suivi de l'extension sans point, 32 premiers caractères hexadécimaux
 (createFileHasher de wrangler ; la page de Cloudflare donne SHA-256 en exemple, on garde celle de wrangler pour que les
 deux outils voient les mêmes fichiers).
@@ -26,18 +27,26 @@ Rien de propre au compte n'est écrit ni affiché : les réponses de l'API ne so
 code et le message des erreurs, adresses masquées).
 """
 import base64
+import email.utils
+import http.client
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 
 API = "https://api.cloudflare.com/client/v4"
 AGENT = "mawsim-atelier"
 ESSAIS = 5
+# Plafond d'appels de ce passage : l'API de Cloudflare en permet 1 200 par 5 minutes et par utilisateur, partagés avec
+# vent.yml et les autres envois du compte (https://developers.cloudflare.com/fundamentals/api/reference/limits/).
+PLAFOND_APPELS, FENETRE_APPELS = 500, 300.0
+ENVOIS_SIMULTANES = 50  # comme wrangler en envoi un par un (EDGE_KV_UPLOAD_CONCURRENCY), sauf si le jeton en dit moins
 ADRESSE = re.compile(r"[\w.+-]+@[\w-]+(\.[\w-]+)+")
 TYPES = {"png": "image/png", "json": "application/json", "txt": "text/plain; charset=utf-8"}
 
@@ -48,6 +57,34 @@ class ErreurCloudflare(Exception):
 
 class RefusJeton(ErreurCloudflare):
     """Le jeton est refusé : inutile d'essayer un autre Worker."""
+
+
+class Introuvable(ErreurCloudflare):
+    """Cloudflare réclame un ancien fichier que le Worker en ligne ne sert plus : le passage retire ce chemin de l'état."""
+
+    def __init__(self, worker, path):
+        super().__init__(f"{worker} : {path} réclamé par Cloudflare, introuvable en ligne")
+        self.worker, self.path = worker, path
+
+
+def retry_after(headers, default):
+    """Secondes d'attente d'après Retry-After (nombre de secondes ou date HTTP), en-têtes lus sans tenir compte de la casse ;
+    [default] si absent ou illisible."""
+    value = None
+    for key, item in (headers or {}).items():
+        if str(key).lower() == "retry-after":
+            value = str(item).strip()
+    if not value:
+        return default
+    try:
+        return max(0.0, float(value))
+    except ValueError:
+        pass
+    try:
+        when = email.utils.parsedate_to_datetime(value)
+        return max(0.0, when.timestamp() - time.time())
+    except (TypeError, ValueError, IndexError):
+        return default
 
 
 def empreinte(data, chemin):
@@ -98,20 +135,37 @@ def _errors(text):
 class Api:
     """Appels à l'API de Cloudflare. [ouvrir] remplace urllib dans les essais (requête -> (statut, octets))."""
 
-    def __init__(self, jeton, compte, ouvrir=None, pause=time.sleep):
+    def __init__(self, jeton, compte, ouvrir=None, pause=time.sleep, clock=time.time):
         self.jeton, self.compte = jeton, compte
         self.ouvrir = ouvrir or self._urllib
-        self.pause = pause
+        self.pause, self.clock = pause, clock
         self.appels = 0
+        self._moments = []
+        self._verrou = threading.Lock()
 
     @staticmethod
     def _urllib(methode, url, entetes, corps):
+        """(statut, octets, en-têtes) ; statut 0 pour une erreur du réseau (réessayée comme un 5xx)."""
         request = urllib.request.Request(url, data=corps, method=methode, headers=entetes)
         try:
             with urllib.request.urlopen(request, timeout=300) as response:
                 return response.status, response.read(), dict(response.headers)
         except urllib.error.HTTPError as error:
             return error.code, error.read(), dict(error.headers or {})
+        except (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError) as error:
+            return 0, str(type(error).__name__).encode(), {}
+
+    def _plafond(self):
+        """Attend que le passage reste sous PLAFOND_APPELS par FENETRE_APPELS."""
+        while True:
+            with self._verrou:
+                now = self.clock()
+                self._moments = [m for m in self._moments if now - m < FENETRE_APPELS]
+                if len(self._moments) < PLAFOND_APPELS:
+                    self._moments.append(now)
+                    return
+                wait = FENETRE_APPELS - (now - self._moments[0]) + 0.1
+            self.pause(wait)
 
     def appel(self, methode, chemin, corps=None, type_corps=None, jeton=None, requete=None):
         url = API + chemin + ("?" + urllib.parse.urlencode(requete) if requete else "")
@@ -119,15 +173,16 @@ class Api:
         if type_corps:
             entetes["Content-Type"] = type_corps
         for essai in range(ESSAIS):
-            self.appels += 1
+            self._plafond()
+            with self._verrou:
+                self.appels += 1
             statut, octets, reponse = self.ouvrir(methode, url, entetes, corps)
             texte = octets.decode("utf-8", "replace") if octets else ""
             if statut in (401, 403) or (statut >= 400) and re.search(r'"code":\s*(10000|10001|9106|9109)\b', texte):
                 raise RefusJeton(f"{methode} {chemin.split('/')[-1]} : {statut} {_errors(texte)}")
-            if statut == 429 or statut >= 500:
-                attente = float((reponse or {}).get("Retry-After") or 0) or 2.0 * (essai + 1)
+            if statut == 0 or statut == 429 or statut >= 500:
                 if essai < ESSAIS - 1:
-                    self.pause(min(attente, 60))
+                    self.pause(min(retry_after(reponse, 2.0 * (essai + 1)), 60))
                     continue
             if statut >= 400:
                 raise ErreurCloudflare(f"{methode} {chemin.split('/')[-1]} : {statut} {_errors(texte)}")
@@ -152,26 +207,53 @@ def publier_worker(api, nom, manifeste, contenu, en_tetes, date_compatibilite, n
                         "application/json")
     jeton = session.get("jwt")
     paquets = session.get("buckets") or []
-    par_empreinte = {}
+    par_empreinte, chemins = {}, {}
     for chemin, (h, _) in manifeste.items():
         par_empreinte.setdefault(h, chemin)
+        chemins.setdefault(h, []).append(chemin)
+
+    def octets_de(h):
+        """Le contenu d'une empreinte : le premier de ses chemins qu'on peut lire (un fichier neuf du même contenu qu'un
+        ancien oublié par Cloudflare suffit) ; Introuvable seulement si aucun ne l'est."""
+        manque = None
+        for chemin in chemins[h]:
+            try:
+                return contenu(chemin)
+            except Introuvable as error:
+                manque = manque or error
+        raise manque
     envoyes = octets = 0
     fin = jeton if not paquets else None
     seul = _jwt_claims(jeton or "").get("wrangler_single_asset_uploads") is True
+    if seul:
+        # Cloudflare demande un fichier par requête : comme wrangler, plusieurs à la fois (le nombre que dit le jeton, 50 au
+        # plus), sous le plafond d'appels de l'Api.
+        hashes = [h for paquet in paquets for h in paquet]
+        for h in hashes:
+            if h not in par_empreinte:
+                raise ErreurCloudflare(f"{nom} : Cloudflare réclame une empreinte absente du manifeste")
+        datas = {h: octets_de(h) for h in hashes}  # Introuvable remonte avant tout envoi
+        try:
+            simultanes = int(_jwt_claims(jeton).get("edge_kv_upload_concurrency") or ENVOIS_SIMULTANES)
+        except (TypeError, ValueError):
+            simultanes = ENVOIS_SIMULTANES
+        simultanes = max(1, min(simultanes, ENVOIS_SIMULTANES))
+
+        def un(h):
+            return api.appel("POST", f"/accounts/{compte}/workers/assets/upload/{h}", datas[h], content_type(par_empreinte[h]),
+                             jeton=jeton).get("jwt")
+
+        with ThreadPoolExecutor(simultanes) as pool:
+            jetons = list(pool.map(un, hashes))
+        fin = next((j for j in jetons if j), fin)
+        envoyes, octets = len(hashes), sum(len(d) for d in datas.values())
+        paquets = []
     for paquet in paquets:
-        if seul:
-            for h in paquet:
-                data = contenu(par_empreinte[h])
-                resultat = api.appel("POST", f"/accounts/{compte}/workers/assets/upload/{h}", data,
-                                     content_type(par_empreinte[h]), jeton=jeton)
-                envoyes, octets = envoyes + 1, octets + len(data)
-                fin = resultat.get("jwt") or fin
-            continue
         parts = []
         for h in paquet:
             if h not in par_empreinte:
                 raise ErreurCloudflare(f"{nom} : Cloudflare réclame une empreinte absente du manifeste")
-            data = contenu(par_empreinte[h])
+            data = octets_de(h)
             parts.append((h, h, content_type(par_empreinte[h]), base64.b64encode(data)))
             envoyes, octets = envoyes + 1, octets + len(data)
         corps, type_corps = multipart(parts)

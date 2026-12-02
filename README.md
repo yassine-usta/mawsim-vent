@@ -415,74 +415,112 @@ ligne sinon. Une app installée qui lit `layers` y trouve une famille sans `path
 obligerait à renvoyer à chaque fois les 800 Mo de tuiles, ou à les effacer ; et GitHub limite les mises en ligne de Pages à
 une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `mawsim-stations` ne touche à aucun autre.
 
-## Le satellite (Meteosat 12, EUMETView)
+## Le satellite (Meteosat 12, EUMETView et Data Store)
 
 Une image toutes les 10 minutes : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
 tel quel) et la pluie estimée H40B du H SAF (bleu, racine jusqu'à 60 mm/h), en tuiles de 375 mailles (376 points), RVB sans
 alpha. Le contrat (zones, niveaux, codage, manifeste) est la note `format-tuiles-satellite.md`, tenue à côté de l'application.
 Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `satellite_calcul.py` (géométrie, recette, fond),
+`satellite_pluie.py` (fichier H40B, projection géostationnaire), `satellite_eumetsat.py` (connexion au Data Store),
 `satellite_envoi.py` (envoi direct sur Cloudflare). Essais : `test_satellite.py` et `minuteur.test.mjs`.
 
 **Le passage** (`.github/workflows/satellite.yml`, à part de `vent.yml`, un seul à la fois). Le minuteur le lance quand aucun
-passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`). EUMETView publie l'image de
-l'heure nominale H vers H + 17 min 30 s à H + 18 min 30 s (relevé du 2 décembre 2026) : le passage relit les capacités de
-`ir105_hrfi` toutes les 15 secondes, 9 minutes au plus, puis :
+passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`) ; si le dernier passage a été
+sauté (Cloudflare pas allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
+30 s et H + 24 min 20 s (dix images relevées le 2 décembre 2026, le plus souvent vers 19 à 20 min ; le visible paraît parfois
+avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi`, et de jour celles de `vis06_hrfi`, toutes
+les 15 secondes (avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, puis :
 
 1. relit la légende de l'infrarouge (rampe 0 transparent, 1 `#FEFEFE`, 255 `#010101`) : si elle change, rien n'est publié ;
-2. lit en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les points du
-   niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,02°, le visible sur les points du niveau 4 (zone fine, 0,005° ;
-   son infrarouge est interpolé de la grille de 0,01°, sa maille native), la pluie H40B de l'Europe (maille native) et du
-   disque (réduite de moitié). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée
-   n'existe pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. Le visible n'existe pas la nuit ;
-3. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris) ;
-4. compose l'opacité sur trois grilles (niveau 4, niveau 3, niveau 1 moyenné depuis le disque à 0,02°), puis fait le niveau
-   2 (0,02°) depuis le 3, et les niveaux 5 (0,08°, tuiles de 30°, 90° S à 90° N, 90° O à 90° E) et 0 (0,16°) depuis le 1, par
-   moyenne des points fins (demi-poids aux bords de la maille) ;
-5. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3, 4 et 0,08°)
-   puis `mawsim-satellite` (niveaux 0 à 2, manifeste `satellite.json`, fond de ciel clair, état) ; s'il reste du temps,
-   rattrape une image manquée des 6 dernières heures.
+2. lit chez EUMETView, en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les
+   points du niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,02° jusqu'à 81° (la Terre se voit jusqu'à 81,3°), le
+   visible sur les points du niveau 4 (zone fine, 0,005°) quand le soleil y passe 3° (son infrarouge est interpolé de la grille
+   de 0,01°, sa maille native). Fond noir demandé (`BGCOLOR=0x000000`) : hors du disque, le serveur peindrait sinon du blanc
+   (gris 255, +30 °C). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée n'existe
+   pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. De jour, une voisine du visible veut dire "pas
+   encore paru" : l'image est relue plus tard. Le premier point valide au bord du disque est retiré (anneau trop froid) ;
+3. lit la pluie H40B au Data Store d'EUMETSAT (ci-dessous) ; sans elle, l'image part sans pluie, absente de `rain_times` ;
+4. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris au visible, plus froide à
+   l'infrarouge, sur toutes les grilles lues) ;
+5. compose l'opacité sur trois grilles (niveau 4 ; niveau 3 ; disque à 0,04° jusqu'à 81°, moyenné depuis 0,02°), puis fait
+   le niveau 2 depuis le 3, le niveau 1 en découpant le disque à 75°, et les niveaux 0,08° (tuiles de 30°) et 0,16° par moyenne
+   des points fins (demi-poids aux bords de la maille) ;
+6. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3, 4 et 0,08°) puis
+   `mawsim-satellite` (niveaux 0 à 2, manifeste `satellite.json`, fond de ciel clair, état). Rien n'est envoyé quand rien n'a
+   changé ;
+7. rattrape une image manquée des 6 dernières heures si le temps qui reste avant la parution de l'image suivante suffit pour une
+   image comme celle qui vient d'être faite (avec une marge).
 
 Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
 liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 0,08° et 1 (ces trois niveaux omettent
 `times` : toutes les images). Le manifeste range les niveaux du plus grossier au plus fin et donne la zone de la grille de
-H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image absente, voisine ou rayée n'est pas remplacée : elle manque au
-manifeste (et `etat.json` la note pour ne pas la relire). Le manifeste est tiré des fichiers eux-mêmes : une heure n'y est
-listée à un niveau que si toutes ses tuiles y sont.
+H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image vraiment absente chez
+EUMETView (pas de réponse à l'heure, plus de 40 minutes après) ou rayée n'est pas remplacée : elle manque au manifeste et
+`etat.json` la note (`absentes`) pour ne pas la relire. Un échec passager (réseau, voisine, visible pas encore paru,
+température à 2 m absente) est compté (`echecs`) ; au troisième, l'image est notée absente. Le manifeste est tiré des
+fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tuiles y sont. Exemples :
+`format-tuiles-satellite-exemple.json` (deux vraies images de nuit) et `format-tuiles-satellite-exemple-72h.json` (102 images,
+synthétique), à côté de l'application.
+
+**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
+minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
+sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton refusé, `etat.json` absent
+alors que le manifeste est en ligne. Ce dernier cas ne touche à rien ; repartir de zéro demande l'entrée `repartir` de
+`satellite.yml` (le fond de ciel clair est gardé).
+
+**La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
+(collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la
+politique des données d'EUMETSAT ; le fichier demande la mention "Copyright EUMETSAT". Connexion version 2 avec le compte de
+l'utilisateur (secrets `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD`) : le même échange que le client officiel EUMDAC 4.0.0
+(formulaire du CAS, code PKCE pris dans le fragment de l'adresse de retour, jeton d'accès), codé avec la bibliothèque standard
+dans `satellite_eumetsat.py` ; une connexion par passage. Le fichier (manuel PUM-40B, section 4.4) : netCDF 4, `rr` en
+dixièmes de mm/h (-990 sans donnée), sur la grille native de l'imageur (5 568 x 5 568 points) en projection géostationnaire ;
+`satellite_pluie.py` projette chaque point voulu dans cette grille (formules de PROJ) et interpole en bilinéaire. Aucune réponse
+du Data Store n'est écrite dans les journaux. **Jamais essayé contre le vrai Data Store** (pas de compte sur l'ordinateur de
+développement) : le premier passage réel le dira.
 
 **Le fond de ciel clair.** La recette compare chaque image à un fond (le sol vu sans nuage) : le visible à son fond, la
 température de brillance au fond de l'infrarouge. Le fond du contrat (deuxième plus sombre des 14 jours au même créneau de
-10 minutes) demanderait de garder 14 x 144 images aux trois grilles de calcul (45 millions de points, deux canaux) : environ
-180 Go. Il est remplacé par 24 nœuds par jour (un par heure, l'image lit le fond entre les deux nœuds qui l'encadrent et
-nourrit le plus proche), tenus à jour à chaque image par un suivi de quantile : vers une observation plus basse d'au plus 8
-gris, vers une plus haute d'au plus 1 gris (équilibre au quantile 1/9, celui du deuxième plus sombre de 14). Le fond de
-l'infrarouge porte sur l'écart D = T - T2m entre la température de brillance et la température à 2 m d'ICON (famille `air`,
-lue dans l'index de Cloudflare), suivi vers le haut : le fond du moment vaut T2m du moment + D. C'est la correction de dérive
-voulue par le contrat, sans garder le jour qui a donné le fond. Un point sans fond du visible prend l'infrarouge seul ; un point
-sans fond de l'infrarouge prend D = 0. Le fond apprend en quelques jours après le premier passage.
+10 minutes) demanderait de garder 14 x 144 images aux trois grilles de calcul (environ 47 millions de points, deux canaux) :
+près de 180 Go. Il est remplacé par 24 nœuds par jour (un par heure, l'image lit le fond entre les deux nœuds qui l'encadrent,
+après une médiane 3 x 3 comme le prototype, et nourrit le plus proche), tenus à jour à chaque image par un suivi de quantile :
+vers une observation plus basse d'au plus 8 gris, vers une plus haute d'au plus 1 gris (équilibre au quantile 1/9, celui du
+deuxième plus sombre de 14). Le fond de l'infrarouge porte sur l'écart D = T - T2m entre la température de brillance et la
+température à 2 m d'ICON (famille `air`, lue dans l'index de Cloudflare ; en secours l'heure de l'air la plus proche, à 3 h au
+plus), suivi vers le haut : le fond du moment vaut T2m + D. C'est la correction de dérive voulue par le contrat. Au départ, un
+point inconnu prend D = 0 (le fond vaut T2m) et son visible ne prend une première valeur que là où l'infrarouge dit "clair" :
+un nuage présent aux premières images n'est pas appris comme du sol. Chaque nœud compte ses images (`etat.json`, `fond`) ;
+l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (deux jours environ,
+`fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
 
-Poids : deux octets par point et par nœud, 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré : 33 Mo).
-Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout le dépôt,
-entrées figées : une entrée de 33 Mo par passage en évincerait les poids d'ICON, le feu et les vagues), et R2 demanderait une
-action sur le compte. Chaque passage relit deux nœuds et renvoie le plus proche.
+Poids : deux octets par point et par nœud, environ 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré :
+32 Mo). Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout
+le dépôt, entrées figées : une entrée de 32 Mo par passage en évincerait les poids d'ICON, le feu et les vagues), et R2
+demanderait une action sur le compte. Chaque passage relit deux nœuds et renvoie le plus proche.
 
 **L'envoi sans wrangler.** wrangler décrit le dossier qu'on lui donne : il faudrait 1,8 Go de tuiles sur le disque à chaque
-passage pour en ajouter 375. `satellite_envoi.py` parle à l'API d'envoi direct des fichiers statiques
+passage pour en ajouter 411. `satellite_envoi.py` parle à l'API d'envoi direct des fichiers statiques
 (https://developers.cloudflare.com/workers/static-assets/direct-upload/) : session d'envoi avec le manifeste de tous les
-fichiers (chemin, empreinte, taille), Cloudflare ne réclame que les empreintes qu'il n'a pas, puis nouvelle version du Worker
-sans code (`excludeScript=true`). Empreinte : celle de wrangler 4.166.0, BLAKE3 du contenu en base64 suivi de l'extension,
-32 caractères. L'état des empreintes publiées (`etat.json`, servi par chaque Worker) est relu au passage suivant ; un ancien
-fichier que Cloudflare réclamerait est relu sur le Worker en ligne. Les Workers envoyés avant le principal gardent les heures
-que cite encore le manifeste en ligne. Garde : pas plus de 15 000 fichiers par Worker (au plus 13 130 pour `mawsim-satellite`,
-11 996 pour `mawsim-satellite-fin`), rien n'est envoyé au-delà ; le niveau 0,08° est dans le Worker fin, car avec le principal
-celui-ci en compterait 16 802. Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
+fichiers (chemin, empreinte, taille), Cloudflare ne réclame que les empreintes qu'il n'a pas, puis une version du Worker dont
+la partie `metadata` n'a que `assets` (pas de `main_module` : fichiers statiques seuls ; le paramètre `excludeScript=true`,
+repris de wrangler, demande seulement que la réponse ne renvoie pas le code). Empreinte : celle de wrangler 4.166.0, BLAKE3 du
+contenu en base64 suivi de l'extension, 32 caractères (vérifiée contre la vraie fonction de wrangler). Si Cloudflare demande un
+fichier par requête, ils partent à plusieurs à la fois comme dans wrangler (50 au plus) ; un plafond de 500 appels par 5
+minutes laisse de la place à `vent.yml` sous les 1 200 du compte. L'état des empreintes publiées (`etat.json`, servi par chaque
+Worker) est relu au passage suivant ; un ancien fichier que Cloudflare réclamerait est relu sur le Worker en ligne, et s'il n'y
+est plus, retiré de l'état (son heure sort du manifeste à ce niveau, le journal le dit). Le Worker fin garde les heures que cite
+encore le manifeste en ligne. Garde : pas plus de 15 000 fichiers par Worker (au plus 13 130 pour `mawsim-satellite`, 11 996
+pour `mawsim-satellite-fin`), rien n'est envoyé au-delà. L'adresse workers.dev d'un Worker est activée à son premier envoi.
+Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
 
 **L'index.** `publier.py` (fonction `add_satellite`) écrit l'entrée fixe `layers.satellite` (`kind`, `base`, `latest`,
-`source`, `kept`) quand `mawsim-satellite` répond, sur le modèle des stations. Le passage du satellite ne touche jamais à
-`index.json`.
+`source`, `kept`) quand `mawsim-satellite` répond et que son fond est prêt, sur le modèle des stations. Le passage du
+satellite ne touche jamais à `index.json`.
 
 **Essai sur son ordinateur.** `SATELLITE_INDEX=<adresse d'un index.json qui a la famille air> python satellite.py essai --dossier
-DOSSIER --heure 2026-12-02T12:30 [--fond DOSSIER]` lit une vraie image, écrit ses tuiles, le fond nourri et les valeurs
-(`valeurs-*.npz`), sans rien envoyer.
+DOSSIER --heure 2026-12-02T12:30 [--fond DOSSIER]` lit une vraie image, écrit ses tuiles, le fond nourri, les valeurs
+(`valeurs-*.npz`) et le manifeste (`satellite.json`, tiré de toutes les tuiles du dossier), sans rien envoyer. La pluie se lit
+au Data Store si `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD` sont posés.
 
 ## Publication
 

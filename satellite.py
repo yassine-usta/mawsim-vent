@@ -6,16 +6,22 @@
 Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. Le passage :
   1. relit ce que servent les deux Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 à 2, fond de ciel clair,
      état des empreintes etat.json ; `mawsim-satellite-fin` : niveaux 3, 4 et 5 (0,08°), son etat.json) ;
-  2. attend chez EUMETView l'image qui suit la dernière publiée (capacités relues toutes les 15 s, ATTENTE au plus) ;
-  3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible, l'infrarouge et la pluie H40B,
-     écarte une image rayée, calcule l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 411 tuiles ;
+  2. attend chez EUMETView l'image qui suit la dernière publiée (capacités de l'infrarouge, et du visible de jour, relues
+     toutes les 15 s, ATTENTE au plus) ;
+  3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible et l'infrarouge chez EUMETView et la
+     pluie H40B au Data Store (satellite_eumetsat.py ; sans elle, l'image part sans pluie), écarte une image rayée, calcule
+     l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 411 tuiles ;
   4. envoie `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste dans la même version que ses tuiles) par l'API
      d'envoi direct (satellite_envoi.py) : seuls les fichiers neufs partent ;
-  5. s'il reste du temps, rattrape une image manquée des 6 dernières heures (jamais remplacée par une voisine) et renvoie.
+  5. s'il reste le temps d'une image avant la parution de la suivante, rattrape une image manquée des 6 dernières heures
+     (jamais remplacée par une voisine) et renvoie.
+Rien n'est envoyé quand rien n'a changé. Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable) finit en succès
+avec un avertissement, et en échec seulement sans image publiée depuis ALERTE (80 minutes).
 
 Rien sur GitHub Pages ; index.json n'est jamais réécrit ici (son entrée layers.satellite est écrite par publier.py).
 Variables : CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_SOUS_DOMAINE (adresses des Workers et de l'index où
-se lit la température à 2 m, famille air) ; SATELLITE_INDEX (facultative) : l'adresse d'un autre index.json pour l'air.
+se lit la température à 2 m, famille air) ; EUMETSAT_USERNAME et EUMETSAT_PASSWORD (la pluie) ; SATELLITE_INDEX
+(facultative) : l'adresse d'un autre index.json pour l'air.
 """
 import argparse
 import datetime as dt
@@ -33,6 +39,7 @@ from PIL import Image
 
 import satellite_calcul as calc
 import satellite_envoi as envoi
+import satellite_eumetsat as eumetsat
 import satellite_lecture as lecture
 
 WORKER_PRINCIPAL = "mawsim-satellite"
@@ -48,8 +55,13 @@ PAS = dt.timedelta(minutes=10)
 FENETRE_FINE = dt.timedelta(hours=6)  # 36 images à 10 minutes (5)
 FENETRE_HORAIRE = dt.timedelta(hours=72)  # puis les heures rondes jusqu'à 72 h
 ATTENTE = 9 * 60  # secondes d'attente au plus de l'image suivante
-RATTRAPAGE_AVANT = 5 * 60  # un rattrapage seulement si le passage a duré moins que cela
-ABSENTE_APRES = dt.timedelta(minutes=40)  # une image manquante plus vieille que cela n'est plus relue
+ABSENTE_APRES = dt.timedelta(minutes=40)  # une image vraiment absente plus vieille que cela n'est plus relue
+ECHECS_MAX = 3  # échecs passagers (réseau, voisine, visible en retard) après lesquels une image est notée absente
+PARUTION_MIN = dt.timedelta(minutes=17, seconds=30)  # parution la plus rapide relevée chez EUMETView (2 décembre 2026)
+OUBLIS_MAX = 20  # fichiers oubliés par Cloudflare retirés de l'état dans un même envoi, au plus
+SEUIL_FOND = 12  # images par nœud (deux jours environ) avant d'écrire layers.satellite dans l'index
+ALERTE = dt.timedelta(minutes=80)  # sans image publiée depuis plus longtemps, le passage finit en échec (courriel de GitHub)
+AIR_ECART_MAX = dt.timedelta(hours=3)  # température à 2 m : heure de l'air la plus proche, à 3 h au plus, en secours
 BANDE = 1000  # lignes par fichier du fond de ciel clair
 AGENT = "mawsim-atelier (satellite)"
 SOURCE = "Contient des données Meteosat modifiées, EUMETSAT {an} (CC BY 4.0) ; pluie : H SAF (EUMETSAT)"
@@ -181,8 +193,9 @@ def read_bytes(url, timeout=120):
 
 
 def air_field(index_url, moment, read=read_bytes, level=1):
-    """La température à 2 m d'ICON à l'heure [moment] (interpolée entre les deux heures de la famille air qui l'encadrent),
-    en champ global nord en haut au pas du niveau [level] de l'air ; rend (champ, lat_n, lon_o, pas) ou None."""
+    """La température à 2 m d'ICON à l'heure [moment] (interpolée entre les deux heures de la famille air qui l'encadrent ;
+    en secours, l'heure de l'air la plus proche, à AIR_ECART_MAX au plus), en champ global nord en haut au pas du niveau
+    [level] de l'air ; rend (champ, lat_n, lon_o, pas) ou None."""
     try:
         index = json.loads(read(index_url))
         entry = index["layers"]["air"]
@@ -196,9 +209,14 @@ def air_field(index_url, moment, read=read_bytes, level=1):
     hours = {parse(text) for text in entry.get("times", [])}
     before = moment.replace(minute=0, second=0, microsecond=0)
     after = before + dt.timedelta(hours=1)
+    alone = None
     if before not in hours or (moment != before and after not in hours):
-        print(f"  température à 2 m : l'air n'a pas l'heure {fmt(before)}", flush=True)
-        return None
+        near = min(hours, key=lambda h: abs(h - moment), default=None)
+        if near is None or abs(near - moment) > AIR_ECART_MAX:
+            print(f"  température à 2 m : l'air n'a pas d'heure à moins de 3 h de {fmt(moment)}", flush=True)
+            return None
+        print(f"  température à 2 m : l'air n'encadre pas {fmt(moment)}, heure la plus proche prise ({fmt(near)})", flush=True)
+        alone = near
 
     def field(hour):
         out = np.empty((rows * cells + 1, cols * cells + 1))
@@ -211,6 +229,8 @@ def air_field(index_url, moment, read=read_bytes, level=1):
         return out
 
     try:
+        if alone is not None:
+            return field(alone), 90.0, -180.0, step
         values = field(before)
         if moment != before:
             weight = (moment - before).total_seconds() / 3600
@@ -224,7 +244,7 @@ def air_field(index_url, moment, read=read_bytes, level=1):
 # ---------------------------------------------------------------------------------------------------------------------
 # Fond de ciel clair : 24 nœuds par grille, en bandes PNG "LA" (visible, D codé), servis par mawsim-satellite sous fond/
 
-GRILLES = {"g4": calc.G4, "g3": calc.G3, "g1": calc.G1}
+GRILLES = {"g4": calc.G4, "g3": calc.G3, "g1": calc.G1E}  # g1 : le disque jusqu'à 81°
 
 
 def fond_paths(name, knot):
@@ -263,6 +283,11 @@ class Rayee(Exception):
     pass
 
 
+class VisibleEnRetard(Exception):
+    """De jour, le serveur a rendu la voisine du visible : l'image visible n'est pas encore parue (elle paraît parfois
+    après l'infrarouge, parfois avant). L'image est laissée pour un passage suivant."""
+
+
 def sun_over(grid, moment, step=50):
     """Vrai si le soleil passe VIS_SUN_MIN quelque part sur la grille (points pris de [step] en [step], bords compris)."""
     lats = np.append(grid.lats()[::step], grid.lat_s)
@@ -270,12 +295,13 @@ def sun_over(grid, moment, step=50):
     return bool(calc.sun_elevation(moment, lats, lons).max() > calc.VIS_SUN_MIN)
 
 
-def read_inputs(moment, read_piece=lecture.read_piece, read_rain=lecture.read_rain, flux=lecture.FLUX, log=print):
-    """Toutes les lectures d'une image dans une seule file de [flux] requêtes (les gros morceaux d'abord) : l'infrarouge et
-    le visible de G3 (Europe, 0,01°) et du disque (0,02°), le visible de G4 (0,005°), la pluie de l'Europe (maille native) et
-    du disque (réduite de moitié). L'infrarouge de G4 n'est pas relu : la grille G3 l'a déjà à sa maille native (0,01°), il
-    en est interpolé. Rend {clé: tableau, ou None si l'image manque (visible la nuit, pluie absente)} ; l'infrarouge absent
-    lève ImageAbsente."""
+def read_inputs(moment, read_piece=lecture.read_piece, flux=lecture.FLUX, log=print):
+    """Toutes les lectures d'EUMETView d'une image dans une seule file de [flux] requêtes (les gros morceaux d'abord) :
+    l'infrarouge et le visible de G3 (Europe, 0,01°) et du disque (0,02°, jusqu'à 81°), le visible de G4 (0,005°) de jour.
+    L'infrarouge de G4 n'est pas relu : G3 l'a à sa maille native (0,01°), il en est interpolé. Chaque grille perd le premier
+    point au bord d'une zone sans donnée (bord du disque, calc.erode_edge). Rend {clé: tableau, ou None si le visible manque
+    (la nuit)}. L'infrarouge absent ou voisin lève ImageAbsente ou Voisine ; le visible voisin de jour lève VisibleEnRetard ;
+    une erreur du réseau après les nouveaux essais lève lecture.Passagere."""
     from concurrent.futures import ThreadPoolExecutor
 
     grids = {"ir3": (lecture.INFRAROUGE, calc.G3), "vis3": (lecture.VISIBLE, calc.G3), "irD": (lecture.INFRAROUGE, calc.DISQUE_LU),
@@ -286,52 +312,51 @@ def read_inputs(moment, read_piece=lecture.read_piece, read_rain=lecture.read_ra
     for key, (layer, grid) in grids.items():
         for part in lecture.pieces(grid):
             jobs.append(((part[1] - part[0]) * (part[3] - part[2]), key, part, (lambda l=layer, g=grid, p=part: read_piece(l, g, *p, moment))))
-    rain_boxes = {"pluie3": ((calc.G3.lat_s - 0.05, calc.G3.lon_o - 0.05, calc.G3.lat_n + 0.05, calc.G3.lon_e + 0.05), None),
-                  "pluieD": ((-70, -70, 70, 70), 0.5)}
-    for key, (box, scale) in rain_boxes.items():
-        jobs.append((8e6, key, None, (lambda b=box, s=scale: read_rain(*b, moment, scale=s))))
     jobs.sort(key=lambda job: -job[0])
 
     def run(job):
         try:
             return job[3]()
-        except lecture.ImageAbsente as error:
+        except (lecture.ImageAbsente, lecture.Passagere) as error:
             return error
 
     with ThreadPoolExecutor(flux) as pool:
         results = list(pool.map(run, jobs))
     out = {key: np.empty(grid.shape, dtype=np.float32) for key, (_, grid) in grids.items()}
     for (_, key, part, _), value in zip(jobs, results):
+        if isinstance(value, lecture.Passagere):
+            raise value
         if isinstance(value, lecture.ImageAbsente):
             if key.startswith("ir"):
                 raise value
+            if isinstance(value, lecture.Voisine) and sun_over(grids[key][1], moment):
+                raise VisibleEnRetard(f"visible de {moment:%H:%M} : {value}")
             out[key] = None
             continue
-        if out.get(key) is None and key in grids:
+        if out.get(key) is None:
             continue  # un autre morceau de cette grille manquait
-        if part is None:
-            out[key] = value
-        else:
-            out[key][part[0]:part[1], part[2]:part[3]] = value
-    if out["pluie3"] is None or out["pluieD"] is None:
-        log("  pluie H40B absente : image publiée sans pluie")
-        out["pluie3"] = out["pluieD"] = None
-    return out
+        out[key][part[0]:part[1], part[2]:part[3]] = value
+    return {key: calc.erode_edge(value) for key, value in out.items()}
 
 
-def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
-    """Lit et compose une image. Rend (niveaux {id: (opacité, gris, pluie)}, pluie connue, nœuds mis à jour
-    {(grille, nœud): tableau}, durées). Lève lecture.ImageAbsente, Rayee."""
+def compute_image(moment, t2m, read_knot, rain=None, read=read_inputs, log=print):
+    """Lit et compose une image. [rain] : la pluie H40B (satellite_pluie.Pluie) ou None. Rend (niveaux {id: (opacité, gris,
+    pluie)}, pluie connue, nœuds mis à jour {(grille, nœud): tableau}, durées). Lève lecture.ImageAbsente, Rayee,
+    VisibleEnRetard, lecture.Passagere."""
     durations = {"lecture": 0.0, "calcul": 0.0}
     k0, k1, weight, nearest = calc.knots_around(moment)
     started = time.time()
     data = read(moment, log=log)
-    vis3, gray3 = data["vis3"], data["ir3"]
-    for name, image in (("visible", vis3), ("infrarouge", gray3)):
+    # Garde de l'image rayée, sur toutes les grilles lues, dans le sens qui ferait des nuages (6.4).
+    for key, sens, name in (("vis3", 1, "visible"), ("visD", 1, "visible du disque"), ("vis4", 1, "visible fin"),
+                            ("ir3", -1, "infrarouge"), ("irD", -1, "infrarouge du disque")):
+        image = data.get(key)
         if image is not None:
-            rows = calc.striped_rows(image)
+            rows = calc.striped_rows(image, sens=sens)
             if rows:
-                raise Rayee(f"{name} : {len(rows)} rangée(s) plus claires que leurs voisines (première : {rows[0]})")
+                raise Rayee(f"{name} : {len(rows)} rangée(s) {'plus claires' if sens > 0 else 'plus froides'} que leurs voisines "
+                            f"(première : {rows[0]})")
+    vis3, gray3 = data["vis3"], data["ir3"]
     vis_disc, gray_disc = data["visD"], data["irD"]
     # La zone fine (niveau 4) ne se fait qu'avec le visible (contrat, 3) ; son infrarouge vient de G3.
     vis4 = data.get("vis4")
@@ -342,17 +367,15 @@ def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
         cols = (calc.G4.lons() - calc.G3.lon_o) / calc.G3.step
         rr, cc = np.meshgrid(rows, cols, indexing="ij")
         gray4 = calc.bilinear(gray3, rr, cc).astype(np.float32)
-    rain_ok = data["pluie3"] is not None
-    europe, disc = (data["pluie3"], data["pluieD"]) if rain_ok else (None, None)
     durations["lecture"] = time.time() - started
 
     started = time.time()
     disc_g1 = [calc.disc_to_g1(a) for a in (vis_disc, gray_disc)]
-    sources = {"g3": (vis3, gray3, europe), "g1": (disc_g1[0], disc_g1[1], disc)}
+    sources = {"g3": (vis3, gray3), "g1": (disc_g1[0], disc_g1[1])}
     if gray4 is not None:
-        sources["g4"] = (vis4, gray4, europe)
+        sources["g4"] = (vis4, gray4)
     out, knots = {}, {}
-    for name, (vis, gray, rain_src) in sources.items():
+    for name, (vis, gray) in sources.items():
         grid = GRILLES[name]
         lats, lons = grid.lats(), grid.lons()
         elevation = calc.sun_elevation(moment, lats, lons)
@@ -360,18 +383,35 @@ def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
         fond_vis, fond_d = calc.fond_at(before, after, weight)
         t2 = calc.field_on(*t2m, lats, lons)
         op, g = calc.compose(vis, gray, elevation, fond_vis, fond_d, t2)
-        rain = lecture.rain_on(*rain_src, lats, lons) if rain_src is not None else np.full(grid.shape, np.nan)
-        out[name] = (op, g, rain)
+        values = rain_on(rain, lats, lons) if rain is not None else np.full(grid.shape, np.nan, dtype=np.float32)
+        out[name] = (op, g, values)
         current = before if nearest == k0 else after
         knots[(name, nearest)] = calc.update_knot(current, vis, elevation, calc.celsius(gray), t2)
-    levels = {3: out["g3"], 1: out["g1"]}
+    levels = {3: out["g3"], 1: tuple(calc.level1_from_g1e(a) for a in out["g1"])}
     if "g4" in out:
         levels[4] = out["g4"]
     levels[2] = tuple(calc.average_down(a, 2) for a in out["g3"])
-    levels[0] = tuple(calc.coarse_from_level1(a, 0) for a in out["g1"])
-    levels[5] = tuple(calc.coarse_from_level1(a, 5) for a in out["g1"])
+    levels[0] = tuple(calc.coarse_from_level1(a, 0, calc.G1E) for a in out["g1"])
+    levels[5] = tuple(calc.coarse_from_level1(a, 5, calc.G1E) for a in out["g1"])
     durations["calcul"] = time.time() - started
-    return levels, rain_ok, knots, durations
+    return levels, rain is not None, knots, durations
+
+
+def rain_on(rain, lats, lons, rows_per_block=500):
+    """La pluie aux points lats x lons, par blocs de lignes (la projection géostationnaire d'une grille entière prendrait
+    plusieurs Go) ; NaN hors de la zone de la pluie du contrat (rain.zone)."""
+    lats = np.asarray(lats, dtype=float)
+    lons = np.asarray(lons, dtype=float)
+    out = np.full((len(lats), len(lons)), np.nan, dtype=np.float32)
+    zone = calc.RAIN_ZONE
+    col_ok = (lons >= zone["west"]) & (lons <= zone["east"])
+    for start in range(0, len(lats), rows_per_block):
+        block = lats[start:start + rows_per_block]
+        values = rain.on(block, lons).astype(np.float32)
+        values[:, ~col_ok] = np.nan
+        values[(block < zone["south"]) | (block > zone["north"]), :] = np.nan
+        out[start:start + len(block)] = values
+    return out
 
 
 def write_tiles(moment, levels, folder):
@@ -400,44 +440,75 @@ def worker_base(worker, suffix):
     return f"https://{worker}.{suffix}/"
 
 
-def read_live(url, read=read_bytes):
+def read_live(url, read=None):
     """Un fichier en ligne : ses octets, None si le Worker répond 404 (pas encore publié). Lève OSError si injoignable."""
     try:
-        return read(url)
+        return (read or read_bytes)(url)
     except urllib.error.HTTPError as error:
         if error.code == 404:
             return None
         raise
 
 
+class EtatManquant(Exception):
+    """Un Worker sert le manifeste (ou des heures à ses niveaux) mais pas son etat.json : rien n'est fait. Repartir de zéro
+    demande l'entrée "repartir" de satellite.yml (--repartir)."""
+
+
 class Passage:
     """L'état d'un passage : ce que servent les Workers, ce qui part. [read] : lecture d'une adresse (octets, None si 404)."""
 
-    def __init__(self, folder, suffix, read=read_live, clock=time.time):
+    def __init__(self, folder, suffix, read=None, clock=time.time, repartir=False):
+        read = read or read_live
         self.folder, self.suffix, self.read, self.clock = folder, suffix, read, clock
         self.started = clock()
         self.base = {w: worker_base(w, suffix) for w in ORDRE_ENVOI}
         data = read(self.base[WORKER_PRINCIPAL] + MANIFESTE)
         self.manifest = json.loads(data) if data else None
-        self.state = {}
+        self.state, self.served = {}, {}
         for worker in ORDRE_ENVOI:
             data = read(self.base[worker] + ETAT)
+            self.served[worker] = data is not None
             self.state[worker] = json.loads(data) if data else {"version": 1, "fichiers": {}}
         if self.manifest is None and self.state[WORKER_PRINCIPAL]["fichiers"]:
-            raise OSError("état publié sans manifeste : rien n'est fait")
-        self.first = not self.state[WORKER_PRINCIPAL]["fichiers"]
+            raise EtatManquant("etat.json publié sans manifeste")
+        if self.manifest is not None and not repartir:
+            # Garde symétrique : un manifeste sans l'état de ses Workers ferait tout effacer au prochain envoi.
+            for worker in ORDRE_ENVOI:
+                levels = [lv for lv in self.manifest.get("levels", []) if WORKER_DU_NIVEAU.get(lv.get("id")) == worker]
+                cited = self.manifest.get("times") and any(lv.get("times", self.manifest["times"]) for lv in levels)
+                if cited and not self.served[worker]:
+                    raise EtatManquant(f"{worker} : le manifeste cite des heures à ses niveaux mais etat.json manque")
+        if repartir:
+            self.manifest = None
+            for worker in ORDRE_ENVOI:
+                self.state[worker] = {"version": 1, "fichiers": {}, "fond": self.state[worker].get("fond", {})}
         self.new = {}  # chemin -> octets des fichiers neufs (tuiles écrites sur le disque : chemin du fichier)
         self.rain_times = set(self.manifest.get("rain_times", [])) if self.manifest else set()
-        self.absent = set(self.state[WORKER_PRINCIPAL].get("absentes", []))
+        main = self.state[WORKER_PRINCIPAL]
+        self.absent = set(main.get("absentes", []))
+        self.failures = dict(main.get("echecs", {}))
+        self.counts = {name: list(main.get("fond", {}).get(name, [0] * calc.KNOTS)) for name in GRILLES}
         self.knots = {}
+        self.changed = False
+        self._initial = (set(self.absent), dict(self.failures))
 
     def published_times(self):
         return [parse(t) for t in self.manifest.get("times", [])] if self.manifest else []
 
+    def new_worker(self, worker):
+        """Premier envoi de ce Worker (aucun état servi) : son adresse workers.dev est à activer."""
+        return not self.served[worker]
+
     def read_knot(self, name, knot):
         if (name, knot) not in self.knots:
-            self.knots[(name, knot)] = load_knot(name, knot, lambda p: None if self.first else self.read(self.base[WORKER_PRINCIPAL] + p.lstrip("/")))
+            self.knots[(name, knot)] = load_knot(name, knot, lambda p: self.read(self.base[WORKER_PRINCIPAL] + p.lstrip("/")))
         return self.knots[(name, knot)]
+
+    def fond_ready(self):
+        """Vrai quand chaque nœud des grilles de l'Europe et du disque a été nourri par SEUIL_FOND images au moins (la zone
+        fine n'a de nœuds que de jour)."""
+        return all(n >= SEUIL_FOND for name in ("g3", "g1") for n in self.counts[name])
 
     def content(self, worker):
         def get(path):
@@ -449,14 +520,39 @@ class Passage:
                     return source.read()
             data = self.read(self.base[worker] + path.lstrip("/"))  # un ancien fichier que Cloudflare aurait oublié
             if data is None:
-                raise envoi.ErreurCloudflare(f"{worker} : {path} réclamé mais introuvable en ligne")
+                raise envoi.Introuvable(worker, path)
             return data
         return get
+
+    def forget(self, worker, path):
+        """Retire de l'état un fichier que Cloudflare réclame et que le Worker ne sert plus : pour une tuile, toutes celles de
+        la même heure au même niveau (l'heure sort du manifeste à ce niveau)."""
+        parts = path.strip("/").split("/")
+        state = self.state[worker]["fichiers"]
+        if len(parts) == 4 and parts[0] == "s":
+            prefix = f"/s/{parts[1]}/{parts[2]}/"
+            for key in [k for k in state if k.startswith(prefix)]:
+                del state[key]
+        else:
+            state.pop(path, None)
+        self.changed = True
 
     def add(self, worker, files, payload):
         """Ajoute des fichiers neufs : [files] {chemin: (empreinte, taille)}, [payload] {chemin: octets ou fichier}."""
         self.state[worker]["fichiers"].update({p: list(v) for p, v in files.items()})
         self.new.update(payload)
+        self.changed = True
+
+    def note_failure(self, moment, log=print):
+        """Une image qui a échoué pour une raison passagère : notée absente au ECHECS_MAX-ième échec."""
+        key = fmt(moment)
+        self.failures[key] = self.failures.get(key, 0) + 1
+        if self.failures[key] >= ECHECS_MAX:
+            self.absent.add(key)
+            log(f"{key} : {self.failures[key]} échecs, notée absente (plus relue)")
+
+    def dirty(self):
+        return self.changed or (self.absent, self.failures) != self._initial
 
     def bundle(self, newest, received):
         """Les deux manifestes d'envoi ({chemin: (empreinte, taille)}) et le manifeste de l'app, gardes comprises."""
@@ -481,7 +577,11 @@ class Passage:
                 extra[f"/{MANIFESTE}"] = json.dumps(app, ensure_ascii=False, separators=(",", ":")).encode()
             body = {"version": 1, "fichiers": state}
             if worker == WORKER_PRINCIPAL:
-                body["absentes"] = sorted(t for t in self.absent if parse(t) > newest - FENETRE_FINE)
+                recent = newest - FENETRE_FINE
+                body["absentes"] = sorted(t for t in self.absent if parse(t) > recent)
+                body["echecs"] = {t: n for t, n in sorted(self.failures.items()) if parse(t) > recent and t not in self.absent}
+                body["fond"] = self.counts
+                body["fond_pret"] = self.fond_ready()  # lu par publier.add_satellite avant d'écrire layers.satellite
             extra[f"/{ETAT}"] = json.dumps(body, separators=(",", ":")).encode()
             for path, data in extra.items():
                 self.new[path] = data
@@ -497,27 +597,40 @@ class Passage:
         return files, app
 
 
-def process(passage, moment, t2m_url, log=print, compute=compute_image):
-    """Lit, compose et range une image dans le passage ; rend un résumé ou None si l'image est absente ou rayée."""
+def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None, now=None):
+    """Lit, compose et range une image dans le passage ; rend un résumé, ou None si l'image manque, est rayée ou a échoué.
+    Une image vraiment absente chez EUMETView (pas de réponse à l'heure) est notée absente si elle a plus de ABSENTE_APRES ;
+    une rayée tout de suite ; un échec passager (réseau, voisine, visible pas encore paru, pas de température à 2 m) est compté,
+    et l'image notée absente au ECHECS_MAX-ième. Une pluie illisible n'arrête jamais l'image (elle part sans pluie)."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    compute = compute or compute_image
     t2m = air_field(t2m_url, moment) if t2m_url else None
     if t2m is None:
         log(f"{fmt(moment)} : pas de température à 2 m, image laissée pour un passage suivant")
+        passage.note_failure(moment, log)
         return None
+    rain = rain_reader(moment) if rain_reader else None
     try:
-        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, log=log)
+        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, rain=rain, log=log)
+    except lecture.Voisine as error:
+        log(f"{fmt(moment)} : voisine rendue à sa place ({error}), pas de voisine publiée ; image laissée pour plus tard")
+        passage.note_failure(moment, log)
+        return None
     except lecture.ImageAbsente as error:
-        # Une image toute neuve peut être dans les capacités avant d'être servie partout : elle n'est notée absente (plus
-        # relue) que si elle a plus de ABSENTE_APRES ; sinon un passage suivant la rattrape.
-        old = dt.datetime.now(dt.timezone.utc) - moment > ABSENTE_APRES
-        kind = "voisine rendue à sa place" if isinstance(error, lecture.Voisine) else "absente chez EUMETView"
-        log(f"{fmt(moment)} : {kind} ({error}) ; {'notée absente' if old else 'à relire plus tard'}, pas de voisine à sa place")
+        old = now - moment > ABSENTE_APRES
+        log(f"{fmt(moment)} : absente chez EUMETView ({error}) ; {'notée absente' if old else 'à relire plus tard'}")
         if old:
             passage.absent.add(fmt(moment))
+        else:
+            passage.note_failure(moment, log)
         return None
-    except (OSError, ValueError) as error:
-        # Serveur injoignable ou réponse illisible après les nouveaux essais : l'image n'est pas notée absente, un passage
-        # suivant la rattrape.
+    except VisibleEnRetard as error:
+        log(f"{fmt(moment)} : {error} ; visible pas encore paru, image laissée pour plus tard")
+        passage.note_failure(moment, log)
+        return None
+    except (lecture.Passagere, OSError, ValueError) as error:
         log(f"{fmt(moment)} : lecture impossible ({type(error).__name__} : {str(error)[:120]}), image laissée pour plus tard")
+        passage.note_failure(moment, log)
         return None
     except Rayee as error:
         log(f"{fmt(moment)} : image rayée, sautée ({error})")
@@ -530,10 +643,12 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
         passage.add(worker, mine, {p: os.path.join(folder, *p.strip("/").split("/")) for p in mine})
     for (name, knot), values in knots.items():
         passage.knots[(name, knot)] = values
+        passage.counts[name][knot] += 1
         payload = knot_files(name, knot, values)
         passage.add(WORKER_PRINCIPAL, {p: (envoi.empreinte(d, p), len(d)) for p, d in payload.items()}, payload)
     if rain_ok:
         passage.rain_times.add(fmt(moment))
+    passage.failures.pop(fmt(moment), None)
     size = sum(v[1] for v in files.values())
     log(f"{fmt(moment)} : {len(files)} tuiles, {size / 1048576:.1f} Mio ; lecture {durations['lecture']:.0f} s, calcul "
         f"{durations['calcul']:.0f} s, écriture {writing:.0f} s ; niveaux {sorted(levels)} ; pluie {'oui' if rain_ok else 'non'}")
@@ -541,86 +656,141 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
 
 
 def send(passage, newest, received, api, log=print):
-    """Envoie le Worker fin puis le principal (manifeste avec ses tuiles). Rend 0 si tout est en ligne."""
-    files, app = passage.bundle(newest, received)
-    for worker in ORDRE_ENVOI:
-        started = time.time()
-        result = envoi.publier_worker(api, worker, files[worker], passage.content(worker), EN_TETES[worker],
-                                      DATE_COMPATIBILITE, nouveau=passage.first)
-        log(f"{worker} : {len(files[worker])} fichiers décrits, {result['envoyes']} envoyés ({result['octets'] / 1048576:.1f} Mio), "
-            f"{result['appels']} appels, {time.time() - started:.0f} s")
+    """Envoie le Worker fin puis le principal (manifeste avec ses tuiles). Un ancien fichier que Cloudflare réclame et que le
+    Worker ne sert plus est retiré de l'état (l'heure sort du manifeste à ce niveau), le journal le dit, et l'envoi reprend."""
+    for attempt in range(OUBLIS_MAX + 1):
+        files, app = passage.bundle(newest, received)
+        try:
+            for worker in ORDRE_ENVOI:
+                started = time.time()
+                result = envoi.publier_worker(api, worker, files[worker], passage.content(worker), EN_TETES[worker],
+                                              DATE_COMPATIBILITE, nouveau=passage.new_worker(worker))
+                passage.served[worker] = True
+                log(f"{worker} : {len(files[worker])} fichiers décrits, {result['envoyes']} envoyés "
+                    f"({result['octets'] / 1048576:.1f} Mio), {result['appels']} appels, {time.time() - started:.0f} s")
+            break
+        except envoi.Introuvable as error:
+            if attempt == OUBLIS_MAX:
+                raise
+            annonce("warning", f"{error} : retiré de l'état, l'heure sort du manifeste à ce niveau")
+            passage.forget(error.worker, error.path)
     passage.manifest = app
-    passage.first = False
+    passage.changed = False
+    passage._initial = (set(passage.absent), dict(passage.failures))
     log(f"Manifeste en ligne : {len(app['times'])} images, la dernière {app['times'][-1] if app['times'] else 'aucune'}")
     return 0
+
+
+def annonce(kind, message):
+    """Un avertissement ou une erreur visible dans le résumé du passage d'Actions."""
+    print(f"::{kind}::{message}", flush=True)
 
 
 def index_url(suffix):
     return os.environ.get("SATELLITE_INDEX") or f"https://mawsim-index.{suffix}/index.json"
 
 
-def run_pass(args, log=print):
+def safe_folder(path):
+    """Le dossier de travail du passage, qu'on peut vider : jamais le dossier courant, un parent, la racine, ni un dossier
+    hors du dossier courant."""
+    target = os.path.realpath(path)
+    here = os.path.realpath(os.getcwd())
+    if target == here or not target.startswith(here + os.sep) or os.path.dirname(target) == target:
+        raise SystemExit(f"--dossier {path!r} : il faut un sous-dossier du dossier courant (il est vidé)")
+    return target
+
+
+def stale_exit(passage, now, log=print):
+    """Code de sortie après une panne extérieure : 0 (avertissement) tant que la dernière image publiée a moins de ALERTE ;
+    1 (erreur, un courriel de GitHub) au-delà, ou s'il n'y a encore rien de publié depuis ALERTE après le démarrage."""
+    times = passage.published_times() if passage else []
+    if times and now - max(times) <= ALERTE:
+        return 0
+    annonce("error", f"aucune image publiée depuis plus de {int(ALERTE.total_seconds() // 60)} minutes")
+    return 1
+
+
+def run_pass(args, log=print, now=None):
+    now = now or dt.datetime.now(dt.timezone.utc)
     suffix = os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/")
     if not suffix:
-        log("CLOUDFLARE_SOUS_DOMAINE absent : adresses des Workers inconnues, rien n'est fait.")
+        annonce("error", "CLOUDFLARE_SOUS_DOMAINE absent : adresses des Workers inconnues, rien n'est fait.")
         return 1
     jeton, compte = os.environ.get("CLOUDFLARE_API_TOKEN"), os.environ.get("CLOUDFLARE_ACCOUNT_ID")
     if not args.sans_envoi and not (jeton and compte):
-        log("CLOUDFLARE_API_TOKEN ou CLOUDFLARE_ACCOUNT_ID absent : rien n'est fait.")
+        annonce("error", "CLOUDFLARE_API_TOKEN ou CLOUDFLARE_ACCOUNT_ID absent : rien n'est fait.")
         return 1
-    if os.path.isdir(args.dossier):
-        shutil.rmtree(args.dossier)
-    os.makedirs(args.dossier)
+    folder = safe_folder(args.dossier)
+    if os.path.isdir(folder):
+        shutil.rmtree(folder)
+    os.makedirs(folder)
     try:
-        passage = Passage(args.dossier, suffix)
-    except (OSError, ValueError) as error:
-        log(f"Workers du satellite illisibles ({type(error).__name__}) : rien n'est fait, le passage suivant réessaiera.")
+        passage = Passage(folder, suffix, repartir=args.repartir)
+    except EtatManquant as error:
+        annonce("error", f"{error} : rien n'est fait. Pour repartir de zéro : lancer satellite.yml avec l'entrée repartir.")
         return 1
+    except (OSError, ValueError) as error:
+        annonce("warning", f"Workers du satellite illisibles ({type(error).__name__}) : rien n'est fait, le passage suivant réessaiera.")
+        return 0
     published = passage.published_times()
     last = max(published) if published else None
     try:
         if not calc.legend_ok(lecture.legend()):
-            log("La légende de l'infrarouge d'EUMETView a changé : rien n'est publié (contrat, 6.4).")
+            annonce("error", "La légende de l'infrarouge d'EUMETView a changé : rien n'est publié (contrat, 6.4).")
             return 1
-    except (OSError, ValueError) as error:
-        log(f"Légende de l'infrarouge illisible ({type(error).__name__}) : rien n'est publié.")
-        return 1
-    wanted = last + PAS if last else floor10(dt.datetime.now(dt.timezone.utc) - dt.timedelta(minutes=21))
-    available = lecture.wait_for(wanted, passage.started + args.attente)
+    except (OSError, ValueError, lecture.Passagere) as error:
+        annonce("warning", f"Légende de l'infrarouge illisible ({type(error).__name__}) : rien n'est publié.")
+        return stale_exit(passage, now)
+    wanted = last + PAS if last else floor10(now - dt.timedelta(minutes=21))
+    layers = (lecture.INFRAROUGE, lecture.VISIBLE) if sun_over(calc.DISQUE_LU, wanted) else (lecture.INFRAROUGE,)
+    report = {}
+    available = lecture.wait_for(wanted, passage.started + args.attente, layers=layers, report=report)
     if available is None:
-        log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire.")
-        return 0
+        if report.get("lectures") and report.get("illisibles") == report.get("lectures"):
+            annonce("warning", f"capacités d'EUMETView illisibles pendant {args.attente / 60:.0f} minutes")
+        else:
+            log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire.")
+        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
     received = dt.datetime.now(dt.timezone.utc)
     api = None if args.sans_envoi else envoi.Api(jeton, compte)
+    connexion = eumetsat.Connexion.from_env()
+    rain_reader = lambda moment: eumetsat.read_rain(moment, connexion, log)  # noqa: E731
     t2m_url = index_url(suffix)
-    done = process(passage, available, t2m_url, log)
-    # Une image absente ou rayée n'est pas publiée ; l'état est renvoyé quand même pour qu'elle ne soit pas relue.
+    image_started = time.time()
+    done = process(passage, available, t2m_url, rain_reader, log)
+    image_duration = time.time() - image_started
     newest_published = available if done else last
     if newest_published is None:
-        return 1
+        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
     if args.sans_envoi:
         files, _ = passage.bundle(newest_published, received)
         log(f"Rien n'est envoyé (--sans-envoi) : {', '.join(f'{w} {len(f)} fichiers' for w, f in files.items())}")
         return 0
     try:
-        send(passage, newest_published, received, api, log)
-        # Rattrapage : une image manquée des 6 dernières heures, s'il reste du temps.
-        if passage.clock() - passage.started < RATTRAPAGE_AVANT:
-            listed = {parse(t) for t in passage.manifest["times"]}
+        if passage.dirty():
+            send(passage, newest_published, received, api, log)
+        else:
+            log("Rien de neuf à envoyer.")
+        # Rattrapage : une image manquée des 6 dernières heures, si le temps qui reste avant la parution de l'image suivante
+        # suffit pour une image comme celle-ci (avec une marge).
+        next_image = available + PAS + PARUTION_MIN
+        remaining = (next_image - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        if remaining > image_duration * 1.2 + 60:
+            listed = set(passage.published_times())
             missing = [newest_published - k * PAS for k in range(1, 36)
                        if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
             if missing:
-                log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h)")
-                # Envoyé même si l'image manque : etat.json la note, elle ne sera pas relue.
-                process(passage, missing[0], t2m_url, log)
-                send(passage, newest_published, passage_received(passage), api, log)
+                log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s avant la suivante)")
+                process(passage, missing[0], t2m_url, rain_reader, log)
+                if passage.dirty():
+                    send(passage, newest_published, passage_received(passage), api, log)
     except envoi.RefusJeton as error:
-        log(f"Cloudflare refuse le jeton ({error}) : vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
+        annonce("error", f"Cloudflare refuse le jeton ({error}) : vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
         return 1
     except envoi.ErreurCloudflare as error:
-        log(f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
-        return 1
-    return 0
+        annonce("warning", f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
+        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
+    return stale_exit(passage, dt.datetime.now(dt.timezone.utc)) if not done else 0
 
 
 def passage_received(passage):
@@ -654,7 +824,8 @@ def write_trial_manifest(folder, moment, rain_ok, suffix=None):
 
 
 def run_trial(args, log=print):
-    """Essai local : compose une image réelle, écrit ses tuiles et le fond dans le dossier, sans rien envoyer."""
+    """Essai local : compose une image réelle, écrit ses tuiles, le fond et le manifeste dans le dossier, sans rien envoyer.
+    La pluie se lit au Data Store si EUMETSAT_USERNAME et EUMETSAT_PASSWORD sont posés ; sinon l'image part sans pluie."""
     moment = parse(args.heure)
     os.makedirs(args.dossier, exist_ok=True)
     fond_dir = args.fond or os.path.join(args.dossier, "fond")
@@ -676,7 +847,8 @@ def run_trial(args, log=print):
         log("Essai sans température à 2 m : SATELLITE_INDEX absente ou illisible.")
         return 1
     started = time.time()
-    levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, log=log)
+    rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log)
+    levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, rain=rain, log=log)
     files, writing = write_tiles(moment, levels, os.path.join(args.dossier, "tuiles"))
     for (name, knot), values in new_knots.items():
         for path, data in knot_files(name, knot, values).items():
@@ -698,6 +870,8 @@ def main(argv=None):
     parser.add_argument("action", choices=("passage", "essai"))
     parser.add_argument("--dossier", required=True)
     parser.add_argument("--sans-envoi", action="store_true")
+    parser.add_argument("--repartir", action="store_true", help="passage : repartir de zéro même si un manifeste est en ligne "
+                        "sans l'état de ses Workers (entrée repartir de satellite.yml)")
     parser.add_argument("--attente", type=float, default=ATTENTE)
     parser.add_argument("--heure", help="essai : l'heure nominale de l'image (UTC)")
     parser.add_argument("--fond", help="essai : dossier du fond de ciel clair (gardé d'un essai à l'autre)")

@@ -4,6 +4,7 @@ import datetime as dt
 import io
 import json
 import os
+import urllib.parse
 
 import numpy as np
 import pytest
@@ -164,15 +165,22 @@ def test_suivi_du_fond_vers_le_quantile_bas():
 def test_noeuds_et_interpolation():
     assert calc.knots_around(t("2026-12-02T12:40")) == (12, 13, pytest.approx(40 / 60), 13)
     assert calc.knots_around(t("2026-12-02T23:10"))[:2] == (23, 0)
-    a = np.zeros((2, 1, 3), np.uint8)
-    b = np.zeros((2, 1, 3), np.uint8)
-    a[0] = [[40, 0, 50]]
-    b[0] = [[60, 70, 0]]
-    a[1] = calc.encode_d(np.array([[2.0, 2.0, np.nan]]))
-    b[1] = calc.encode_d(np.array([[4.0, np.nan, np.nan]]))
-    fv, fd = calc.fond_at(a, b, 0.25)
-    assert fv[0].tolist() == pytest.approx([45, 70, 50])
-    assert fd[0, :2].tolist() == pytest.approx([2.5, 2.0]) and np.isnan(fd[0, 2])
+    def knot(vis, d):
+        out = np.zeros((2, 4, 4), np.uint8)
+        out[0] = vis
+        out[1] = calc.encode_d(np.full((4, 4), d)) if d is not None else 0
+        return out
+
+    fv, fd = calc.fond_at(knot(40, 2.0), knot(60, 4.0), 0.25)
+    assert fv[1, 1] == pytest.approx(45) and fd[1, 1] == pytest.approx(2.5)
+    fv, fd = calc.fond_at(knot(0, None), knot(70, None), 0.25)  # un nœud inconnu laisse la place à l'autre
+    assert fv[1, 1] == pytest.approx(70) and np.isnan(fd[1, 1])
+    # Médiane 3 x 3 (prototype de C6) : un point de bruit disparaît, un inconnu reste inconnu.
+    noisy = np.full((5, 5), 40, np.uint8)
+    noisy[2, 2] = 120
+    noisy[0, 0] = 0
+    med = calc.median_codes(noisy)
+    assert med[2, 2] == 40 and med[0, 0] == 0 and med[4, 4] == 40
 
 
 # --- Gardes (6.4) -------------------------------------------------------------------------------------------------------------
@@ -308,9 +316,10 @@ def make_passage(tmp_path, live):
     return sat.Passage(str(tmp_path), "exemple.workers.dev", read=read)
 
 
-def fake_compute(moment, t2m, read_knot, log=print):
+def fake_compute(moment, t2m, read_knot, rain=None, log=print):
     shape = {lid: calc.level_grid(lid).shape for lid in range(6)}
-    levels = {lid: (np.full(shape[lid], 0.5, np.float32), np.full(shape[lid], 100.0, np.float32), np.zeros(shape[lid], np.float32))
+    value = 0.2 + (moment.hour * 60 + moment.minute) / 2000  # des tuiles différentes d'une heure à l'autre
+    levels = {lid: (np.full(shape[lid], value, np.float32), np.full(shape[lid], 100.0, np.float32), np.zeros(shape[lid], np.float32))
               for lid in range(6)}
     knot = read_knot("g3", 12)
     return levels, True, {("g3", 12): knot + 1}, {"lecture": 0.0, "calcul": 0.0}
@@ -320,7 +329,7 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
     monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
     first = make_passage(tmp_path / "a", {})
-    assert first.first
+    assert first.new_worker(sat.WORKER_PRINCIPAL) and first.new_worker(sat.WORKER_FIN)
     newest = t("2026-12-02T12:40")
     assert sat.process(first, newest, "index", log=lambda *_: None, compute=fake_compute)
     api = FakeApi()
@@ -340,7 +349,7 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     for path in sat.fond_paths("g3", 12):
         live[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = first.new[path]
     second = make_passage(tmp_path / "b", live)
-    assert not second.first
+    assert not second.new_worker(sat.WORKER_PRINCIPAL)
     assert second.read_knot("g3", 12).max() == 1  # le fond relu du Worker
     following = newest + sat.PAS
     assert sat.process(second, following, "index", log=lambda *_: None, compute=fake_compute)
@@ -366,7 +375,7 @@ def test_garde_des_fichiers(tmp_path, monkeypatch):
 
 def test_etat_publie_sans_manifeste_arrete_tout(tmp_path):
     state = json.dumps({"version": 1, "fichiers": {"/s/x/0/0-1.png": ["a", 1]}}).encode()
-    with pytest.raises(OSError):
+    with pytest.raises(sat.EtatManquant):
         make_passage(tmp_path, {(sat.WORKER_PRINCIPAL, sat.ETAT): state})
 
 
@@ -463,7 +472,10 @@ def test_temperature_a_2_m_assemblee_depuis_les_tuiles_de_l_air():
     values, lat_n, lon_o, step = sat.air_field("https://x/index.json", t("2026-12-02T12:30"), read=read)
     assert values.shape == (5, 9)
     assert values[:, 0] == pytest.approx(np.linspace(90, -90, 5) / 10 + 1, abs=0.06)
-    assert sat.air_field("https://x/index.json", t("2026-12-02T14:30"), read=read) is None  # l'air n'a pas l'heure
+    # L'air n'encadre pas 14 h 30 : en secours, l'heure la plus proche (13 h), à 3 h au plus ; au-delà, rien.
+    alone, *_ = sat.air_field("https://x/index.json", t("2026-12-02T14:30"), read=read)
+    assert alone[:, 0] == pytest.approx(np.linspace(90, -90, 5) / 10 + 2, abs=0.06)
+    assert sat.air_field("https://x/index.json", t("2026-12-02T16:30"), read=read) is None
 
 
 # --- Entrée fixe de l'index (publier.py, sur le modèle des stations) ----------------------------------------------------------
@@ -474,6 +486,8 @@ def test_entree_satellite_de_l_index():
     def answers(url):
         if url == "https://mawsim-satellite.exemple.workers.dev/satellite.json":
             return {"version": 1}
+        if url == "https://mawsim-satellite.exemple.workers.dev/etat.json":
+            return {"version": 1, "fond_pret": True}
         raise OSError("absent")
 
     index = {"layers": {}}
@@ -540,21 +554,21 @@ def fake_reads(vis=True, ir=True, rain=True):
 
 def test_lectures_jour_nuit_et_infrarouge_absent():
     piece, rain_reader, calls = fake_reads()
-    data = sat.read_inputs(t("2026-12-02T12:40"), read_piece=piece, read_rain=rain_reader, log=lambda *_: None)
+    data = sat.read_inputs(t("2026-12-02T12:40"), read_piece=piece, log=lambda *_: None)
     assert data["ir3"].shape == calc.G3.shape and data["vis4"].shape == calc.G4.shape
-    assert data["ir3"][0, 0] == pytest.approx(100 + calc.G3.lat_n)
+    assert data["ir3"][1, 1] == pytest.approx(100 + calc.G3.lats()[1])
     assert not any(layer == lecture.INFRAROUGE and grid == "g4" for layer, grid in calls)  # l'infrarouge fin n'est pas relu
-    assert sum(1 for c in calls if c[0] == "pluie") == 2
+    assert not any(c[0] == "pluie" for c in calls)  # la pluie ne se lit plus chez EUMETView
     piece, rain_reader, calls = fake_reads(vis=False, rain=False)
-    night = sat.read_inputs(t("2026-12-02T00:40"), read_piece=piece, read_rain=rain_reader, log=lambda *_: None)
-    assert night["vis3"] is None and night["visD"] is None and night.get("vis4") is None and night["pluie3"] is None
+    night = sat.read_inputs(t("2026-12-02T00:40"), read_piece=piece, log=lambda *_: None)
+    assert night["vis3"] is None and night["visD"] is None and night.get("vis4") is None
     assert not any(layer == lecture.VISIBLE and grid == "g4" for layer, grid in calls)  # zone fine de nuit : pas lue
     # 17 h UTC le 2 décembre : nuit sur toute la zone fine (le visible y garde des gris de 1 ou 2), pas de niveau 4.
     assert not sat.sun_over(calc.G4, t("2026-12-02T17:00")) and sat.sun_over(calc.G4, t("2026-12-02T12:40"))
     assert night["irD"].shape == calc.DISQUE_LU.shape
     piece, rain_reader, _ = fake_reads(ir=False)
     with pytest.raises(lecture.ImageAbsente):
-        sat.read_inputs(t("2026-12-02T12:40"), read_piece=piece, read_rain=rain_reader, log=lambda *_: None)
+        sat.read_inputs(t("2026-12-02T12:40"), read_piece=piece, log=lambda *_: None)
 
 
 def test_attente_de_l_image_par_les_capacites_fraiches():
@@ -585,16 +599,27 @@ def test_attente_de_l_image_par_les_capacites_fraiches():
 def test_disque_lu_rapporte_aux_points_du_niveau_1():
     grid = calc.DISQUE_LU
     lats = np.repeat(grid.lats()[:, None], 3, axis=1)
-    g1 = calc.disc_to_g1(np.pad(lats, ((0, 0), (0, grid.nlon - 3)), mode="edge"))
-    assert g1.shape == calc.G1.shape
-    assert g1[:, 0] == pytest.approx(calc.G1.lats(), abs=1e-3)  # chaque point du niveau 1 au même lieu
+    g1e = calc.disc_to_g1(np.pad(lats, ((0, 0), (0, grid.nlon - 3)), mode="edge"))
+    assert g1e.shape == calc.G1E.shape and calc.G1E.lat_n == 81.0
+    assert g1e[:, 0] == pytest.approx(calc.G1E.lats(), abs=1e-3)  # chaque point au même lieu
+    level1 = calc.level1_from_g1e(g1e)
+    assert level1.shape == calc.G1.shape and level1[:, 0] == pytest.approx(calc.G1.lats(), abs=1e-3)
+    # Niveaux 0 et 0,08° tirés du disque jusqu'à 81° : le point de 78° N, 0° E a une valeur (hors du niveau 1).
+    lat_e, lon_e = np.meshgrid(calc.G1E.lats(), calc.G1E.lons(), indexing="ij")
+    l0 = calc.coarse_from_level1((lat_e + lon_e).astype(np.float32), 0, calc.G1E)
+    g0 = calc.level_grid(0)
+    r, c = int(round((90 - 78.08) / 0.16)), int(round((0 + 120) / 0.16))
+    assert l0[r, c] == pytest.approx(g0.lats()[r] + g0.lons()[c], abs=1e-3)
     assert calc.disc_to_g1(None) is None
 
 
 def test_image_absente_notee_seulement_si_elle_est_vieille(tmp_path, monkeypatch):
     monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
 
-    def missing(moment, t2m, read_knot, log=print):
+    def missing(moment, t2m, read_knot, rain=None, log=print):
+        raise lecture.ImageAbsente("No nearest match")
+
+    def neighbour(moment, t2m, read_knot, rain=None, log=print):
         raise lecture.Voisine("le serveur a pris l'heure d'avant")
 
     passage = make_passage(tmp_path, {})
@@ -604,8 +629,14 @@ def test_image_absente_notee_seulement_si_elle_est_vieille(tmp_path, monkeypatch
     old = fresh - dt.timedelta(hours=1)
     assert sat.process(passage, old, "index", log=lambda *_: None, compute=missing) is None
     assert passage.absent == {sat.fmt(old)}
+    # Une voisine (ou le visible pas encore paru) : relue, notée absente au troisième échec seulement.
+    other = fresh - dt.timedelta(minutes=30)
+    for attempt in range(sat.ECHECS_MAX):
+        assert sat.fmt(other) not in passage.absent
+        assert sat.process(passage, other, "index", log=lambda *_: None, compute=neighbour) is None
+    assert sat.fmt(other) in passage.absent
 
-    def striped(moment, t2m, read_knot, log=print):
+    def striped(moment, t2m, read_knot, rain=None, log=print):
         raise sat.Rayee("rangée claire")
 
     assert sat.process(passage, fresh, "index", log=lambda *_: None, compute=striped) is None
@@ -646,10 +677,441 @@ def test_lecture_impossible_ni_plantage_ni_absente(tmp_path, monkeypatch):
     import urllib.error
     monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
 
-    def broken(moment, t2m, read_knot, log=print):
+    def broken(moment, t2m, read_knot, rain=None, log=print):
         raise urllib.error.HTTPError("https://view.eumetsat.int/x", 404, "", {}, None)
 
     passage = make_passage(tmp_path, {})
     old = t("2026-12-02T10:00")
     assert sat.process(passage, old, "index", log=lambda *_: None, compute=broken) is None
     assert passage.absent == set()
+
+
+
+# --- Relecture du 2 décembre 2026 au soir ---------------------------------------------------------------------------------------
+
+def test_entree_de_l_index_attend_un_fond_assez_nourri():
+    import publier
+
+    def young(url):
+        return {"version": 1, "fond_pret": False} if url.endswith("etat.json") else {"version": 1}
+
+    index = {"layers": {}}
+    publier.add_satellite(index, None, "exemple.workers.dev", read=young)
+    assert "satellite" not in index["layers"]  # l'app garde les images d'EUMETView
+    passage = make_passage(".", {})
+    assert not passage.fond_ready()
+    for name in ("g3", "g1"):
+        passage.counts[name] = [sat.SEUIL_FOND] * calc.KNOTS
+    assert passage.fond_ready()
+
+
+# Empreintes calculées le 2 décembre 2026 par la vraie fonction de wrangler 4.166.0 (createFileHasher de wrangler-dist/cli.js,
+# chargé tel quel par node depuis couloirs\a5-synop\cloudflare\node_modules) sur ces trois fichiers.
+WRANGLER = [(b"\x89PNG\r\n\x1a\nabc", "/tuile.png", "b9374436209ffd0b47a4a012b8757ce7"),
+            (b'{"version":1}', "/satellite.json", "b26a4979c677e651cdebb38add880520"),
+            (b"Cache-Control: no-store\n", "/notes.txt", "e540cfdc9227bad9add60a0da1dd25db")]
+
+
+@pytest.mark.parametrize("data,path,expected", WRANGLER)
+def test_empreinte_de_reference_du_vrai_wrangler(data, path, expected):
+    assert envoi.empreinte(data, path) == expected
+
+
+def live_after(passage, extra=None):
+    """Ce que serviraient les Workers après l'envoi de [passage] (manifeste, états, fond), plus [extra]."""
+    live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): passage.new["/" + sat.MANIFESTE]}
+    for worker in sat.ORDRE_ENVOI:
+        body = {"version": 1, "fichiers": passage.state[worker]["fichiers"]}
+        if worker == sat.WORKER_PRINCIPAL:
+            body = json.loads(passage.new["/" + sat.ETAT])
+        live[(worker, sat.ETAT)] = json.dumps(body).encode()
+    live.update(extra or {})
+    return live
+
+
+def published(tmp_path, monkeypatch, moment=None):
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+    monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
+    first = make_passage(tmp_path / "a", {})
+    moment = moment or t("2026-12-02T12:40")
+    sat.process(first, moment, "index", log=lambda *_: None, compute=fake_compute)
+    sat.send(first, moment, moment, FakeApi(), log=lambda *_: None)
+    return first, moment
+
+
+def test_etat_absent_avec_un_manifeste_ne_touche_a_rien(tmp_path, monkeypatch):
+    first, _ = published(tmp_path, monkeypatch)
+    live = live_after(first)
+    for worker in sat.ORDRE_ENVOI:
+        broken = {k: v for k, v in live.items() if k != (worker, sat.ETAT)}
+        with pytest.raises(sat.EtatManquant):
+            make_passage(tmp_path / f"b-{worker}", broken)
+    # Remise à zéro explicite (entrée repartir) : l'état repart vide, le décompte du fond est gardé.
+    broken = {k: v for k, v in live.items() if k != (sat.WORKER_PRINCIPAL, sat.ETAT)}
+    passage = sat.Passage(str(tmp_path / "c"), "exemple.workers.dev", read=lambda url: broken.get(
+        (url.split("//")[1].split(".")[0], url.split(".exemple.workers.dev/")[1])), repartir=True)
+    assert passage.manifest is None and passage.state[sat.WORKER_PRINCIPAL]["fichiers"] == {}
+
+
+def test_fichier_oublie_par_cloudflare_retire_et_envoi_qui_continue(tmp_path, monkeypatch):
+    first, moment = published(tmp_path, monkeypatch)
+    live = live_after(first)  # les tuiles elles-mêmes ne sont pas servies : toutes "introuvables" si réclamées
+    second = make_passage(tmp_path / "b", live)
+    following = moment + sat.PAS
+    sat.process(second, following, "index", log=lambda *_: None, compute=fake_compute)
+    api = FakeApi()  # Cloudflare a tout oublié : il réclame aussi les tuiles de la première image
+    warnings = []
+    monkeypatch.setattr(sat, "annonce", lambda kind, message: warnings.append(message))
+    sat.send(second, following, following, api, log=lambda *_: None)
+    assert warnings and all("introuvable" in w for w in warnings)
+    assert second.manifest["times"] == [sat.fmt(following)]  # la première image sort du manifeste, l'envoi a abouti
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"][-2:] == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL]
+
+
+def test_rien_a_envoyer_quand_rien_n_a_change(tmp_path, monkeypatch):
+    first, moment = published(tmp_path, monkeypatch)
+    second = make_passage(tmp_path / "b", live_after(first))
+    assert not second.dirty()
+    second.note_failure(moment + sat.PAS, log=lambda *_: None)
+    assert second.dirty()  # un échec compté doit être gardé dans etat.json
+
+
+def test_rayures_dans_le_sens_des_nuages():
+    rng = np.random.default_rng(7)
+    ir = 150 + rng.normal(0, 2, (40, 300))
+    ir[20] -= 15  # infrarouge : une rangée trop froide (gris plus bas) ferait des nuages
+    assert calc.striped_rows(ir, sens=-1) == [20]
+    assert calc.striped_rows(ir, sens=1) == []
+    warm = 150 + rng.normal(0, 2, (40, 300))
+    warm[20] += 15  # trop chaude : pas de faux nuage
+    assert calc.striped_rows(warm, sens=-1) == []
+
+
+def test_bord_du_disque_erode_d_un_point():
+    values = np.full((7, 7), 100.0, np.float32)
+    values[:, :2] = np.nan  # hors du disque à gauche
+    out = calc.erode_edge(values)
+    assert np.isnan(out[:, 2]).all() and np.isfinite(out[:, 3:]).all()  # le premier point valide est retiré
+    assert np.isfinite(out[0, 3]) and np.isfinite(out[6, 6])  # les bords de la grille ne sont pas touchés
+    assert calc.erode_edge(None) is None
+
+
+def test_fond_au_demarrage_n_apprend_pas_les_nuages():
+    shape = (1, 3)
+    knot = np.zeros((2,) + shape, np.uint8)
+    t2m = np.full(shape, 15.0)
+    # Point 0 : ciel clair (sol à 25 °C, 10 °C au-dessus de l'air) ; point 1 : nuage épais (T = -40 °C, visible très clair) ;
+    # point 2 : nuit.
+    temperature = np.array([[25.0, -40.0, 10.0]])
+    vis = np.array([[30.0, 190.0, np.nan]])
+    elevation = np.array([[40.0, 40.0, -10.0]])
+    out = calc.update_knot(knot, vis, elevation, temperature, t2m)
+    assert out[0, 0, 0] == 30 and out[0, 0, 1] == 0  # le nuage n'est pas appris comme sol
+    d = calc.decode_d(out[1])
+    assert d[0, 0] == pytest.approx(4.0)  # D part de 0 et monte d'au plus 4 °C (8 demi-degrés)
+    assert d[0, 1] == pytest.approx(-0.5)  # D part de 0 et descend d'au plus 0,5 °C, pas -55 d'un coup
+    op, _ = calc.compose(np.array([[30.0, 190.0, np.nan]]), calc.gray_of(temperature), elevation,
+                         *calc.fond_at(out, out, 0.0), t2m)
+    assert op[0, 1] > 0.9  # la deuxième image voit encore le nuage
+
+
+def test_retry_after_et_en_tetes_sans_casse():
+    assert envoi.retry_after({"retry-after": "7"}, 2) == 7
+    assert envoi.retry_after({"Retry-After": "pas un nombre"}, 2) == 2
+    assert envoi.retry_after({}, 3) == 3
+    assert 0 <= envoi.retry_after({"RETRY-AFTER": "Wed, 21 Oct 2015 07:28:00 GMT"}, 2) <= 1  # date passée : 0
+    pauses = []
+    answers = iter([(0, b"URLError", {}), (429, b"", {"retry-after": "4"}),
+                    (200, b'{"success": true, "result": {"jwt": "j", "buckets": []}}', {}), (200, b'{"success": true, "result": {}}', {})])
+    api = envoi.Api("jeton", "compte", lambda *a: next(answers), pause=pauses.append)
+    envoi.publier_worker(api, "w", {"/a.png": ("h" * 32, 1)}, lambda p: b"", "", "2026-11-01")
+    assert pauses == [2.0, 4.0]  # erreur du réseau réessayée, puis 429 avec Retry-After en minuscules
+
+
+def test_envoi_un_par_un_en_parallele_sous_plafond():
+    files = {f"/t{i}.png": bytes([i]) for i in range(30)}
+    manifest = {p: (envoi.empreinte(d, p), len(d)) for p, d in files.items()}
+    claims = base64.urlsafe_b64encode(json.dumps({"wrangler_single_asset_uploads": True, "edge_kv_upload_concurrency": 8}).encode()).decode().rstrip("=")
+    jwt = f"x.{claims}.y"
+    seen = []
+
+    def ouvrir(methode, url, entetes, corps):
+        if url.endswith("assets-upload-session"):
+            return 200, json.dumps({"success": True, "result": {"jwt": jwt, "buckets": [[h for h, _ in manifest.values()]]}}).encode(), {}
+        if "/assets/upload/" in url:
+            seen.append(url.rsplit("/", 1)[1])
+            return 201, json.dumps({"success": True, "result": {"jwt": "fin"} if len(seen) == 30 else {}}).encode(), {}
+        return 200, b'{"success": true, "result": {}}', {}
+
+    result = envoi.publier_worker(envoi.Api("jeton", "compte", ouvrir), "w", manifest, lambda p: files[p], "", "2026-11-01")
+    assert result["envoyes"] == 30 and sorted(seen) == sorted(h for h, _ in manifest.values())
+    clock = [0.0]
+    api = envoi.Api("j", "c", lambda *a: (200, b'{"success": true, "result": {}}', {}), pause=lambda s: clock.__setitem__(0, clock[0] + s),
+                    clock=lambda: clock[0])
+    old = envoi.PLAFOND_APPELS
+    try:
+        envoi.PLAFOND_APPELS = 3
+        for _ in range(4):
+            api.appel("GET", "/x")
+    finally:
+        envoi.PLAFOND_APPELS = old
+    assert clock[0] >= envoi.FENETRE_APPELS  # le quatrième appel a attendu la fin de la fenêtre
+
+
+class Reponse(io.BytesIO):
+    def __init__(self, data, headers=None):
+        super().__init__(data)
+        self.headers = headers or {}
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *a):
+        return False
+
+
+def test_vraies_reponses_d_eumetview_et_erreurs_du_reseau():
+    import http.client
+    grid = calc.Grille("x", 0, 0.02, 0, 0.02, 0.01)
+    m = t("2026-12-01T10:00")
+    # Réponse réelle du 2 décembre 2026 pour une heure absente de l'archive.
+    absent = (b'<?xml version="1.0" encoding="UTF-8"?><ServiceExceptionReport version="1.3.0"><ServiceException '
+              b'code="InvalidDimensionValue" locator="time">No nearest match found on mtg_fd:ir105_hrfi for time dimension'
+              b'</ServiceException></ServiceExceptionReport>')
+    with pytest.raises(lecture.ImageAbsente):
+        lecture.read_piece(lecture.INFRAROUGE, grid, 0, 3, 0, 3, m, opener=lambda url, timeout=0: Reponse(absent))
+    # Voisine : l'en-tête Warning (réel) dit une autre heure.
+    png = io.BytesIO()
+    Image.fromarray(np.full((3, 3), 120, np.uint8), "L").save(png, format="PNG")
+    voisine = {"Warning": "99 Nearest value used: time=2026-12-01T09:50:00.000Z ISO8601 (mtg_fd:ir105_hrfi)"}
+    with pytest.raises(lecture.Voisine):
+        lecture.read_piece(lecture.INFRAROUGE, grid, 0, 3, 0, 3, m, opener=lambda url, timeout=0: Reponse(png.getvalue(), voisine))
+    # Réponse coupée, PNG tronqué, HTTPException : réessayés, puis Passagere.
+    for error in (http.client.IncompleteRead(b"abc"), http.client.RemoteDisconnected("fermé"), TimeoutError()):
+        def raiser(url, timeout=0, error=error):
+            raise error
+        with pytest.raises(lecture.Passagere):
+            lecture._with_retries(lambda: raiser(""), tries=2, sleep=lambda s: None)
+    truncated = png.getvalue()[:30]
+    with pytest.raises(lecture.Passagere):  # PNG tronqué : Pillow lève une OSError, réessayée
+        lecture._with_retries(lambda: np.array(Image.open(io.BytesIO(truncated)).convert("L")), tries=2, sleep=lambda s: None)
+    calls = []
+
+    def flaky(url, timeout=0):
+        calls.append(url)
+        if len(calls) == 1:
+            raise http.client.IncompleteRead(b"")
+        return Reponse(png.getvalue(), {"Warning": "99 Nearest value used: time=2026-12-01T10:00:00.000Z ISO8601"})
+
+    lecture_sleep = lecture.time.sleep
+    try:
+        lecture.time.sleep = lambda s: None
+        values = lecture.read_piece(lecture.INFRAROUGE, grid, 0, 3, 0, 3, m, opener=flaky)
+    finally:
+        lecture.time.sleep = lecture_sleep
+    assert len(calls) == 2 and values[0, 0] == 120
+
+
+# --- Data Store et pluie H40B -----------------------------------------------------------------------------------------------------
+
+LOGIN_PAGE = (b'<html><body><form id="fm1" action="login?service=x" method="post">'
+              b'<input type="text" name="username"/><input type="password" name="password"/>'
+              b'<input type="hidden" name="execution" value="e1s1&amp;z"/><input type="hidden" name="geolocation" value=""/>'
+              b'</form></body></html>')
+
+
+class FakeCas:
+    """Le Data Store et le CAS, d'après le code d'EUMDAC 4.0.0 (aucun essai réel : pas de compte en local)."""
+
+    def __init__(self, password="bon", product=b"", refuse=False):
+        self.password, self.product, self.refuse = password, product, refuse
+        self.calls, self.tokens = [], 0
+        self.state = None
+
+    def __call__(self, method, url, data=None, headers=None, follow=True):
+        self.calls.append((method, url.split("?")[0]))
+        if url.startswith("https://user.eumetsat.int/cas/oidc/oidcAuthorize"):
+            self.state = urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["state"][0]
+            assert urllib.parse.parse_qs(urllib.parse.urlparse(url).query)["code_challenge_method"] == ["S256"]
+            return 200, {}, LOGIN_PAGE, "https://user.eumetsat.int/cas/login?service=x"
+        if url.startswith("https://user.eumetsat.int/cas/login"):
+            form = urllib.parse.parse_qs(data.decode())
+            assert form["execution"] == ["e1s1&z"] and form["_eventId"] == ["submit"] and not follow
+            if form["password"] != [self.password]:
+                return 401, {}, b"Invalid credentials.", url
+            return 302, {"location": "/cas/oidc/callbackAuthorize?x=1"}, b"", url
+        if url.startswith("https://user.eumetsat.int/cas/oidc/callbackAuthorize"):
+            return 302, {"location": f"https://api.eumetsat.int/cli#code=OC-1&state={self.state}"}, b"", url
+        if url == "https://user.eumetsat.int/cas/oauth2.0/accessToken":
+            form = urllib.parse.parse_qs(data.decode())
+            assert form["grant_type"] == ["authorization_code"] and form["code"] == ["OC-1"] and form["code_verifier"][0]
+            self.tokens += 1
+            return 200, {"content-type": "application/json"}, json.dumps(
+                {"access_token": f"jeton{self.tokens}", "refresh_token": "r", "token_type": "Bearer", "expires_in": 28800, "scope": "openid"}).encode(), url
+        if url.startswith("https://api.eumetsat.int/data/download/2.0.0/collections/EO%3AEUM%3ADAT%3A1086/products/"):
+            if self.refuse and headers["Authorization"] == "Bearer jeton1":
+                return 401, {}, b"", url
+            return (200, {}, self.product, url) if self.product else (404, {}, b"", url)
+        raise AssertionError(url)
+
+
+def h40b_file(rain_of_xy=lambda x, y: 0.0 * x + 2.5):
+    """Un petit fichier H40B synthétique au format du PUM-40B (netCDF 4 : rr en dixièmes de mm/h, -990 sans donnée, nx et
+    ny en mètres, projection géostationnaire)."""
+    import h5py
+    n = 41
+    x = np.linspace(-2.0e6, 2.0e6, n).astype(np.float32)
+    y = np.linspace(2.0e6, -2.0e6, n).astype(np.float32)  # nord en haut, comme on l'attend (non vérifié sur un vrai fichier)
+    rr = np.round((rain_of_xy(x[None, :], y[:, None]) + np.zeros((n, n))) * 10).astype(np.int16)
+    rr[0, 0] = -990
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        f["nx"], f["ny"] = x, y
+        proj = f.create_dataset("geostationary_projection", data=np.int8(0))
+        for key, value in (("perspective_point_height", 35785831.0), ("semi_major_axis", 6378169.0),
+                           ("semi_minor_axis", 6356584.0), ("longitude_of_projection_origin", 0.0), ("sweep_angle_axis", "y")):
+            proj.attrs[key] = value
+        var = f.create_dataset("rr", data=rr)
+        var.attrs["scale_factor"], var.attrs["add_offset"], var.attrs["missing_value"] = 0.1, 0.0, np.int16(-990)
+        var.attrs["grid_mapping"] = "geostationary_projection"
+    return buffer.getvalue()
+
+
+def test_projection_geostationnaire():
+    import satellite_pluie as pluie
+    x, y = pluie.geos_forward(np.array([0.0, 45.0]), np.array([0.0, 20.0, 100.0]), 35785831.0, 6378169.0, 6356584.0)
+    assert x[0, 0] == pytest.approx(0, abs=1) and y[0, 0] == pytest.approx(0, abs=1)
+    assert x[0, 1] > 1e6 and y[1, 0] > 1e6  # l'est et le nord en positif
+    assert np.isnan(x[0, 2]) and np.isnan(y[0, 2])  # 100° E : invisible depuis 0°
+    edge_x, _ = pluie.geos_forward(np.array([0.0]), np.array([80.0]), 35785831.0, 6378169.0, 6356584.0)
+    assert 5.2e6 < edge_x[0, 0] < 5.6e6  # près du bord du disque (5 568 points de 2 km)
+
+
+def test_pluie_h40b_decodee_et_rapportee_aux_points():
+    import satellite_pluie as pluie
+    rain = pluie.decode(h40b_file(lambda x, y: 1.0 + 0.0 * x + y / 1.0e6))  # 1 + y en Mm : varie du sud au nord
+    lats, lons = np.array([0.0, 10.0]), np.array([0.0, 5.0])
+    values = rain.on(lats, lons)
+    _, y10 = pluie.geos_forward(np.array([10.0]), np.array([0.0]), rain.h, rain.a, rain.b)
+    assert values[0, 0] == pytest.approx(1.0, abs=0.06)
+    assert values[1, 0] == pytest.approx(1.0 + y10[0, 0] / 1e6, abs=0.06)
+    assert np.isnan(rain.on(np.array([0.0]), np.array([60.0]))[0, 0])  # hors de la petite grille d'essai
+    with pytest.raises(pluie.PluieIllisible):
+        pluie.decode(b"pas un netCDF")
+    zone = sat.rain_on(rain, np.array([75.0, 0.0]), np.array([0.0]))
+    assert np.isnan(zone[0, 0]) and np.isfinite(zone[1, 0])  # hors de rain.zone : inconnue
+
+
+def test_connexion_v2_et_telechargement():
+    import satellite_eumetsat as eum
+    cas = FakeCas(product=h40b_file())
+    connexion = eum.Connexion("utilisateur", "bon", http=cas)
+    rain = eum.read_rain(t("2026-12-02T12:20"), connexion, log=lambda *_: None)
+    assert rain is not None and rain.rain.shape == (41, 41)
+    name = "W_IT-HSAF-ROME,SATELLITE,h40B_C_LIIB_202612021220_PINFCI.nc"
+    assert any(urllib.parse.quote(name, safe="") in url for _, url in cas.calls)
+    # Le jeton est gardé pour l'image suivante (pas de seconde connexion).
+    eum.read_rain(t("2026-12-02T12:30"), connexion, log=lambda *_: None)
+    assert cas.tokens == 1
+    # Jeton refusé par le téléchargement (401) : une nouvelle connexion, une seule.
+    cas = FakeCas(product=h40b_file(), refuse=True)
+    assert eum.read_rain(t("2026-12-02T12:20"), eum.Connexion("u", "bon", http=cas), log=lambda *_: None) is not None
+    assert cas.tokens == 2
+
+
+def test_data_store_en_echec_image_sans_pluie_jamais_d_exception():
+    import satellite_eumetsat as eum
+    logs = []
+    assert eum.read_rain(t("2026-12-02T12:20"), None, log=logs.append) is None  # pas de secrets
+    assert eum.read_rain(t("2026-12-02T12:20"), eum.Connexion("u", "faux", http=FakeCas()), log=logs.append) is None
+    assert "refusé" in logs[-1] and "faux" not in " ".join(logs)  # jamais le mot de passe ni une réponse dans le journal
+    assert eum.read_rain(t("2026-12-02T12:20"), eum.Connexion("u", "bon", http=FakeCas(product=b"")), log=logs.append) is None
+    assert "pas encore" in logs[-1]
+
+    def down(method, url, data=None, headers=None, follow=True):
+        return 500, {}, b"<html>erreur avec utilisateur@exemple.org</html>", url
+
+    assert eum.read_rain(t("2026-12-02T12:20"), eum.Connexion("u", "bon", http=down), log=logs.append) is None
+    assert "exemple.org" not in logs[-1]
+
+    def broken_net(method, url, data=None, headers=None, follow=True):
+        raise ConnectionError("réseau")
+
+    assert eum.read_rain(t("2026-12-02T12:20"), eum.Connexion("u", "bon", http=broken_net), log=logs.append) is None
+    assert eum.Connexion.from_env({}) is None and eum.Connexion.from_env({"EUMETSAT_USERNAME": "u", "EUMETSAT_PASSWORD": "p"})
+
+
+# --- Le passage de bout en bout (run_pass), sans réseau -----------------------------------------------------------------------
+
+def test_passage_de_bout_en_bout(tmp_path, monkeypatch):
+    import argparse
+    import urllib.error
+    store = {}
+
+    def read_bytes(url, timeout=120):
+        key = (url.split("//")[1].split(".")[0], url.split(".exemple.workers.dev/")[1])
+        if key in store:
+            return store[key]
+        raise urllib.error.HTTPError(url, 404, "absent", {}, None)
+
+    newest = dt.datetime.now(UTC).replace(second=0, microsecond=0)
+    newest = newest - dt.timedelta(minutes=newest.minute % 10 + 20)
+    api = FakeApi()
+    monkeypatch.chdir(tmp_path)
+    for name, value in (("CLOUDFLARE_SOUS_DOMAINE", "exemple.workers.dev"), ("CLOUDFLARE_API_TOKEN", "j"), ("CLOUDFLARE_ACCOUNT_ID", "c")):
+        monkeypatch.setenv(name, value)
+    monkeypatch.setattr(sat, "read_bytes", read_bytes)
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+    monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
+    monkeypatch.setattr(sat, "compute_image", fake_compute)
+    monkeypatch.setattr(sat.envoi, "Api", lambda jeton, compte: api)
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None: None))
+    monkeypatch.setattr(lecture, "legend", lambda: LEGENDE)
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: newest)
+    real_send = sat.send
+
+    def send_and_serve(passage, *a, **kw):
+        result = real_send(passage, *a, **kw)
+        store.update(live_after(passage))  # ce que les Workers servent après l'envoi
+        for path in [p for p in passage.new if p.startswith("/fond/")]:
+            store[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = passage.new[path]
+        return result
+
+    monkeypatch.setattr(sat, "send", send_and_serve)
+    args = argparse.Namespace(dossier="envoi", sans_envoi=False, repartir=False, attente=1)
+    assert sat.run_pass(args, log=lambda *_: None) == 0
+    puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
+    # L'image nouvelle, puis (le calcul d'essai étant instantané) le rattrapage d'une image manquée : fin puis principal.
+    assert puts == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL] * 2
+    # Pas d'image nouvelle : rien n'est envoyé, sortie 0 (la dernière image est récente).
+    api.calls.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
+    assert sat.run_pass(args, log=lambda *_: None) == 0
+    assert not any(c[0] == "PUT" for c in api.calls)
+    # Le dossier de travail n'est jamais le dossier courant ni un dossier hors de lui.
+    for bad in (".", "..", str(tmp_path.parent)):
+        with pytest.raises(SystemExit):
+            sat.safe_folder(bad)
+
+
+def test_panne_exterieure_echec_seulement_apres_80_minutes(tmp_path, monkeypatch):
+    first, moment = published(tmp_path, monkeypatch, moment=t("2026-12-02T12:40"))
+    monkeypatch.setattr(sat, "annonce", lambda kind, message: None)
+    assert sat.stale_exit(first, moment + dt.timedelta(minutes=60)) == 0
+    assert sat.stale_exit(first, moment + dt.timedelta(minutes=81)) == 1
+    assert sat.stale_exit(None, moment) == 1
+
+
+def test_manifeste_de_72_heures_liste_les_heures_des_niveaux_fins():
+    newest = t("2026-12-02T12:40")
+    fine = [newest - k * sat.PAS for k in range(36)]
+    hourly = [m for m in (t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)) if sat.kept(m, newest)[0]]
+    main = full_state(fine + hourly, levels=(0, 1)) | full_state(fine, levels=(2,))
+    fin = full_state(fine + hourly, levels=(5,)) | full_state(fine, levels=(3, 4))
+    app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ORDRE_ENVOI})
+    assert len(app["times"]) == 102
+    by_level = {lv["id"]: lv for lv in app["levels"]}
+    for level in (0, 5, 1):
+        assert "times" not in by_level[level]
+    for level in (2, 3, 4):
+        assert by_level[level]["times"] == [sat.fmt(m) for m in sorted(fine)]

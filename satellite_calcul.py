@@ -87,20 +87,33 @@ G4 = level_grid(4)
 G3 = level_grid(3)
 G1 = level_grid(1)
 G4.nom, G3.nom, G1.nom = "g4", "g3", "g1"
+# Le disque entier pour les niveaux 0 et 0,08° (contrat : tout le disque au niveau 0) : la Terre se voit de Meteosat jusqu'à
+# 81,3° de son point sous le satellite (0°, 0°). G1E prolonge G1 (0,04°) jusqu'à 81° ; le niveau 1 en est découpé (zone du
+# contrat, 75°), les niveaux 0 et 0,08° en sont la moyenne. Coût : 17 % de points du disque en plus (rapport A7).
+DISQUE_BORD = 81.0
+G1E = Grille("g1", -DISQUE_BORD, DISQUE_BORD, -DISQUE_BORD, DISQUE_BORD, G1.step)
+G1_DANS_G1E = int(round((G1E.lat_n - G1.lat_n) / G1.step))  # 150 points de G1E au nord et à l'ouest de G1
 PAS_DISQUE = float(os.environ.get("SATELLITE_PAS_DISQUE", "0.02"))
 FACTEUR_DISQUE = int(round(G1.step / PAS_DISQUE))
 _MARGE_DISQUE = PAS_DISQUE if FACTEUR_DISQUE > 1 else 0.0
-DISQUE_LU = Grille("disque", G1.lat_s - _MARGE_DISQUE, G1.lat_n + _MARGE_DISQUE, G1.lon_o - _MARGE_DISQUE, G1.lon_e + _MARGE_DISQUE,
-                   PAS_DISQUE)
+DISQUE_LU = Grille("disque", G1E.lat_s - _MARGE_DISQUE, G1E.lat_n + _MARGE_DISQUE, G1E.lon_o - _MARGE_DISQUE,
+                   G1E.lon_e + _MARGE_DISQUE, PAS_DISQUE)
 
 
 def disc_to_g1(values):
-    """Le disque lu, rapporté aux points du niveau 1 : moyenne des points fins (6.3), ou tel quel au pas de 0,04°."""
+    """Le disque lu, rapporté aux points de G1E (0,04°, jusqu'à 81°) : moyenne des points fins (6.3), ou tel quel au pas de
+    0,04°."""
     if values is None:
         return None
     if FACTEUR_DISQUE == 1:
         return np.asarray(values, dtype=np.float32)
-    return average_down(values, FACTEUR_DISQUE, FACTEUR_DISQUE // 2, FACTEUR_DISQUE // 2, G1.nlat, G1.nlon)
+    return average_down(values, FACTEUR_DISQUE, FACTEUR_DISQUE // 2, FACTEUR_DISQUE // 2, G1E.nlat, G1E.nlon)
+
+
+def level1_from_g1e(values):
+    """Le niveau 1 (zone du contrat, 75°) découpé dans G1E."""
+    k = G1_DANS_G1E
+    return values[k:k + G1.nlat, k:k + G1.nlon]
 
 
 def tiles_of(identifier):
@@ -216,14 +229,15 @@ def average_down(values, factor, offset_rows=0, offset_cols=0, count_rows=None, 
     return out
 
 
-def coarse_from_level1(values1, identifier):
-    """Un niveau plus grossier (0 : 0,16°, 5 : 0,08°) depuis les points du niveau 1 (0,04°, zone du disque), par moyenne. Les
-    zones sont calées : le point k (du nord) du niveau grossier tombe sur le point f x k - 375 du niveau 1 en latitude (le niveau
-    grossier commence à 90° N, le niveau 1 à 75° N, 375 points plus au sud), de même en longitude. Hors du disque : sans donnée."""
+def coarse_from_level1(values1, identifier, base=None):
+    """Un niveau plus grossier (0 : 0,16°, 5 : 0,08°) par moyenne des points de 0,04° de [base] (G1E, le disque jusqu'à 81° ;
+    G1 par défaut). Les zones sont calées : le point k (du nord) du niveau grossier tombe sur le point f x k + décalage de la
+    base (G1 : -375, G1E : -225), de même en longitude. Hors de la base : sans donnée."""
+    base = base or G1
     grid = level_grid(identifier)
-    factor = int(round(grid.step / G1.step))
-    off_r = int(round((G1.lat_n - grid.lat_n) / G1.step))
-    off_c = int(round((grid.lon_o - G1.lon_o) / G1.step))
+    factor = int(round(grid.step / base.step))
+    off_r = int(round((base.lat_n - grid.lat_n) / base.step))
+    off_c = int(round((grid.lon_o - base.lon_o) / base.step))
     return average_down(values1, factor, off_r, off_c, grid.nlat, grid.nlon)
 
 
@@ -317,22 +331,33 @@ def encode_d(values):
     return np.where(np.isfinite(values), np.clip(code, 1, 255), 0).astype(np.uint8)
 
 
+def median_codes(code):
+    """Médiane 3 x 3 des codes d'un nœud (celle du prototype de C6 sur le fond : le bruit d'un point ne fait ni faux nuage ni
+    trou). Un point inconnu (0) reste inconnu ; un point connu dont la médiane tomberait sur un voisin inconnu garde son code."""
+    code = np.asarray(code)
+    med = ndimage.median_filter(code, size=3, mode="nearest")
+    return np.where(code == 0, 0, np.where(med == 0, code, med)).astype(np.uint8)
+
+
 def fond_at(knot0, knot1, weight):
-    """Fond du moment entre deux nœuds (tableaux (2, n, m) uint8 : visible, D codé). Rend (visible, D) en flottants, NaN si
-    inconnu ; un nœud inconnu laisse la place à l'autre."""
+    """Fond du moment entre deux nœuds (tableaux (2, n, m) uint8 : visible, D codé), après la médiane 3 x 3 de chaque nœud.
+    Rend (visible, D) en flottants, NaN si inconnu ; un nœud inconnu laisse la place à l'autre."""
     out = []
     for channel, decoder in ((0, lambda c: np.where(c > 0, c.astype(float), np.nan)), (1, decode_d)):
-        a, b = decoder(knot0[channel]), decoder(knot1[channel])
+        a, b = decoder(median_codes(knot0[channel])), decoder(median_codes(knot1[channel]))
         mix = a * (1 - weight) + b * weight
         out.append(np.where(np.isfinite(a) & np.isfinite(b), mix, np.where(np.isfinite(a), a, b)))
     return out[0], out[1]
 
 
-def track(current, observed, down, up, low_quantile=True):
-    """Un pas du suivi de quantile (codes uint8, 0 = inconnu) : un code inconnu prend l'observation ; sinon il descend
-    (quantile bas) d'au plus [down] vers une observation plus basse et monte d'au plus [up] vers une plus haute
-    (l'inverse pour un quantile haut). [observed] : flottant, NaN = pas d'observation."""
+def track(current, observed, down, up, low_quantile=True, start=None):
+    """Un pas du suivi de quantile (codes uint8, 0 = inconnu) : il descend (quantile bas) d'au plus [down] vers une
+    observation plus basse et monte d'au plus [up] vers une plus haute (l'inverse pour un quantile haut). Un code inconnu part
+    de [start] (puis fait le même pas) ; sans [start], il prend l'observation telle quelle. [observed] : flottant, NaN = pas
+    d'observation."""
     cur = current.astype(float)
+    if start is not None:
+        cur = np.where(cur == 0, start, cur)
     obs = np.asarray(observed, dtype=float)
     seen = np.isfinite(obs)
     obs_c = np.clip(np.round(np.nan_to_num(obs)), 1, 255)
@@ -340,20 +365,32 @@ def track(current, observed, down, up, low_quantile=True):
     step_down, step_up = (down, up) if low_quantile else (up, down)
     new = np.where(lower, cur - np.minimum(cur - obs_c, step_down), cur + np.minimum(obs_c - cur, step_up))
     new = np.where(cur == 0, obs_c, new)
-    return np.where(seen, new, cur).astype(np.uint8)
+    return np.where(seen, new, current.astype(float)).astype(np.uint8)
+
+
+D_ZERO = 1 + round(-D_LOW / D_QUANTUM)  # code de D = 0
+CLAIR_ECART = 3.0  # °C : un point est "clair" pour l'infrarouge s'il est à moins de 3 °C sous son fond (l'opacité monte dès 6)
 
 
 def update_knot(knot, vis, elevation, temperature, t2m):
-    """Nourrit un nœud (2, n, m) uint8 avec une image : le visible où le soleil passe VIS_SUN_MIN, et D = T - T2m où
-    l'infrarouge et la température à 2 m existent."""
-    vis_obs = np.where(np.isfinite(vis) & (np.asarray(vis) > 0) & (elevation > VIS_SUN_MIN), vis, np.nan) if vis is not None else None
+    """Nourrit un nœud (2, n, m) uint8 avec une image. Départ (point encore inconnu) : D part de 0, comme dans compose (le
+    fond de l'infrarouge vaut alors T2m), et le visible ne prend une première valeur que là où l'infrarouge dit "clair"
+    (moins de CLAIR_ECART sous son fond) : sans cela, un nuage présent à la première image serait appris comme du sol. Ensuite,
+    le visible suit son quantile bas où le soleil passe VIS_SUN_MIN, et D = T - T2m son quantile haut."""
     out = knot.copy()
-    if vis_obs is not None:
-        out[0] = track(knot[0], vis_obs, DESCENTE, MONTEE, low_quantile=True)
+    d = None
     if t2m is not None:
         d = np.asarray(temperature, dtype=float) - np.asarray(t2m, dtype=float)
         code = np.where(np.isfinite(d), 1 + (np.clip(d, D_LOW, D_LOW + 254 * D_QUANTUM) - D_LOW) / D_QUANTUM, np.nan)
-        out[1] = track(knot[1], code, DESCENTE, MONTEE, low_quantile=False)
+        out[1] = track(knot[1], code, DESCENTE, MONTEE, low_quantile=False, start=D_ZERO)
+    if vis is not None:
+        vis = np.asarray(vis, dtype=float)
+        vis_obs = np.where(np.isfinite(vis) & (vis > 0) & (elevation > VIS_SUN_MIN), vis, np.nan)
+        known_d = decode_d(knot[1])
+        fond_d = np.where(np.isfinite(known_d), known_d, 0.0)
+        clear = np.isfinite(d) & (fond_d - d < CLAIR_ECART) if d is not None else np.zeros(vis.shape, bool)
+        vis_obs = np.where((knot[0] == 0) & ~clear, np.nan, vis_obs)
+        out[0] = track(knot[0], vis_obs, DESCENTE, MONTEE, low_quantile=True)
     return out
 
 
@@ -380,10 +417,11 @@ def compose(vis, gray, elevation, fond_vis, fond_d, t2m):
 STRIPE_GRAYS = 10.0
 
 
-def striped_rows(image, span=3, min_valid=0.5):
-    """Rangées entières plus claires que leurs voisines de plus de STRIPE_GRAYS gris : la moyenne de chaque rangée (points
-    valides, au moins [min_valid] de la rangée) comparée à la moyenne des rangées voisines à [span] de part et d'autre
-    (elle exclue). Rend les indices des rangées suspectes."""
+def striped_rows(image, span=3, min_valid=0.5, sens=1):
+    """Rangées entières qui s'écartent de leurs voisines de plus de STRIPE_GRAYS gris dans le sens qui ferait des nuages :
+    plus claires pour le visible (sens = 1), plus froides pour l'infrarouge, c'est-à-dire un gris plus bas (sens = -1). La
+    moyenne de chaque rangée (points valides, au moins [min_valid] de la rangée) est comparée à la moyenne des rangées
+    voisines à [span] de part et d'autre (elle exclue). Rend les indices des rangées suspectes."""
     image = np.asarray(image, dtype=float)
     valid = np.isfinite(image) & (image > 0)
     counts = valid.sum(axis=1)
@@ -394,9 +432,22 @@ def striped_rows(image, span=3, min_valid=0.5):
         if not np.isfinite(means[i]):
             continue
         around = [means[j] for j in range(max(0, i - span), min(len(means), i + span + 1)) if j != i and np.isfinite(means[j])]
-        if len(around) >= 2 and means[i] - np.mean(around) > STRIPE_GRAYS:
+        if len(around) >= 2 and sens * (means[i] - np.mean(around)) > STRIPE_GRAYS:
             found.append(i)
     return found
+
+
+def erode_edge(values):
+    """Retire d'une grille lue le premier point valide au bord d'une zone sans donnée (le bord du disque) : la bilinéaire du
+    serveur y mêle un point sans donnée (0) et des valeurs, ce qui fait un anneau trop froid, donc de faux nuages. Les bords
+    de la grille elle-même ne sont pas touchés."""
+    if values is None:
+        return None
+    valid = np.isfinite(values)
+    kept = ndimage.binary_erosion(valid, structure=np.ones((3, 3), bool), border_value=1)
+    out = np.array(values, dtype=np.float32, copy=True)
+    out[valid & ~kept] = np.nan
+    return out
 
 
 # Légende attendue de l'infrarouge (6.4).

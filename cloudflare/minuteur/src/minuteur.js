@@ -37,6 +37,7 @@ export const ECART_STATIONS_MINUTES = 25;
 // Un passage du satellite dure de 4 à 9 minutes (attente de l'image comprise) ; 8 minutes séparent deux lancements au moins : le
 // tour de :x5 ne double pas celui de :x0, celui de :y0 suit.
 export const ECART_SATELLITE_MINUTES = 8;
+export const ATTENTE_SAUTE_MINUTES = 60;
 // Fenêtres des relevés, en minutes de l'heure UTC, bornes comprises : de :20 à :34 et de :50 à :04 (le DWD publie l'heure H de 2
 // à 40 minutes après H ; le cron de cinq minutes tombe sur :20, :25, :30 et :50, :55, :00).
 export const FENETRES_STATIONS = [[20, 34], [50, 4]];
@@ -125,6 +126,13 @@ export function deciderStations({ passages, maintenant }) {
  */
 export function deciderSatellite({ passages, maintenant }) {
   if (!Array.isArray(passages)) return { action: "rien", raison: "passages illisibles : pas de lancement" };
+  // Cloudflare pas allumé (variable CLOUDFLARE_ACTIF du dépôt) : le passage est sauté par GitHub sans rien coûter, mais le
+  // minuteur n'en relance qu'un par heure pour voir si c'est allumé, au lieu de 144 passages sautés par jour.
+  const dernier = [...passages].filter((p) => !Number.isNaN(Date.parse(p.created_at)))
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+  if (dernier && dernier.conclusion === "skipped" && maintenant.getTime() - Date.parse(dernier.created_at) < ATTENTE_SAUTE_MINUTES * 60e3) {
+    return { action: "rien", raison: `dernier passage sauté (Cloudflare pas allumé) : un essai par ${ATTENTE_SAUTE_MINUTES} min` };
+  }
   const enCours = passages.find((p) => EN_COURS.has(p.status));
   if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };
   const limite = maintenant.getTime() - ECART_SATELLITE_MINUTES * 60e3;

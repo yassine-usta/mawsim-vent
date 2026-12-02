@@ -3,7 +3,7 @@
   - visible 0,6 µm (vis06_hrfi) et infrarouge 10,5 µm (ir105_hrfi) de Meteosat 12 : WMS GetMap, style brut "raster" (le
     gris stocké, sans palette), EPSG:4326, une boîte centrée sur les points voulus (le centre de chaque pixel est un point),
     interpolation bilinéaire demandée au serveur, par morceaux d'au plus MORCEAU x MORCEAU points ;
-  - pluie H40B du H SAF : WCS 2.0.1 GetCoverage, GeoTIFF compressé (Deflate), deux bandes (pluie en mm/h, qualité) ;
+  - (la pluie H40B ne se lit plus ici : chez EUMETView elle paraît 15 à 20 minutes après l'infrarouge ; voir satellite_pluie.py) ;
   - capacités de ir105_hrfi (8 Ko) : la dernière image parue ;
   - légende JSON de ir105_hrfi (garde de la rampe, 6.4).
 
@@ -14,6 +14,7 @@ value used: time=..."). Chaque lecture compare cette heure à l'heure demandée 
 Requêtes séquentielles ou deux à la fois (FLUX), avec un User-Agent qui nomme le client.
 """
 import datetime as dt
+import http.client
 import io
 import json
 import re
@@ -28,7 +29,7 @@ from PIL import Image
 
 WMS = "https://view.eumetsat.int/geoserver/mtg_fd/wms"
 OWS = "https://view.eumetsat.int/geoserver/ows"
-CAPACITES = "https://view.eumetsat.int/geoserver/mtg_fd/ir105_hrfi/ows?service=WMS&version=1.3.0&request=GetCapabilities"
+CAPACITES = "https://view.eumetsat.int/geoserver/mtg_fd/{layer}/ows?service=WMS&version=1.3.0&request=GetCapabilities"
 AGENT = "mawsim-atelier (satellite)"
 VISIBLE, INFRAROUGE = "vis06_hrfi", "ir105_hrfi"
 MORCEAU = 3000  # points de côté d'un morceau (le serveur refuse environ 32 millions de points d'un coup)
@@ -45,6 +46,11 @@ class Voisine(ImageAbsente):
     """Le serveur a rendu une autre heure que celle demandée."""
 
 
+class Passagere(Exception):
+    """Une lecture qui a échoué pour une raison qui peut passer (réseau, serveur) après les nouveaux essais : l'image est
+    laissée au passage suivant, sans être notée absente (sauf après plusieurs échecs)."""
+
+
 def stamp(moment):
     return moment.strftime("%Y-%m-%dT%H:%M:00.000Z")
 
@@ -53,20 +59,25 @@ def _open(url, timeout=DELAI):
     return urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": AGENT}), timeout=timeout)
 
 
-def _with_retries(action, tries=ESSAIS, pause=5.0):
-    """Un essai de plus après une erreur du réseau ou du serveur (5xx) ; une image absente n'est pas réessayée."""
+RESEAU = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError, SyntaxError)
+
+
+def _with_retries(action, tries=ESSAIS, pause=5.0, sleep=time.sleep):
+    """Nouveaux essais après une erreur du réseau ou du serveur : erreur d'adresse ou de connexion, délai dépassé, réponse
+    coupée (IncompleteRead, http.client.HTTPException), PNG tronqué ou illisible (OSError de Pillow), 5xx, 429 et 404 (vu une
+    fois le 2 décembre 2026 sur une image parue, la lecture suivante a réussi). Une image absente n'est pas réessayée. Après
+    le dernier essai : Passagere."""
     for attempt in range(tries):
         try:
             return action()
         except ImageAbsente:
             raise
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
-            # 404 compris : vu une fois le 2 décembre 2026 sur une image parue, la lecture suivante a réussi.
+        except RESEAU as error:
             if isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code not in (404, 429):
-                raise
+                raise Passagere(f"HTTP {error.code}") from error
             if attempt == tries - 1:
-                raise
-            time.sleep(pause * (attempt + 1))
+                raise Passagere(f"{type(error).__name__} : {str(error)[:120]}") from error
+            sleep(pause * (attempt + 1))
 
 
 def nearest_time(warning):
@@ -133,57 +144,13 @@ def read_grid(layer, grid, moment, opener=_open, flux=FLUX, size=MORCEAU):
     return out
 
 
-def read_rain(south, west, north, east, moment, scale=None, opener=_open):
-    """La pluie H40B (mm/h, négatifs et -99 mis à 0, NaN hors des données) sur une boîte ; rend (valeurs nord en haut,
-    latitude du bord nord, longitude du bord ouest, pas en latitude, pas en longitude). [scale] : facteur de réduction du
-    serveur (WCS 2.0, extension de mise à l'échelle) pour le disque."""
-    import tifffile  # seulement pour la pluie
-
-    query = [("service", "WCS"), ("version", "2.0.1"), ("request", "GetCoverage"), ("coverageId", "mtg_fd__h40b"),
-             ("format", "image/tiff"), ("subset", f"Lat({south},{north})"), ("subset", f"Long({west},{east})"),
-             ("subset", f'time("{stamp(moment)}")'), ("geotiff:compression", "Deflate")]
-    if scale:
-        query.append(("SCALEFACTOR", str(scale)))
-    url = OWS + "?" + urllib.parse.urlencode(query)
-
-    def action():
-        with opener(url) as response:
-            data = response.read()
-        if not data.startswith((b"II", b"MM")):
-            text = data[:600].decode("utf-8", "replace")
-            if "time" in text and ("No" in text or "Invalid" in text or "not" in text):
-                raise ImageAbsente(f"H40B {moment:%Y-%m-%dT%H:%M} : pas de donnée")
-            raise OSError(f"H40B : réponse inattendue ({text[:200]!r})")
-        with tifffile.TiffFile(io.BytesIO(data)) as tiff:
-            page = tiff.pages[0]
-            values = page.asarray()[..., 0].astype(float)
-            transform = page.geotiff_tags["ModelTransformation"]
-        return values, transform
-
-    values, transform = _with_retries(action)
-    step_lon, west_edge, step_lat, north_edge = transform[0][0], transform[0][3], transform[1][1], transform[1][3]
-    missing = values <= -98
-    values[values < 0] = 0
-    values[missing] = np.nan
-    return values, north_edge, west_edge, -step_lat if step_lat < 0 else step_lat, step_lon
-
-
-def rain_on(values, north_edge, west_edge, step_lat, step_lon, lats, lons):
-    """La pluie rapportée aux points lats x lons, en bilinéaire entre les centres des cellules (6.2, point 6)."""
-    from satellite_calcul import bilinear
-
-    rows = (north_edge - np.asarray(lats, dtype=float)) / step_lat - 0.5
-    cols = (np.asarray(lons, dtype=float) - west_edge) / step_lon - 0.5
-    rr, cc = np.meshgrid(rows, cols, indexing="ij")
-    return bilinear(values, rr, cc)
-
-
-def latest_time(opener=_open, clock=time.time):
+def latest_time(opener=_open, clock=time.time, layer=None):
     """La dernière image de l'infrarouge parue (capacités, valeur par défaut de la dimension du temps). Les capacités passent
     par un cache Varnish de 120 s (en-tête "cache-control: public, max-age=120", relevé du 2 décembre 2026) : une image
     nouvelle y paraîtrait jusqu'à 2 minutes plus tard. Un paramètre qui change toutes les 15 s fait lire la réponse fraîche,
     une fois par relecture, sans charger davantage le serveur."""
-    with opener(f"{CAPACITES}&mawsim={int(clock() // 15)}", timeout=60) as response:
+    url = CAPACITES.format(layer=layer or INFRAROUGE)
+    with opener(f"{url}&mawsim={int(clock() // 15)}", timeout=60) as response:
         text = response.read().decode("utf-8", "replace")
     found = re.search(r'name="time"\s+default="(\d{4}-\d\d-\d\dT\d\d:\d\d)', text)
     if not found:
@@ -191,15 +158,23 @@ def latest_time(opener=_open, clock=time.time):
     return dt.datetime.strptime(found.group(1), "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc)
 
 
-def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=time.sleep):
-    """Attend que l'image [moment] paraisse (capacités relues toutes les [pause] secondes) jusqu'à [deadline] (horloge
-    [clock]). Rend la dernière heure parue (>= moment), ou None à l'échéance."""
+def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=time.sleep, layers=None, report=None):
+    """Attend que l'image [moment] paraisse dans les capacités de chaque couche de [layers] (l'infrarouge seul par défaut ;
+    l'infrarouge et le visible de jour : le visible paraît parfois après), relues toutes les [pause] secondes jusqu'à
+    [deadline] (horloge [clock]). Rend l'heure de la dernière image de l'infrarouge (>= moment), ou None à l'échéance.
+    [report] (dict) reçoit "illisibles" : le nombre de relectures en échec."""
+    layers = layers or (INFRAROUGE,)
+    report = report if report is not None else {}
+    report.setdefault("illisibles", 0)
+    report.setdefault("lectures", 0)
     while True:
         try:
-            last = latest_time(opener, clock)
-            if last >= moment:
-                return last
-        except (OSError, urllib.error.URLError) as error:
+            report["lectures"] += 1
+            latest = {layer: latest_time(opener, clock, layer) for layer in layers}
+            if all(t >= moment for t in latest.values()):
+                return latest[layers[0]]
+        except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
+            report["illisibles"] += 1
             print(f"  capacités illisibles ({type(error).__name__}), nouvel essai", flush=True)
         if clock() + pause > deadline:
             return None

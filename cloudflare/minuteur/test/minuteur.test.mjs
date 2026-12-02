@@ -349,7 +349,7 @@ test("sans WORKFLOW_STATIONS, le minuteur ne touche pas aux stations", async () 
 
 // --- satellite.yml : lancé aussi par le minuteur, par ses propres décisions -------------------------------------------------------------
 
-import { ECART_SATELLITE_MINUTES, deciderSatellite } from "../src/minuteur.js";
+import { ATTENTE_SAUTE_MINUTES, ECART_SATELLITE_MINUTES, deciderSatellite } from "../src/minuteur.js";
 
 const S = (minute, heure = 13) => new Date(Date.UTC(2026, 11, 2, heure, minute));
 const passageSatellite = (minutes, maintenant, status = "completed", event = "workflow_dispatch") => ({
@@ -436,4 +436,13 @@ test("satellite : sans WORKFLOW_SATELLITE, aucune requête ne le concerne", asyn
   delete env.WORKFLOW_SATELLITE;
   assert.equal((await tour(env, S(0))).satellite, null);
   assert.ok(!appels.some((a) => a.url.includes("satellite.yml")));
+});
+
+test(`satellite : Cloudflare pas allumé (dernier passage sauté), un essai par ${ATTENTE_SAUTE_MINUTES} minutes seulement`, () => {
+  const saute = (minutes) => ({ ...passageSatellite(minutes, S(0)), conclusion: "skipped" });
+  assert.equal(deciderSatellite({ passages: [saute(10)], maintenant: S(0) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [saute(ATTENTE_SAUTE_MINUTES - 1)], maintenant: S(0) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [saute(ATTENTE_SAUTE_MINUTES + 1)], maintenant: S(0) }).action, "lancer");
+  // Un passage réussi plus récent que le sauté : on relance normalement.
+  assert.equal(deciderSatellite({ passages: [saute(30), passageSatellite(15, S(0))], maintenant: S(0) }).action, "lancer");
 });

@@ -12,6 +12,11 @@ name: Satellite
 
 on:
   workflow_dispatch:
+    inputs:
+      repartir:
+        description: Repartir de zéro (manifeste en ligne sans l'état de ses Workers ; le fond de ciel clair est gardé)
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -41,11 +46,19 @@ jobs:
       - name: Installer les dépendances
         run: pip install --quiet -r requirements-satellite.txt
 
+      # La pluie H40B se lit au Data Store d'EUMETSAT avec le compte de l'utilisateur (connexion v2) ; sans ces deux secrets,
+      # les images partent sans pluie. Une panne d'EUMETView ou du Data Store finit en avertissement, en échec seulement
+      # sans image publiée depuis 80 minutes.
       - name: Composer et publier l'image nouvelle
         run: |
           echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
-          python satellite.py passage --dossier satellite-envoi
+          set --
+          if [ "$REPARTIR" = "true" ]; then set -- --repartir; fi
+          python satellite.py passage --dossier satellite-envoi "$@"
         env:
+          REPARTIR: ${{ inputs.repartir }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+          EUMETSAT_USERNAME: ${{ secrets.EUMETSAT_USERNAME }}
+          EUMETSAT_PASSWORD: ${{ secrets.EUMETSAT_PASSWORD }}
