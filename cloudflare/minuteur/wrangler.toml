@@ -1,9 +1,6 @@
-# Minuteur de l'atelier (voir src/index.js). Déployé une fois par l'utilisateur :
-#   npm ci --prefix cloudflare, puis, dans cloudflare/ : npx wrangler deploy --config minuteur/wrangler.toml
-# puis ses deux secrets, rangés par l'utilisateur (jamais dans ce dépôt) :
-#   npx wrangler secret put GITHUB_TOKEN --config minuteur/wrangler.toml
-#   npx wrangler secret put DEPOT --config minuteur/wrangler.toml
-# (npx prend alors le wrangler figé par cloudflare/package-lock.json.)
+# Minuteur de l'atelier (voir src/index.js). Envoyé par le workflow .github/workflows/minuteur.yml, lancé à la main :
+# il envoie ce Worker, puis range ses deux secrets (jamais dans ce dépôt) : GITHUB_TOKEN, depuis le secret
+# MINUTEUR_GITHUB_TOKEN du dépôt, et DEPOT, le nom du dépôt.
 name = "mawsim-minuteur"
 main = "src/index.js"
 compatibility_date = "2026-11-01"

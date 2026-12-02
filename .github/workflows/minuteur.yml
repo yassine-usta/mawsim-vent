@@ -1,0 +1,97 @@
+# Envoi du minuteur de l'atelier (cloudflare/minuteur) sur Cloudflare, depuis GitHub : aucune connexion à Cloudflare
+# ne reste sur un ordinateur. Lancé seulement à la main (onglet Actions, "Minuteur", "Run workflow") : au premier envoi,
+# après un changement du minuteur, ou pour remplacer son jeton GitHub.
+#
+# Ce qu'il fait :
+#   1. vérifie que les secrets sont là, et que l'index de Cloudflare répond (le minuteur le lit par une liaison de
+#      service vers le Worker mawsim-index : sans lui, l'envoi échouerait) ;
+#   2. envoie le Worker mawsim-minuteur et son cron de cinq minutes (wrangler figé par cloudflare/package-lock.json) ;
+#   3. range ses deux secrets : GITHUB_TOKEN (le secret MINUTEUR_GITHUB_TOKEN de ce dépôt, passé par l'entrée standard
+#      de wrangler, jamais écrit dans le journal) et DEPOT (ce dépôt).
+#
+# Droits du jeton Cloudflare : "Workers Scripts Write" (Workers Scripts : Edit dans le tableau de bord) suffit à toutes
+# ces étapes. Le jeton GitHub du minuteur : Actions en lecture et écriture, sur ce dépôt seul (guide des jetons).
+name: Minuteur
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: minuteur
+  cancel-in-progress: false
+
+jobs:
+  envoyer:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      # Sur un refus du jeton, wrangler afficherait le nom du compte : les journaux de ce dépôt sont publics.
+      WRANGLER_LOG: warn
+      WRANGLER_SEND_METRICS: "false"
+    steps:
+      # Avant tout envoi : un secret absent arrête le passage ici, rien n'est touché chez Cloudflare.
+      - name: Vérifier les secrets
+        env:
+          MINUTEUR_GITHUB_TOKEN: ${{ secrets.MINUTEUR_GITHUB_TOKEN }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+        run: |
+          manque=""
+          for nom in MINUTEUR_GITHUB_TOKEN CLOUDFLARE_API_TOKEN CLOUDFLARE_ACCOUNT_ID CLOUDFLARE_SOUS_DOMAINE; do
+            if [ -z "$(printenv "$nom")" ]; then manque="$manque $nom"; fi
+          done
+          if [ -n "$manque" ]; then
+            echo "::error title=Secret absent::Secret(s) du dépôt absent(s) :$manque. Rien n'a été envoyé. Les ranger dans Settings, Secrets and variables, Actions (guide des jetons), puis relancer."
+            exit 1
+          fi
+          echo "Secrets présents."
+
+      # Le minuteur lit l'index par une liaison de service vers mawsim-index : ce Worker doit exister.
+      - name: Vérifier l'index de Cloudflare
+        env:
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          if ! curl -fsS --max-time 30 -A "mawsim-atelier" -o /dev/null "https://mawsim-index.${CLOUDFLARE_SOUS_DOMAINE}/index.json"; then
+            echo "::error title=Index absent::L'index de Cloudflare (Worker mawsim-index) ne répond pas. Rien n'a été envoyé. Lancer d'abord un passage de Vent vers Cloudflare (CLOUDFLARE_ACTIF à oui), puis relancer."
+            exit 1
+          fi
+          echo "Index de Cloudflare en ligne."
+
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      # wrangler et toutes ses dépendances, figés par cloudflare/package-lock.json (jamais de npx sans verrou).
+      - name: Installer wrangler
+        run: npm ci --prefix cloudflare --no-audit --no-fund
+
+      - name: Envoyer le minuteur
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+        run: |
+          cloudflare/node_modules/.bin/wrangler deploy --config cloudflare/minuteur/wrangler.toml
+          echo "Minuteur envoyé, avec son cron de cinq minutes."
+
+      # Les valeurs passent par l'entrée standard de wrangler : elles ne sont ni dans la ligne de commande ni dans le
+      # journal. Entre l'envoi et ce rangement (quelques secondes), un tour du cron peut échouer faute de secrets : sans
+      # effet, le tour suivant les trouve.
+      - name: Ranger les secrets du minuteur
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          JETON_MINUTEUR: ${{ secrets.MINUTEUR_GITHUB_TOKEN }}
+          DEPOT: ${{ github.repository }}
+        run: |
+          printf '%s' "$JETON_MINUTEUR" | cloudflare/node_modules/.bin/wrangler secret put GITHUB_TOKEN --config cloudflare/minuteur/wrangler.toml
+          printf '%s' "$DEPOT" | cloudflare/node_modules/.bin/wrangler secret put DEPOT --config cloudflare/minuteur/wrangler.toml
+          echo "Secrets GITHUB_TOKEN et DEPOT rangés dans le Worker mawsim-minuteur."
