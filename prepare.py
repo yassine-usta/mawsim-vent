@@ -22,7 +22,7 @@ Le fichier index.json décrit le tout ; il est écrit en dernier. Ce script pré
 dossier SORTIE, et publier.py le publie (README.md, "Publication").
 
 Usage : python prepare.py SORTIE [--model dwd_icon] [--cache DOSSIER] [--limit N] [--published URL] [--no-sea]
-        [--no-fire] [--fire-cache DOSSIER] [--familles vent,air] [--received AAAA-MM-JJThh:mmZ]
+        [--no-fire] [--fire-cache DOSSIER] [--vagues-cache DOSSIER] [--familles vent,air] [--received AAAA-MM-JJThh:mmZ]
 """
 import argparse
 import datetime as dt
@@ -154,6 +154,8 @@ def parse_args(argv=None):
     parser.add_argument("--no-sea", action="store_true", help="ne pas préparer la mer (essais)")
     parser.add_argument("--no-fire", action="store_true", help="ne pas préparer le danger de feu (essais)")
     parser.add_argument("--fire-cache", help="dossier où garder les tuiles du feu du jour d'une publication à l'autre")
+    parser.add_argument("--vagues-cache", help="dossier où garder les tuiles des vagues du calcul de Météo-France d'un passage à l'autre "
+                                               "(un passage sans nouveau calcul ne retélécharge rien)")
     parser.add_argument("--familles", help="les seules familles à préparer, séparées par des virgules (essais) : "
                                            + ", ".join(FAMILIES) + ". Un site sans le vent n'est pas publiable.")
     parser.add_argument("--received", help="heure à laquelle le calcul a été vu complet chez Open-Meteo (AAAA-MM-JJThh:mmZ), "
@@ -189,7 +191,7 @@ def main(argv=None):
     model = source_icon.published_model(args.model)
     ctx = Contexte(out=args.out, work=work, model=model, source=None if model == args.model else args.model, latest=latest,
                    run=run, received=received, limit=args.limit, keep_files=bool(args.cache), fire_cache=args.fire_cache,
-                   weights=args.poids)
+                   weights=args.poids, waves_cache=args.vagues_cache)
     entries = run_families(ctx, modules)
     index = build_index(ctx, modules, entries)
     if "vent" not in entries:

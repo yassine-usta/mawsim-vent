@@ -21,6 +21,7 @@ class Contexte:
     limit       nombre d'heures à préparer (essais) ; 0 : toutes ; négatif : voir source_icon.plan
     keep_files  garder les fichiers téléchargés (option --cache)
     fire_cache  dossier où le feu garde ses tuiles du jour d'une publication à l'autre
+    waves_cache dossier où les vagues gardent leurs tuiles du calcul de Météo-France d'un passage à l'autre ; None : pas de cache
     weights     dossier où sont gardés les poids du regrillage de la grille native (regrille.py) ; None : work
     now         l'heure d'aujourd'hui, pour les essais ; None : l'heure réelle, lue au moment voulu
     tools       les outils communs (outils.py) ; les anciens modules (mer.py, feu.py) les reçoivent en paramètre
@@ -36,6 +37,7 @@ class Contexte:
     limit: int = 0
     keep_files: bool = False
     fire_cache: Optional[str] = None
+    waves_cache: Optional[str] = None
     weights: Optional[str] = None
     now: Optional[dt.datetime] = None
     tools: Any = outils

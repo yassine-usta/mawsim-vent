@@ -424,3 +424,265 @@ class TestEchecs:
         index = prepare.build_index(ctx, modules, entries)
         assert index["layers"]["waves"]["times"] == ["2026-12-02T00:00Z"]
         assert json.loads(json.dumps(index))["layers"]["waves"]["levels"][3]["cols"] == 24
+
+
+# --- le cache d'Actions et l'échéance -----------------------------------------------------------------------------------------
+
+class FastWaves:
+    """Le réseau, le calcul et l'écriture des PNG remplacés (une heure en quelques millisecondes) : on essaie le cache et l'échéance,
+    pas le codage, que les essais d'au-dessus couvrent."""
+
+    def __init__(self, monkeypatch):
+        self.downloads, self.written, self.fail = [], [], set()
+        self.latest = {"completed": True, "reference_time": RUN, "last_modified_time": "2026-12-02T12:03:10Z", "valid_times": mf_times()}
+
+        def download(url, path, tries=4):
+            if any(text in url for text in self.fail):
+                raise OSError("coupure")
+            self.downloads.append(url)
+            with open(path, "wb") as out:
+                out.write(b"om")
+
+        def write_tiles(channels_of, native, folder, levels=outils.LEVELS):
+            count = 0
+            for level, step in enumerate(levels):
+                for row in range(int(round(1 / step))):
+                    for col in range(int(round(2 / step))):
+                        path = os.path.join(folder, str(level), f"{row}-{col}.png")
+                        os.makedirs(os.path.dirname(path), exist_ok=True)
+                        with open(path, "wb") as out:
+                            out.write(os.path.basename(folder).encode() + bytes([level, row, col]))
+                        count += 1
+            self.written.append(os.path.basename(folder))
+            return count, count * 10
+
+        monkeypatch.setattr(outils, "fetch_json", lambda url, timeout=60: self.latest)
+        monkeypatch.setattr(outils, "download", download)
+        monkeypatch.setattr(outils, "write_tiles", write_tiles)
+        monkeypatch.setattr(vagues, "read", lambda path, name: None)
+        monkeypatch.setattr(vagues, "Fields", lambda height, period, direction: type("F", (), {"channels": lambda self, factor: None})())
+        monkeypatch.setattr(vagues, "WORKERS", 1)
+
+
+def tree(folder):
+    found = []
+    for directory, _, files in os.walk(folder):
+        for name in files:
+            with open(os.path.join(directory, name), "rb") as source:
+                found.append((os.path.relpath(os.path.join(directory, name), folder), source.read()))
+    return sorted(found)
+
+
+class TestCacheDActions:
+    @pytest.fixture
+    def fast(self, monkeypatch):
+        return FastWaves(monkeypatch)
+
+    def pass_(self, tmp_path, name, cache, limit=2):
+        ctx = make_context(tmp_path / name, limit=limit, waves_cache=str(cache))
+        return ctx, vagues.prepare(ctx)
+
+    def test_a_first_pass_writes_the_cache_with_the_run_in_its_key(self, fast, tmp_path):
+        ctx, entry = self.pass_(tmp_path, "un", tmp_path / "cache")
+        assert len(fast.downloads) == 2 and len(entry["times"]) == 2
+        with open(tmp_path / "cache" / "vagues.json", encoding="utf-8") as source:
+            meta = json.load(source)
+        assert meta["cle"] == "2026120200" and meta["entry"] == entry and meta["version"] == 1
+        assert tree(str(tmp_path / "cache" / "w")) == tree(os.path.join(ctx.out, "w"))
+
+    def test_a_second_pass_on_the_same_run_downloads_nothing_and_writes_the_same_site(self, fast, tmp_path, capsys):
+        first, entry = self.pass_(tmp_path, "un", tmp_path / "cache")
+        fast.downloads.clear()
+        fast.written.clear()
+        second, again = self.pass_(tmp_path, "deux", tmp_path / "cache")
+        assert fast.downloads == [] and fast.written == []
+        assert again == entry  # la même entrée, `received` compris : l'empreinte du Worker ne change pas
+        assert tree(os.path.join(second.out, "w")) == tree(os.path.join(first.out, "w"))
+        assert "repris du cache" in capsys.readouterr().out
+
+    def test_a_new_calculation_of_meteo_france_is_prepared_and_replaces_the_cache(self, fast, tmp_path):
+        self.pass_(tmp_path, "un", tmp_path / "cache")
+        fast.downloads.clear()
+        fast.latest = {**fast.latest, "reference_time": "2026-12-02T12:00:00Z", "valid_times": mf_times("2026-12-02T12:00:00Z")}
+        _, entry = self.pass_(tmp_path, "deux", tmp_path / "cache")
+        assert len(fast.downloads) == 2 and entry["run"] == "2026-12-02T12:00Z"
+        with open(tmp_path / "cache" / "vagues.json", encoding="utf-8") as source:
+            assert json.load(source)["cle"] == "2026120212"
+        assert sorted(os.listdir(tmp_path / "cache" / "w")) == ["2026120212", "2026120215"]
+
+    def test_other_hours_are_not_taken_from_the_cache(self, fast, tmp_path):
+        self.pass_(tmp_path, "un", tmp_path / "cache", limit=1)
+        fast.downloads.clear()
+        self.pass_(tmp_path, "deux", tmp_path / "cache", limit=2)
+        assert len(fast.downloads) == 2
+
+    def test_a_damaged_cache_is_prepared_again(self, fast, tmp_path):
+        self.pass_(tmp_path, "un", tmp_path / "cache")
+        os.remove(tmp_path / "cache" / "w" / "2026120203" / "3" / "5-5.png")
+        fast.downloads.clear()
+        _, entry = self.pass_(tmp_path, "deux", tmp_path / "cache")
+        assert len(fast.downloads) == 2 and len(entry["times"]) == 2
+        assert (tmp_path / "cache" / "w" / "2026120203" / "3" / "5-5.png").exists()
+
+    def test_an_unreadable_cache_is_prepared_again(self, fast, tmp_path):
+        self.pass_(tmp_path, "un", tmp_path / "cache")
+        (tmp_path / "cache" / "vagues.json").write_text("{pas du json", encoding="utf-8")
+        fast.downloads.clear()
+        self.pass_(tmp_path, "deux", tmp_path / "cache")
+        assert len(fast.downloads) == 2
+
+    def test_a_pass_with_a_missing_hour_is_not_kept(self, fast, tmp_path):
+        fast.fail = {"2026-12-02T0000"}
+        _, entry = self.pass_(tmp_path, "un", tmp_path / "cache")
+        assert len(entry["times"]) == 1  # l'heure ratée est laissée...
+        assert not (tmp_path / "cache" / "vagues.json").exists()  # ...et le passage d'après la reprend, au lieu de la figer
+
+    def test_without_a_cache_folder_nothing_is_written(self, fast, tmp_path):
+        ctx = make_context(tmp_path / "un", limit=1)
+        assert vagues.prepare(ctx)["times"] == ["2026-12-02T00:00Z"]
+        assert sorted(os.listdir(tmp_path / "un")) == ["site", "work"]
+
+    def test_a_cache_that_cannot_be_written_does_not_stop_the_family(self, fast, tmp_path, monkeypatch, capsys):
+        def refuse(*args, **kwargs):
+            raise OSError("disque plein")
+        monkeypatch.setattr(vagues.shutil, "copytree", refuse)
+        _, entry = self.pass_(tmp_path, "un", tmp_path / "cache")
+        assert len(entry["times"]) == 2 and "cache non gardé" in capsys.readouterr().out
+        assert not (tmp_path / "cache").exists()
+
+    def test_an_incomplete_run_leaves_the_family_even_with_a_cache(self, fast, tmp_path):
+        self.pass_(tmp_path, "un", tmp_path / "cache")
+        fast.latest = {**fast.latest, "completed": False}
+        assert self.pass_(tmp_path, "deux", tmp_path / "cache")[1] is None
+
+
+class TestEcheance:
+    @pytest.fixture
+    def fast(self, monkeypatch):
+        return FastWaves(monkeypatch)
+
+    @staticmethod
+    def ticking(monkeypatch, step):
+        """Une horloge qui avance de [step] secondes à chaque lecture : la première fixe l'échéance, chaque heure ouverte en lit une."""
+        now = {"t": 0.0}
+
+        def clock():
+            value = now["t"]
+            now["t"] += step
+            return value
+        monkeypatch.setattr(vagues, "clock", clock)
+
+    def test_it_is_twenty_minutes(self):
+        assert vagues.DEADLINE == 20 * 60
+
+    def test_after_the_deadline_no_new_hour_is_opened_and_the_ones_done_are_published(self, fast, tmp_path, monkeypatch, capsys):
+        self.ticking(monkeypatch, 400)  # échéance à 1200 s ; heures ouvertes à 400, 800, 1200 (pas dépassée), puis 1600...
+        entry = vagues.prepare(make_context(tmp_path, waves_cache=str(tmp_path / "cache")))
+        assert len(fast.downloads) == 3 and len(entry["times"]) == 3
+        assert entry["times"] == ["2026-12-02T00:00Z", "2026-12-02T03:00Z", "2026-12-02T06:00Z"]  # les premières : le début de la liste
+        assert "échéance de 20 minutes atteinte, 40 heures sur 43 pas ouvertes" in capsys.readouterr().out
+        assert not (tmp_path / "cache" / "vagues.json").exists()  # un passage coupé n'est pas gardé : le suivant le reprend
+
+    def test_a_server_that_is_slow_on_every_hour_cannot_hold_the_rest_of_the_pass(self, fast, tmp_path, monkeypatch):
+        self.ticking(monkeypatch, 5000)  # chaque lecture de l'horloge saute de 5000 s : seule la première heure s'ouvre
+        entry = vagues.prepare(make_context(tmp_path))
+        assert entry is None or len(entry["times"]) <= 1
+        assert len(fast.downloads) <= 1
+
+    def test_a_deadline_already_past_leaves_the_family(self, fast, tmp_path, monkeypatch):
+        monkeypatch.setattr(vagues, "DEADLINE", -1)
+        assert vagues.prepare(make_context(tmp_path)) is None
+        assert fast.downloads == []
+
+    def test_in_time_every_hour_is_prepared_and_kept(self, fast, tmp_path, monkeypatch):
+        self.ticking(monkeypatch, 1)
+        entry = vagues.prepare(make_context(tmp_path, limit=5, waves_cache=str(tmp_path / "cache")))
+        assert len(entry["times"]) == 5
+        assert (tmp_path / "cache" / "vagues.json").exists()
+
+
+# --- les étapes de vent.yml ------------------------------------------------------------------------------------------------------------
+
+yaml = pytest.importorskip("yaml")  # PyYAML : pip install pyyaml (essais seulement)
+WORKFLOW = os.path.join(os.path.dirname(__file__), ".github", "workflows", "vent.yml")
+
+
+def workflow_jobs():
+    with open(WORKFLOW, encoding="utf-8") as source:
+        return yaml.safe_load(source)["jobs"]
+
+
+def prepare_steps():
+    return workflow_jobs()["preparer"]["steps"]
+
+
+def step(identifier):
+    return next(item for item in prepare_steps() if item.get("id") == identifier)
+
+
+def run_step(tmp_path, identifier, curl_output=None, curl_fails=False, files=None):
+    """Lance le script d'une étape par bash, avec un faux curl (et le vrai Python sous le nom python3) ; rend ce qu'elle écrit dans
+    GITHUB_OUTPUT."""
+    import subprocess
+    import sys
+    shell = next((candidate for candidate in (r"C:\Program Files\Git\bin\bash.exe", "/bin/bash", "/usr/bin/bash") if os.path.isfile(candidate)), None)
+    if not shell:
+        pytest.skip("bash introuvable")
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    shim = tmp_path / "bin"
+    shim.mkdir(exist_ok=True)
+    (shim / "curl").write_text("#!/bin/sh\n" + ("exit 22\n" if curl_fails else f"cat <<'FIN'\n{curl_output}\nFIN\n"), encoding="utf-8", newline="\n")
+    (shim / "python3").write_text(f'#!/bin/sh\nexec "{sys.executable.replace(chr(92), "/")}" "$@"\n', encoding="utf-8", newline="\n")
+    for name in ("curl", "python3"):
+        os.chmod(shim / name, 0o755)
+    for name, text in (files or {}).items():
+        path = tmp_path / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    script = tmp_path / "etape.sh"
+    script.write_text(step(identifier)["run"], encoding="utf-8", newline="\n")
+    output = tmp_path / "sortie.txt"
+    output.write_text("", encoding="utf-8")
+    shim_path = subprocess.run([shell, "-c", f"cygpath -u '{shim}' 2>/dev/null || echo '{shim.as_posix()}'"], capture_output=True, text=True).stdout.strip()
+    env = {**os.environ, "SOURCE": "https://source.test", "GITHUB_OUTPUT": output.as_posix()}
+    result = subprocess.run([shell, "-c", f'cd "{tmp_path.as_posix()}"; PATH="{shim_path}:$PATH"; . "{script.as_posix()}"'], env=env, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr
+    return output.read_text(encoding="utf-8").strip()
+
+
+class TestEtapesDuWorkflow:
+    def test_the_key_is_the_complete_run_of_meteo_france(self, tmp_path):
+        latest = json.dumps({"completed": True, "reference_time": "2026-12-02T00:00:00Z", "valid_times": []})
+        assert run_step(tmp_path, "vagues-calcul", curl_output=latest) == "calcul=2026120200"
+
+    def test_an_incomplete_run_gives_no_key_so_no_cache_is_read(self, tmp_path):
+        latest = json.dumps({"completed": False, "reference_time": "2026-12-02T12:00:00Z"})
+        assert run_step(tmp_path, "vagues-calcul", curl_output=latest) == "calcul="
+
+    def test_a_server_that_does_not_answer_gives_no_key_and_does_not_fail_the_step(self, tmp_path):
+        assert run_step(tmp_path, "vagues-calcul", curl_fails=True) == "calcul="
+
+    def test_the_key_to_save_is_read_from_the_cache_itself(self, tmp_path):
+        meta = json.dumps({"version": 1, "cle": "2026120212", "entry": {}})
+        assert run_step(tmp_path, "vagues-apres", files={"vagues-cache/vagues.json": meta}) == "cle=2026120212"
+        assert run_step(tmp_path / "vide", "vagues-apres") == ""  # pas de cache écrit (calcul coupé) : pas de clé, rien n'est sauvé
+
+    def test_the_cache_is_restored_before_preparing_and_saved_after(self):
+        steps = prepare_steps()
+        names = [item.get("id") or item.get("name") for item in steps]
+        restore = next(item for item in steps if item.get("id") == "vagues-avant")
+        assert restore["uses"].startswith("actions/cache/restore")
+        assert restore["with"] == {"path": "vagues-cache", "key": "vagues-${{ steps.vagues-calcul.outputs.calcul }}"}
+        save = next(item for item in steps if item.get("uses", "").startswith("actions/cache/save") and item["with"]["path"] == "vagues-cache")
+        assert save["with"]["key"] == "vagues-${{ steps.vagues-apres.outputs.cle }}"
+        prepare_step = next(item for item in steps if item.get("name") == "Préparer les tuiles")
+        assert "--vagues-cache vagues-cache" in prepare_step["run"]
+        assert names.index("vagues-avant") < names.index("Préparer les tuiles") < names.index("vagues-apres") < steps.index(save)
+        assert "cache-hit" in save["if"] and "cancelled()" in save["if"]
+
+    def test_the_jobs_go_through_publier_which_leaves_the_cloudflare_only_families_out_of_pages(self):
+        jobs = workflow_jobs()
+        pages = next(item for item in jobs["publier-pages"]["steps"] if item.get("name") == "Vérifier le site")
+        assert pages["run"] == "python publier.py site --cible github-pages"
+        cloudflare = next(item for item in jobs["publier-cloudflare"]["steps"] if item.get("name") == "Publier sur Cloudflare")
+        assert "--cible cloudflare" in cloudflare["run"]

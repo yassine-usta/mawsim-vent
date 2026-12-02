@@ -24,8 +24,11 @@ colorie jusqu'à la vraie côte, et il y a un niveau de plus que le vent, au dou
 """
 import concurrent.futures
 import datetime as dt
+import json
 import os
+import shutil
 import threading
+import time
 
 import numpy as np
 from omfiles import OmFileReader
@@ -53,6 +56,10 @@ FINE_UNTIL = 48
 EVERY_COARSE = 6
 HORIZON = 204
 WORKERS = 3  # heures en cours en même temps : téléchargement, calcul (une à la fois), écriture des PNG
+DEADLINE = 20 * 60  # secondes : passé ce délai depuis le début de la préparation, plus aucune heure n'est ouverte
+clock = time.monotonic  # lue à l'appel : les essais la remplacent
+CACHE_META = "vagues.json"
+CACHE_VERSION = 1
 
 
 def wanted(valid_times, run, parse_time):
@@ -158,9 +165,59 @@ def read(path, name):
     return field
 
 
+def cache_key(run):
+    """La clé du cache d'Actions : le calcul de Météo-France ("2026120200"), sans rien d'autre."""
+    return f"{run:%Y%m%d%H}"
+
+
+def restore_cache(ctx, run, times):
+    """Les tuiles et l'entrée d'index gardées pour ce calcul et ces heures, remises dans ctx.out/w/ ; None si le cache ne les a pas
+    (vide, un autre calcul, d'autres heures, des tuiles qui manquent) : on prépare alors."""
+    cache = ctx.waves_cache
+    if not cache:
+        return None
+    try:
+        with open(os.path.join(cache, CACHE_META), encoding="utf-8") as source:
+            meta = json.load(source)
+        wanted_times = [ctx.tools.format_time(valid) for valid in times]
+        if meta.get("version") != CACHE_VERSION or meta.get("cle") != cache_key(run) or meta["entry"]["times"] != wanted_times:
+            return None
+        per_hour = sum(level["rows"] * level["cols"] for level in mer.levels())
+        for valid in times:
+            folder = os.path.join(cache, FOLDER, f"{valid:%Y%m%d%H}")
+            if sum(len(files) for _, _, files in os.walk(folder)) != per_hour:
+                return None
+        shutil.copytree(os.path.join(cache, FOLDER), os.path.join(ctx.out, FOLDER), dirs_exist_ok=True)
+        return meta["entry"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return None
+
+
+def save_cache(ctx, run, entry_):
+    """Garde les tuiles préparées et leur entrée d'index (un calcul entier seulement : jamais une préparation coupée). L'entrée
+    est écrite en dernier : un cache à moitié copié n'est jamais lu."""
+    cache = ctx.waves_cache
+    if not cache:
+        return
+    try:
+        shutil.rmtree(cache, ignore_errors=True)
+        os.makedirs(cache)
+        shutil.copytree(os.path.join(ctx.out, FOLDER), os.path.join(cache, FOLDER))
+        meta = {"version": CACHE_VERSION, "cle": cache_key(run), "entry": entry_}
+        with open(os.path.join(cache, CACHE_META), "w", encoding="utf-8") as out:
+            json.dump(meta, out, ensure_ascii=False)
+    except OSError as error:  # un cache qui ne s'écrit pas ne retient pas la publication
+        print(f"  vagues : cache non gardé ({error})", flush=True)
+        shutil.rmtree(cache, ignore_errors=True)
+
+
 def prepare(ctx):
     """Écrit les tuiles de chaque heure dans ctx.out/w/ et rend l'entrée d'index, ou None si rien n'a pu être préparé : le
-    vent et le reste sont publiés quand même, et l'app n'a pas de couche des vagues."""
+    vent et le reste sont publiés quand même, et l'index de Cloudflare garde l'entrée en ligne (publier.py, CLOUDFLARE_SEUL).
+
+    Deux garde-fous : le cache de ctx.waves_cache (les tuiles du calcul de Météo-France déjà préparé, avec son entrée : un
+    passage d'ICON sans nouveau calcul de Météo-France ne retélécharge rien) et l'échéance DEADLINE (passée, plus aucune heure
+    n'est ouverte : les familles qui suivent et la publication ne dépendent pas du serveur de Météo-France)."""
     tools = ctx.tools
     try:
         latest = tools.fetch_json(f"{tools.SOURCE}/{MODEL}/latest.json")
@@ -172,9 +229,18 @@ def prepare(ctx):
         times = wanted(latest["valid_times"], run, tools.parse_time)
         if ctx.limit:
             times = times[:abs(ctx.limit)]
+        kept = restore_cache(ctx, run, times)
+        if kept:
+            print(f"  vagues : calcul du {run:%d/%m %H h} UTC repris du cache ({len(times)} heures), rien à télécharger", flush=True)
+            return kept
+        deadline = clock() + DEADLINE
+        late = []
 
         def one_hour(valid):
             """Écrit les tuiles d'une heure : (heure, nombre de tuiles, poids), ou None si l'heure est laissée."""
+            if clock() > deadline:
+                late.append(valid)
+                return None
             name = f"{valid:%Y%m%d%H}"
             local = os.path.join(ctx.work, f"{MODEL}-{run:%Y%m%d%H}-{name}.om")
             try:
@@ -199,11 +265,17 @@ def prepare(ctx):
         done = [valid for valid, _, _ in results]
         tiles = sum(count for _, count, _ in results)
         weight = sum(size for _, _, size in results)
+        if late:
+            print(f"  vagues : échéance de {DEADLINE / 60:.0f} minutes atteinte, {len(late)} heures sur {len(times)} pas ouvertes "
+                  "(les suivantes au prochain passage) : le reste est publié sans attendre", flush=True)
         if not done:
             print("  vagues : aucune heure préparée, famille laissée", flush=True)
             return None
         print(f"  vagues : {len(done)} heures, {tiles} tuiles, {weight / 1048576:.1f} Mo", flush=True)
-        return entry(ctx, latest, run, done, received)
+        result = entry(ctx, latest, run, done, received)
+        if len(done) == len(times):
+            save_cache(ctx, run, result)
+        return result
     except Exception as error:
         print(f"  vagues : famille laissée ({error})", flush=True)
         return None

@@ -277,7 +277,10 @@ d'interpoler.
 **La mer, découpée à la côte** comme `mer.py` : la terre sans valeur, la mer prolongée de trois mailles vers la terre, le large
 distingué du bord. Niveaux de tuiles : 1°, 0,5°, 0,25° et 1/12° (la finesse du modèle, pas plus : 288 tuiles de 15° pour le
 monde au niveau le plus fin). Toutes les tuiles du monde sont écrites, celles de la terre aussi (500 octets) : l'app ne rencontre
-jamais de tuile absente, ce que son lecteur de tuiles ne supporte pas.
+jamais de tuile absente, ce que son lecteur de tuiles ne supporte pas. Le bord prolongé grandit avec le niveau : les niveaux 0 à 2
+sont des moyennes du niveau 3 sur des fenêtres de 13, 7 et 3 points, et un point existe dès qu'un seul point de sa fenêtre a une valeur
+(distance maximale à la mer du modèle : 4,2 points de 1/12° au niveau 3, 5,7 au niveau 2, 8,5 au niveau 1, 12,7 soit 118 km au niveau 0) ;
+l'état 1 dit "une valeur, pas du large", jamais "près de la côte" (note de format, "Ce que l'état 1 garantit").
 
 **Les heures** : à partir de l'heure du calcul de Météo-France, toutes les 3 heures pendant 48 h puis toutes les 6 heures jusqu'à 8
 jours et demi (43 heures). La liste ne dépend que du calcul, pas de l'heure du passage : deux passages sur le même calcul écrivent
@@ -294,8 +297,26 @@ ordinateur de bureau (1,15 Go à télécharger : c'est le réseau qui limite, pa
 
 **Quand**, côté hébergement : le calcul de 0 h de Météo-France est publié chez Open-Meteo vers 12 h UTC, celui de 12 h vers minuit.
 L'atelier le lit au prochain passage d'ICON (le minuteur ne regarde pas `meteofrance_wave/latest.json`) : jusqu'à 6 heures de
-retard. Un passage sans changement de calcul de Météo-France refait les mêmes fichiers. Faire lancer le passage par le minuteur
-dès que le calcul de Météo-France est complet reste à faire (couloir H).
+retard. Faire lancer le passage par le minuteur dès que le calcul de Météo-France est complet reste à faire (couloir H).
+
+**Le cache d'Actions** (`--vagues-cache DOSSIER`, `vent.yml`) : un passage d'ICON sans nouveau calcul de Météo-France ne retélécharge pas
+1,15 Go. Après un calcul entier, `familles/vagues.py` garde dans le dossier les tuiles `w/` et leur entrée d'index (`vagues.json`, avec
+la clé du calcul, `2026120200`) ; le workflow le sauve sous la clé `vagues-<calcul>`, le restaure au passage suivant
+(étape "Calcul de Météo-France (vagues)", qui lit `latest.json` et ne rend rien tant que le calcul n'est pas complet), et la famille
+le reprend si le calcul, les heures et le nombre de tuiles de chaque heure sont les mêmes. L'entrée reprise est celle du premier
+passage, `received` compris : les tuiles et l'index sont les mêmes d'un passage à l'autre, et le Worker n'est pas renvoyé. Un cache abîmé,
+d'un autre calcul ou d'autres heures est refait ; une préparation coupée (heure ratée, échéance) n'est pas gardée.
+
+**L'échéance** : l'étape des vagues n'ouvre plus aucune heure passé `DEADLINE` (20 minutes) depuis son début. Les heures en cours se
+terminent, l'entrée ne porte que les heures faites (le début de la liste), le journal dit combien n'ont pas été ouvertes, et le vent, le
+feu et la publication ne dépendent pas du serveur de Météo-France. Le passage suivant (ICON) refait le reste.
+
+**GitHub Pages ne reçoit pas les vagues** : `publier.CLOUDFLARE_SEUL = ("waves",)`. Le job `publier-pages` lance `publier.py site --cible
+github-pages`, qui retire du site le dossier `w/` (114 Mio) et `layers.waves` de l'index avant de le vérifier (le journal dit ce qui est
+retiré) ; l'artefact `site` et le job Cloudflare gardent tout. Une famille de plus qui ne va que sur Cloudflare (le satellite) : une clé de
+plus dans `CLOUDFLARE_SEUL`. Quand une de ces familles manque au site (calcul de Météo-France pas prêt, serveur muet, échéance sans
+aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker sert encore, tant qu'il lui
+reste une heure à venir (sinon elle est retirée).
 
 **Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
@@ -412,7 +433,7 @@ Dans `.github/workflows/vent.yml` :
 - `preparer` : vérifie s'il y a un nouveau calcul, prépare le site (`prepare.py site ...`) et le dépose en
   artefact `site` ;
 - `publier-pages` puis `deployer-pages` : reprend l'artefact, lance `publier.py`, puis publie sur GitHub Pages
-  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet ;
+  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet, moins les familles que Cloudflare seul sert (`CLOUDFLARE_SEUL`, voir "Les vagues") ;
 - `publier-cloudflare` : reprend le même artefact et le publie sur Cloudflare. Il ne tourne que si la variable du
   dépôt `CLOUDFLARE_ACTIF` vaut `oui`. Les deux hébergements tournent ensemble pendant la transition, et l'échec de
   l'un ne retient pas l'autre.
@@ -444,7 +465,9 @@ pas.
 
 1. vérifie le site comme pour Pages, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
    fichiers du site, ou copies) avec un `wrangler.json` à côté. Une famille de plus de 15 000 fichiers (la marge
-   `MARGE_FICHIERS`, sous les 20 000 permis) ou un fichier de plus de 25 Mio arrête tout avant le premier envoi ;
+   `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
+   ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
+   le job finit en échec. Pour le vent, qui porte l'index, cela arrête tout avant le premier envoi ;
 2. envoie par `wrangler deploy` les familles qui ont changé, puis l'index, toujours en dernier. Chaque Worker de
    famille sert un fichier `empreinte.json` (ses tuiles, ses en-têtes et sa configuration) : une famille dont le Worker
    sert déjà la même empreinte n'est pas renvoyée (le feu, refait une fois par jour), et une empreinte illisible fait

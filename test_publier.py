@@ -1,6 +1,7 @@
 """Essais sans réseau de publier.py : un site abîmé n'est jamais publié ; la cible cloudflare publie les tuiles de la
 préparation octet pour octet, l'index en dernier, et ne casse pas l'index en ligne quand un envoi échoue."""
 import argparse
+import datetime as dt
 import json
 import os
 import shutil
@@ -332,6 +333,172 @@ def test_a_kept_family_is_carried_from_the_online_index(site, tmp_path, suffix):
     assert layers["relief"] == kept_entry()
     assert "old" not in layers  # une couche ordinaire disparue du site n'est pas reprise
     assert "mawsim-relief" not in wrangler.sent
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Les vagues, famille que Cloudflare seul sert (CLOUDFLARE_SEUL) : retirée de Pages, gardée en ligne quand elle manque, et
+# seule refusée quand elle dépasse la garde.
+
+WAVES_TIMES = ["2026-11-21T06:00Z", "2026-11-21T09:00Z"]
+
+
+def waves_entry(times=WAVES_TIMES, base="https://mawsim-vagues.essai.workers.dev/"):
+    return {"path": "w/{time}/{level}/{row}-{col}.png", "times": list(times), "levels": [{"id": 0, "step": 1.0, "span": 180.0, "rows": 1, "cols": 2}],
+            "model": "meteofrance_wave", "run": "2026-11-21T00:00Z", "fingerprint": "vagues-en-ligne", "base": base}
+
+
+def add_waves(site, files=3):
+    """Ajoute au site la famille des vagues : [files] petits fichiers sous w/ (les heures 06 h et 09 h, niveau 0), son entrée d'index."""
+    names = [f"w/2026112106/0/0-{col}.png" for col in range(files)] + ["w/2026112109/0/0-0.png"]
+    for name in names:
+        path = os.path.join(site, *name.split("/"))
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as out:
+            out.write(b"png")
+    rewrite_index(site, lambda index: index["layers"].update(waves=waves_entry()))
+    return len(names)
+
+
+def layers_of(site):
+    with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
+        return json.load(source)["layers"]
+
+
+def test_waves_are_one_of_the_cloudflare_only_families():
+    assert publier.CLOUDFLARE_SEUL == ("waves",)
+    assert publier.worker_name("waves") == "mawsim-vagues"
+
+
+def test_pages_does_not_get_the_cloudflare_only_families(site, capsys):
+    count = add_waves(site, files=4)
+    before = {key: value for key, value in layers_of(site).items() if key != "waves"}
+    assert publier.main([site, "--cible", "github-pages"]) == 0
+    assert not os.path.exists(os.path.join(site, "w"))
+    layers = layers_of(site)
+    assert "waves" not in layers and layers == before  # les autres entrées sont intactes
+    assert os.path.isfile(os.path.join(site, "t", "2026112106", "0", "0-0.png"))  # et leurs tuiles
+    assert f"{count} fichiers" in capsys.readouterr().out
+    assert publier.check_site(site) == []
+
+
+def test_the_pages_site_is_checked_without_them(site):
+    """Une famille Cloudflare seul abîmée (heure d'index sans tuile) ne retient pas Pages, qui ne la porte pas."""
+    add_waves(site)
+    os.remove(os.path.join(site, "w", "2026112109", "0", "0-0.png"))
+    assert publier.main([site, "--verifier"]) == 1
+    assert publier.main([site, "--cible", "github-pages"]) == 0
+
+
+def test_the_cloudflare_only_families_are_removed_from_pages_only(site, tmp_path, suffix):
+    add_waves(site)
+    assert publier.main([site, "--verifier"]) == 0
+    assert os.path.isdir(os.path.join(site, "w"))  # vérifier ne retire rien
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    assert "mawsim-vagues" in wrangler.sent  # Cloudflare la reçoit
+    assert "waves" in published_index(options(tmp_path).dossier)["layers"]
+
+
+def test_removing_from_pages_is_repeatable_and_leaves_a_site_without_them_alone(site):
+    assert publier.retirer_cloudflare_seul(site) == []
+    add_waves(site, files=2)
+    removed = publier.retirer_cloudflare_seul(site)
+    assert [(key, count) for key, count, _ in removed] == [("waves", 3)]
+    assert removed[0][2] == 3 * len(b"png")
+    assert publier.retirer_cloudflare_seul(site) == []
+
+
+def test_a_family_path_that_leaves_the_site_is_never_removed(site, tmp_path):
+    outside = tmp_path / "ailleurs"
+    outside.mkdir()
+    (outside / "garde.txt").write_text("a garder")
+    rewrite_index(site, lambda index: index["layers"].update(waves={**waves_entry(), "path": "../ailleurs/{time}"}))
+    publier.retirer_cloudflare_seul(site)
+    assert (outside / "garde.txt").exists()
+    assert "waves" not in layers_of(site)
+
+
+def test_a_cloudflare_only_family_that_does_not_fit_is_the_only_one_left_out(site, tmp_path, suffix, monkeypatch, capsys):
+    add_waves(site, files=100)
+    others = max(len(publier.family_files(site, folder)) for folder in ("t", "a", "s"))
+    assert others + 2 < 100
+    monkeypatch.setattr(publier, "MARGE_FICHIERS", others + 3)
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 1  # le job finit en échec, mais le reste part
+    assert wrangler.sent[-1] == "mawsim-index" and "mawsim-vagues" not in wrangler.sent
+    assert {"mawsim-vent", "mawsim-air", "mawsim-ciel"} <= set(wrangler.sent)
+    out = capsys.readouterr().out
+    assert "NON ENVOYÉE" in out and "vagues" in out and "retirée de l'index" in out
+    assert "waves" not in published_index(options(tmp_path).dossier)["layers"]  # pas d'entrée en ligne : retirée
+
+
+def test_a_family_that_does_not_fit_keeps_its_online_entry(site, tmp_path, suffix, monkeypatch):
+    add_waves(site, files=100)
+    others = max(len(publier.family_files(site, folder)) for folder in ("t", "a", "s"))
+    monkeypatch.setattr(publier, "MARGE_FICHIERS", others + 3)
+    online = waves_entry(times=["2026-11-20T00:00Z"])
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {"layers": {"waves": online}}) == 1
+    assert "mawsim-vagues" not in wrangler.sent and wrangler.sent[-1] == "mawsim-index"
+    assert published_index(options(tmp_path).dossier)["layers"]["waves"] == online
+
+
+def test_a_big_file_in_one_family_is_not_the_end_of_the_others(site, tmp_path, suffix, monkeypatch):
+    add_waves(site)
+    with open(os.path.join(site, "w", "2026112106", "0", "0-0.png"), "wb") as out:
+        out.write(b"x" * 5000)
+    monkeypatch.setattr(publier, "LIMITE_OCTETS", 4000)
+    others = max(os.path.getsize(os.path.join(d, f)) for folder in ("t", "a", "s") for d, _, files in os.walk(os.path.join(site, folder)) for f in files)
+    assert others < 4000
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 1
+    assert "mawsim-vagues" not in wrangler.sent and "mawsim-index" in wrangler.sent
+
+
+def test_a_wind_over_the_margin_still_stops_everything(site, tmp_path, suffix, monkeypatch, capsys):
+    add_waves(site)
+    monkeypatch.setattr(publier, "MARGE_FICHIERS", 10)
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 1
+    assert wrangler.sent == [] and "Le vent ne tient pas" in capsys.readouterr().out
+
+
+NOW = dt.datetime(2026, 11, 21, 7, 0, tzinfo=dt.timezone.utc)
+
+
+def test_waves_missing_from_the_site_keep_their_online_entry_marked_kept(site, tmp_path, suffix, capsys):
+    online = waves_entry()
+    wrangler = FakeWrangler()
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live={"layers": {"waves": online}}, read=wrangler.read, now=NOW) == 0
+    assert published_index(options(tmp_path).dossier)["layers"]["waves"] == {**online, "kept": True}
+    assert "mawsim-vagues" not in wrangler.sent  # son Worker n'est pas touché
+    assert "marquée kept" in capsys.readouterr().out
+
+
+def test_an_online_entry_with_every_hour_past_is_not_kept(site, tmp_path, suffix, capsys):
+    wrangler = FakeWrangler()
+    late = dt.datetime(2026, 11, 22, tzinfo=dt.timezone.utc)
+    live = {"layers": {"waves": waves_entry()}}
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live=live, read=wrangler.read, now=late) == 0
+    assert "waves" not in published_index(options(tmp_path).dossier)["layers"]
+    assert "plus d'heure à venir" in capsys.readouterr().out
+
+
+def test_waves_present_in_the_site_replace_the_online_entry(site, tmp_path, suffix):
+    add_waves(site)
+    wrangler = FakeWrangler()
+    live = {"layers": {"waves": {**waves_entry(times=["2026-11-20T00:00Z", "2026-11-25T00:00Z"]), "kept": True}}}
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live=live, read=wrangler.read, now=NOW) == 0
+    entry = published_index(options(tmp_path).dossier)["layers"]["waves"]
+    assert entry["times"] == WAVES_TIMES and "kept" not in entry and "mawsim-vagues" in wrangler.sent
+
+
+def test_other_missing_families_are_still_dropped_from_the_index(site, tmp_path, suffix):
+    """Seules les familles de CLOUDFLARE_SEUL sont gardées en ligne : une famille absente d'ordinaire (la mer) retombe sur Copernicus."""
+    wrangler = FakeWrangler()
+    live = {"layers": {"sea": {"path": "m/{time}/{level}/{row}-{col}.png", "times": ["2026-11-25T00:00Z"]}}}
+    assert publier.cloudflare(site, options(tmp_path), deploy=wrangler, live=live, read=wrangler.read, now=NOW) == 0
+    assert "sea" not in published_index(options(tmp_path).dossier)["layers"]
 
 
 # ---------------------------------------------------------------------------------------------------------------------
