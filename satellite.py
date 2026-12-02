@@ -265,6 +265,13 @@ class Rayee(Exception):
     pass
 
 
+def sun_over(grid, moment, step=50):
+    """Vrai si le soleil passe VIS_SUN_MIN quelque part sur la grille (points pris de [step] en [step], bords compris)."""
+    lats = np.append(grid.lats()[::step], grid.lat_s)
+    lons = np.append(grid.lons()[::step], grid.lon_e)
+    return bool(calc.sun_elevation(moment, lats, lons).max() > calc.VIS_SUN_MIN)
+
+
 def read_inputs(moment, read_piece=lecture.read_piece, read_rain=lecture.read_rain, flux=lecture.FLUX, log=print):
     """Toutes les lectures d'une image dans une seule file de [flux] requêtes (les gros morceaux d'abord) : l'infrarouge et
     le visible de G3 (Europe, 0,01°) et du disque (0,02°), le visible de G4 (0,005°), la pluie de l'Europe (maille native) et
@@ -274,7 +281,9 @@ def read_inputs(moment, read_piece=lecture.read_piece, read_rain=lecture.read_ra
     from concurrent.futures import ThreadPoolExecutor
 
     grids = {"ir3": (lecture.INFRAROUGE, calc.G3), "vis3": (lecture.VISIBLE, calc.G3), "irD": (lecture.INFRAROUGE, calc.DISQUE_LU),
-             "visD": (lecture.VISIBLE, calc.DISQUE_LU), "vis4": (lecture.VISIBLE, calc.G4)}
+             "visD": (lecture.VISIBLE, calc.DISQUE_LU)}
+    if sun_over(calc.G4, moment):
+        grids["vis4"] = (lecture.VISIBLE, calc.G4)  # le niveau 4 ne se fait que de jour (contrat, 3)
     jobs = []
     for key, (layer, grid) in grids.items():
         for part in lecture.pieces(grid):
@@ -327,7 +336,8 @@ def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
                 raise Rayee(f"{name} : {len(rows)} rangée(s) plus claires que leurs voisines (première : {rows[0]})")
     vis_disc, gray_disc = data["visD"], data["irD"]
     # La zone fine (niveau 4) ne se fait qu'avec le visible (contrat, 3) ; son infrarouge vient de G3.
-    vis4 = data["vis4"] if data["vis4"] is not None and np.isfinite(data["vis4"]).any() else None
+    vis4 = data.get("vis4")
+    vis4 = vis4 if vis4 is not None and np.isfinite(vis4).any() else None
     gray4 = None
     if vis4 is not None:
         rows = (calc.G3.lat_n - calc.G4.lats()) / calc.G3.step
@@ -505,6 +515,11 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
         log(f"{fmt(moment)} : {kind} ({error}) ; {'notée absente' if old else 'à relire plus tard'}, pas de voisine à sa place")
         if old:
             passage.absent.add(fmt(moment))
+        return None
+    except (OSError, ValueError) as error:
+        # Serveur injoignable ou réponse illisible après les nouveaux essais : l'image n'est pas notée absente, un passage
+        # suivant la rattrape.
+        log(f"{fmt(moment)} : lecture impossible ({type(error).__name__} : {str(error)[:120]}), image laissée pour plus tard")
         return None
     except Rayee as error:
         log(f"{fmt(moment)} : image rayée, sautée ({error})")

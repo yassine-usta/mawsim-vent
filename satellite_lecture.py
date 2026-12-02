@@ -61,7 +61,8 @@ def _with_retries(action, tries=ESSAIS, pause=5.0):
         except ImageAbsente:
             raise
         except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
-            if isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code != 429:
+            # 404 compris : vu une fois le 2 décembre 2026 sur une image parue, la lecture suivante a réussi.
+            if isinstance(error, urllib.error.HTTPError) and error.code < 500 and error.code not in (404, 429):
                 raise
             if attempt == tries - 1:
                 raise
@@ -83,7 +84,11 @@ def check_time(headers, moment):
 def getmap_url(layer, south, west, north, east, width, height, moment):
     query = {"SERVICE": "WMS", "VERSION": "1.3.0", "REQUEST": "GetMap", "LAYERS": layer, "STYLES": "raster",
              "FORMAT": "image/png", "CRS": "EPSG:4326", "BBOX": f"{south:.6f},{west:.6f},{north:.6f},{east:.6f}",
-             "WIDTH": str(width), "HEIGHT": str(height), "TIME": stamp(moment), "interpolations": "bilinear"}
+             "WIDTH": str(width), "HEIGHT": str(height), "TIME": stamp(moment), "interpolations": "bilinear",
+             # Sans donnée (hors du disque) : le serveur peint la couleur de fond, blanc par défaut, soit le gris 255 (+30 °C
+             # pour l'infrarouge). Fond noir : 0, la valeur "sans donnée" du contrat ; les autres valeurs ne changent pas
+             # (vérifié le 2 décembre 2026 sur trois boîtes, dans et hors du disque).
+             "BGCOLOR": "0x000000", "TRANSPARENT": "FALSE"}
     return WMS + "?" + urllib.parse.urlencode(query)
 
 

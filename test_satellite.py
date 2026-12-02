@@ -545,9 +545,12 @@ def test_lectures_jour_nuit_et_infrarouge_absent():
     assert data["ir3"][0, 0] == pytest.approx(100 + calc.G3.lat_n)
     assert not any(layer == lecture.INFRAROUGE and grid == "g4" for layer, grid in calls)  # l'infrarouge fin n'est pas relu
     assert sum(1 for c in calls if c[0] == "pluie") == 2
-    piece, rain_reader, _ = fake_reads(vis=False, rain=False)
+    piece, rain_reader, calls = fake_reads(vis=False, rain=False)
     night = sat.read_inputs(t("2026-12-02T00:40"), read_piece=piece, read_rain=rain_reader, log=lambda *_: None)
-    assert night["vis3"] is None and night["visD"] is None and night["vis4"] is None and night["pluie3"] is None
+    assert night["vis3"] is None and night["visD"] is None and night.get("vis4") is None and night["pluie3"] is None
+    assert not any(layer == lecture.VISIBLE and grid == "g4" for layer, grid in calls)  # zone fine de nuit : pas lue
+    # 17 h UTC le 2 décembre : nuit sur toute la zone fine (le visible y garde des gris de 1 ou 2), pas de niveau 4.
+    assert not sat.sun_over(calc.G4, t("2026-12-02T17:00")) and sat.sun_over(calc.G4, t("2026-12-02T12:40"))
     assert night["irD"].shape == calc.DISQUE_LU.shape
     piece, rain_reader, _ = fake_reads(ir=False)
     with pytest.raises(lecture.ImageAbsente):
@@ -627,3 +630,24 @@ def test_niveau_008_cale_sur_le_niveau_1_et_niveau_4_vide_la_nuit():
     level4 = next(lv for lv in app["levels"] if lv["id"] == 4)
     assert "times" in level4 and level4["times"] == []
     assert all(isinstance(lv.get("times"), list) for lv in app["levels"])
+
+
+
+def test_fond_noir_pour_l_absence_de_donnee():
+    """Hors du disque, le serveur peint sa couleur de fond (blanc par défaut : gris 255, soit +30 °C) : fond noir demandé."""
+    url = lecture.getmap_url(lecture.INFRAROUGE, 70, 70, 75, 75, 20, 20, t("2026-12-02T17:00"))
+    assert "BGCOLOR=0x000000" in url and "STYLES=raster" in url and "TIME=2026-12-02T17%3A00%3A00.000Z" in url
+
+
+
+def test_lecture_impossible_ni_plantage_ni_absente(tmp_path, monkeypatch):
+    import urllib.error
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+
+    def broken(moment, t2m, read_knot, log=print):
+        raise urllib.error.HTTPError("https://view.eumetsat.int/x", 404, "", {}, None)
+
+    passage = make_passage(tmp_path, {})
+    old = t("2026-12-02T10:00")
+    assert sat.process(passage, old, "index", log=lambda *_: None, compute=broken) is None
+    assert passage.absent == set()
