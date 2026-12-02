@@ -85,7 +85,11 @@ change jamais le nom, le sens ni le format, ni les chemins des tuiles) :
 
 - `version`, `model`, `source`, `encoding`, `tile`, `levels`, `path`, `times` : le vent et son codage ;
 - `completed_from` : le calcul précédent qui complète la fin de la semaine, ou `null` ;
-- `layers` : une entrée par famille autre que le vent (`air`, `sky`, `sea`, `current`, `fire`) ;
+- `layers` : une entrée par famille autre que le vent (`air`, `sky`, `sea`, `current`, `fire`...) ; `layers.height` :
+  l'altitude d'ICON mondial et sa part d'eau, famille sans heure faite une fois (`"kind": "height"`, `"kept": true`) ;
+- `models` (ajouté le 2 décembre 2026) : l'entrée fixe de chaque modèle fin (`kind` `"model"`, nom, jeu, finesse, `zone`,
+  `margin`, `source`, `latest` : le nom de son manifeste ; `base`, l'adresse de son Worker, ajoutée à la publication). Son
+  calcul, ses heures et ses couches sont dans le manifeste, pas dans l'index ("Les modèles fins") ;
 - trois dates, au format `2026-11-21T06:00Z`, pour l'ensemble **et pour chaque famille** :
   - `run` : l'heure du calcul du modèle ;
   - `received` (nouveau) : l'heure à laquelle l'atelier a vu ce calcul complet chez Open-Meteo. C'est l'heure du
@@ -105,8 +109,8 @@ Sens de `received` selon la famille :
 - mer et courants (`sea`, `current`) : l'heure où la préparation a lu leur `latest.json`, propre à chaque modèle ;
 - feu (`fire`) : l'heure de fabrication des tuiles (`built` de `fire.json`), gardée tant que le cache du jour est repris.
 
-Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
-jours et demi.
+Heures préparées : heure par heure sur `source_icon.HOURLY_HOURS` heures après le calcul (48 h), puis toutes les trois
+heures jusqu'à sept jours et demi. Les modèles fins suivent ce même pas.
 
 ## ICON sur sa grille native
 
@@ -158,49 +162,66 @@ figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_sp
 
 ## Les modèles fins
 
-En plus d'ICON mondial, l'atelier prépare cinq modèles, chacun avec son calcul, ses heures et sa zone, pour que la carte
-suive la source de l'accueil et zoome à la finesse du modèle (`modeles.py`, `grilles.py`, `source_modeles.py`) :
+En plus d'ICON mondial, l'atelier prépare cinq modèles, chacun avec son calcul, ses heures, sa zone et son manifeste, pour
+que la carte suive la source de l'accueil et zoome à la finesse du modèle (`modeles.py`, `grilles.py`, `source_modeles.py`) :
 
 | Clé      | Modèle             | Jeu d'Open-Meteo             | Zone                   | Niveaux        | Calculs, horizon |
 |----------|--------------------|------------------------------|------------------------|----------------|------------------|
-| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde (niveau 3 : 45° S à 75° N, 135° O à 180°) | 0, 1, 2, 3 | 4 par jour, 180 h |
-| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 180 h |
+| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde (niveau 3 : 45° S à 75° N, 135° O à 180°) | 0, 1, 2, 3 | 4 par jour ; 360 h à 0 et 12 h, 144 h à 6 et 18 h |
+| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 384 h |
 | `arpege` | ARPEGE Europe 0,1° | `meteofrance_arpege_europe`  | 20 à 72° N, 32° O à 42° E | 2, 3        | 4 par jour, 102 h |
-| `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | Europe (25 à 71° N)    | 2, 4, 5        | 4 principaux par jour, 120 h |
+| `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | 25 à 71,5° N, 25,125° O à 63,625° E | 2, 4, 5 | 4 principaux par jour, 120 h |
 | `icon2i` | ICON-2I 2,2 km     | `italia_meteo_arpae_icon_2i` | 33,7 à 48,9° N, 3 à 22° E | 5, 6        | 2 par jour, 72 h |
 
+L'atelier en garde 180 h au plus, au pas d'ICON mondial (heure par heure jusqu'à `source_icon.HOURLY_HOURS`, puis de 3 en 3).
+
 ```
-python prepare.py sortie --modeles tous                       ICON mondial, ses familles et les cinq modèles (index["models"])
-python prepare.py sortie --modeles icon2i,iconeu --seulement-modeles --limit 2 --cache cache
-                                                              les modèles seuls, dans modeles.json (pas d'index.json)
+python prepare.py sortie --modeles icon2i --seulement-modeles --limit 2 --cache cache
+        un passage de modèle : ses tuiles, son altitude et icon2i/manifeste.json (pas d'index.json) ;
+        sortie 0 : fait, 1 : un modèle a échoué (le minuteur relance), 2 : aucun calcul complet
+python prepare.py sortie --entrees-modeles tous --altitude-icon
+        le passage d'ICON mondial, avec les entrées fixes des modèles dans l'index et l'altitude d'ICON (layers.height)
 ```
 
+- **Un manifeste par modèle**, comme le satellite et les stations : chaque passage d'un modèle écrit `<clé>/manifeste.json`
+  (son calcul, ses couches, ses niveaux, son altitude) et rien d'autre ; l'index ne porte que l'entrée fixe de chaque modèle
+  (`models.<clé>`, `modeles.index_entry`), qui dit où lire ce manifeste. Aucun passage de modèle ne réécrit `index.json`.
 - **Mêmes tuiles que les familles d'ICON** : chaque modèle écrit vent, air, ciel, nuages, précipitations et soleil (pas de
   soleil pour ARPEGE, qui n'a pas le rayonnement direct) par les fonctions de codage de ces familles, dans
-  `<clé>/<dossier>/` (`ifs/t/...`). Les familles d'ICON ne changent pas : `comparer.py` trouve ICON mondial identique octet
-  pour octet avec ou sans `--modeles`.
+  `<clé>/<dossier>/` (`ifs/t/...`). Les familles d'ICON ne changent pas : `comparer.py` trouve les tuiles d'ICON mondial
+  identiques octet pour octet avec ou sans les options des modèles, une fois retirés du nouveau site les dossiers que ces
+  options ajoutent (`<clé>/` et `h/`), et ne relève dans l'index que les champs ajoutés (`models`, `layers.height`).
 - **Regrillage au plus proche voisin**, comme ICON mondial : les indices de chaque modèle vers sa fenêtre (la grille de son
   niveau le plus fin, alignée sur les tuiles de son niveau le plus large) sont calculés une fois (quelques secondes) et
-  gardés dans `--poids` (ou le dossier des téléchargements), sous-dossier `modeles/`. Grilles relevées le 2 décembre 2026 et
-  ordre des points vérifié par l'altitude des modèles : voir `grilles.py`. Hors de la zone d'un modèle régional, les tuiles
-  prolongent le bord ; l'entrée d'index donne la `zone` que l'app ne dépasse pas.
+  gardés dans `--poids` (ou le dossier des téléchargements), sous-dossier `modeles/`. Pour ICON-EU (grille native), l'ETag
+  du fichier des coordonnées est relu à chaque passage, comme pour ICON mondial : coordonnées changées, indices et altitude
+  refaits. Hors de la zone d'un modèle régional, les tuiles prolongent le bord ; le manifeste donne la `zone` que l'app ne
+  dépasse pas, et `margin`, la bande du bord qu'elle évite (ICON-2I).
 - **Lecture partielle** des fichiers horaires (`lecture_natif.py`) : seules les grandeurs utiles sont lues (49 Mo pour une
   heure d'ECMWF sur 129 Mo).
 - **Grandeurs absentes** tirées des autres : vent d'ICON-2I (vitesse et direction), rafales et pression de GFS (`ncep_gfs025`),
   pluie sans `rain` (total moins neige), rayonnement direct ou diffus (global moins l'autre), pression d'ECMWF publiée en
-  pascals (ramenée en hectopascals, l'unité se lit dans les valeurs).
-- **Choix du calcul** : le dernier complet ; pour ICON-EU, le dernier calcul principal (0, 6, 12, 18 h : les autres ne vont
-  qu'à 30 h) ; pour GFS, le dernier que les deux jeux ont complet. Un calcul plus ancien que `latest.json` est décrit par la
-  liste des fichiers du serveur.
-- **L'altitude et la part de mer** de chaque modèle (fichier fixe `HSURF.om`, la mer y vaut -999), en tuiles sans heure :
-  `<clé>/h/` (`models.<clé>.height`) et, pour ICON mondial, `h/` (champ racine `height`), écrites avec les modèles. Rouge et
-  vert : altitude en demi-mètres depuis -500 m ; bleu : part de mer. L'app s'en sert pour corriger la température par le
-  relief et séparer la terre de la mer comme le modèle les voit.
-- Un modèle qui échoue est laissé, sans retenir les autres ni ICON mondial.
+  pascals (ramenée en hectopascals, l'unité se lit dans les valeurs). Les rafales ne descendent jamais sous le vent moyen.
+- **Choix du calcul** : le dernier complet, décrit par `latest.json`, ou par le `meta.json` du calcul visé
+  (`data_spatial/<jeu>/AAAA/MM/JJ/HHMMZ/meta.json`, même forme) ; quand `latest.json` est en cours, le calcul précédent. Pour
+  ICON-EU, le dernier calcul principal (0, 6, 12, 18 h : les autres ne vont qu'à 30 h). Pour GFS, le complément à 0,25° du
+  même calcul ; s'il est en retard, GFS part sans la couche du ciel et avec `wind.gusts: false`. Les calculs de 6 et 18 h
+  d'ECMWF (144 h) finissent la semaine avec le calcul d'avant (`completed_from`).
+- **Échecs nets** (pas de manifeste, sortie 1, celui en ligne reste) : calcul plus vieux que deux cycles plus son délai de
+  parution ("source figée") ; grandeur attendue absente (`Modele.variables`) ou grille changée (`crs_wkt` comparé au
+  catalogue, ou zone d'ICON-EU plus couverte) ; trop peu d'heures (toutes jusqu'à 48 h, 90 % des suivantes, couche par
+  couche). Les familles laissées sont écrites au journal, heure par heure.
+- **L'altitude et la part d'eau** de chaque modèle (fichier fixe `HSURF.om`, où l'eau, mer et lacs, vaut -999), en tuiles
+  sans heure : `<clé>/h/` (champ `height` du manifeste) et, pour ICON mondial, `h/` (`layers.height`, famille faite une fois,
+  `"kept": true`, avec `--altitude-icon`). Rouge et vert : altitude moyenne de la terre en demi-mètres depuis -500 m ;
+  bleu : part d'eau. L'app s'en sert pour refaire le choix de cellule et la correction d'altitude de l'API d'Open-Meteo, et
+  séparer la terre de l'eau comme le modèle les voit.
+- Un modèle qui échoue est laissé (son dossier effacé), sans retenir les autres ni ICON mondial.
 - Les tuiles sont encodées par plusieurs fils (`WRITERS`, au plus 8) : Pillow lâche le verrou de Python pendant l'encodage.
 
-Le format, les niveaux et les champs d'index sont décrits dans la note du couloir A4 (`format-tuiles-a4.md`, hors du dépôt).
-Leur publication (un Worker par modèle et par famille) et leur lancement par le minuteur restent à brancher.
+Le format, les niveaux, le manifeste et la règle de l'API sont décrits dans la note du couloir A4 (`format-tuiles-a4.md`,
+hors du dépôt). Leur publication (un Worker `mawsim-<clé>-index` pour le manifeste et l'altitude, un par famille, deux de
+plus pour le niveau fin d'ECMWF et un pour celui de GFS) et leur lancement par le minuteur restent à brancher.
 
 ## Lire une tuile
 
@@ -620,6 +641,18 @@ l'atelier ne modifie pas ce que lit l'application.
 
 Données météo : [Open-Meteo](https://open-meteo.com) (CC BY 4.0), modèle ICON du Deutscher Wetterdienst, lu sur sa
 grille native et regrillé par l'atelier. Open-Meteo ne garantit ni l'exactitude ni la continuité de ces fichiers.
+
+Modèles fins (lus chez Open-Meteo, CC BY 4.0, et **modifiés : regrillés** par l'atelier au plus proche voisin, codés en
+tuiles, rafales bornées au vent moyen, grandeurs absentes tirées des autres ; la licence CC BY demande de dire qu'ils sont
+modifiés, ce que fait le champ `source` de chaque manifeste, "modifié (regrillé)") :
+
+| Modèle | Producteur | Licence (selon la page du modèle chez Open-Meteo, relevée le 2 décembre 2026) |
+|--------|------------|------------------------------------------------------------------------------------|
+| ECMWF IFS | Centre européen (ECMWF) | CC BY 4.0 |
+| GFS | NOAA (service météo des États-Unis) | Open-Meteo renvoie à https://www.weather.gov/disclaimer, sans nommer de licence ; la page dit les informations du NWS du domaine public, sauf mention contraire |
+| ARPEGE Europe | Météo-France | Open-Meteo renvoie aux données publiques de Météo-France, sans nommer de licence ; Météo-France publie ses données ouvertes sous Licence Ouverte (Etalab 2.0), à confirmer pour ce jeu |
+| ICON-EU | Deutscher Wetterdienst | "CC-BY" chez Open-Meteo ; le DWD publie ses données ouvertes sous CC BY 4.0 (voir les stations ci-dessous) |
+| ICON-2I | ItaliaMeteo et ARPAE | CC BY 4.0 (lien d'Open-Meteo) |
 
 Relevés des stations : "Source : Deutscher Wetterdienst". Le DWD publie ses données ouvertes sous licence Creative Commons
 BY 4.0 (conditions d'utilisation : https://www.dwd.de/EN/service/legal_notice/legal_notice_node.html ; règles de mention de la

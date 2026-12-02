@@ -166,6 +166,8 @@ class Nearest:
     window: Window
     cells: int
     grid_hash: str = ""
+    tag: str = ""  # ETag du fichier des coordonnées d'une grille native, quand les indices ont été faits
+    fresh: bool = False  # faits pendant ce passage (pas relus) : les fichiers gardés de la même grille sont à refaire
 
     def apply(self, values, method=None):
         """La grandeur [values] (à plat, dans l'ordre du fichier) sur la fenêtre. [method] est accepté pour suivre
@@ -183,7 +185,7 @@ class Nearest:
         partial = path + ".part.npz"
         np.savez(partial, index=self.index, distance=self.distance.astype(np.float16),
                  meta=np.array([VERSION, self.window.row, self.window.rows, self.window.col, self.window.cols, self.cells]),
-                 step=np.array(self.window.step), grid_hash=np.array(self.grid_hash))
+                 step=np.array(self.window.step), grid_hash=np.array(self.grid_hash), tag=np.array(self.tag))
         os.replace(partial, path)
 
     @classmethod
@@ -193,7 +195,8 @@ class Nearest:
             if version != VERSION:
                 raise ValueError(f"indices de la version {version}, attendue {VERSION}")
             window = Window(float(data["step"]), row, rows, col, cols)
-            return cls(data["index"], data["distance"].astype(np.float32), window, cells, str(data["grid_hash"]))
+            tag = str(data["tag"]) if "tag" in data.files else ""
+            return cls(data["index"], data["distance"].astype(np.float32), window, cells, str(data["grid_hash"]), tag)
 
 
 def points_hash(lat, lon):
@@ -221,24 +224,48 @@ def build(lat, lon, window, log=print):
         distance[part] = (2.0 * EARTH_KM * np.arcsin(np.minimum(chord / 2.0, 1.0))).reshape(la.shape)
     log(f"  Indices du plus proche voisin calculés : {window.rows} x {window.cols} points, {len(lat)} points de source, "
         f"en {time.time() - started:.0f} s.")
-    return Nearest(index, distance, window, len(lat), points_hash(lat, lon))
+    return Nearest(index, distance, window, len(lat), points_hash(lat, lon), fresh=True)
 
 
-def load_or_build(folder, dataset, source, window, coordinates=None, log=print):
-    """Les indices de [dataset] vers [window], relus de [folder] s'ils conviennent, sinon calculés et gardés."""
+def load_or_build(folder, dataset, source, window, coordinates=None, log=print, tag=""):
+    """Les indices de [dataset] vers [window], relus de [folder] s'ils conviennent, sinon calculés et gardés.
+
+    Grille native ([coordinates] : une fonction (refresh) qui rend lat et lon du fichier fixe) : [tag] est l'ETag de ce
+    fichier, lu à chaque passage, comme regrille.load_or_build. Un ETag changé fait retélécharger les coordonnées : même
+    empreinte (grid_hash), les indices restent ; autre empreinte, ils sont refaits. Un ETag illisible ("") garde les
+    indices tels quels : un passage n'échoue pas pour cela."""
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, f"indices-{dataset}-{window.key()}.npz")
+    refresh = False
     if os.path.exists(path):
         try:
             kept = Nearest.load(path)
-            if kept.cells == source.cells and kept.window == window:
-                log(f"  Indices du plus proche voisin relus ({os.path.getsize(path) / 1048576:.0f} Mo).")
-                return kept
-            log("  Indices gardés pour une autre grille ou une autre fenêtre : ils sont refaits.")
         except Exception as error:  # fichier abîmé ou d'une autre version
             log(f"  Indices gardés illisibles ({error}) : ils sont refaits.")
-    lat, lon = source_points(source, coordinates)
+        else:
+            if kept.cells != source.cells or kept.window != window:
+                log("  Indices gardés pour une autre grille ou une autre fenêtre : ils sont refaits.")
+                refresh = True
+            elif source.kind == "icosaedrique" and tag and kept.tag != tag:
+                lat, lon = source_points(source, lambda: coordinates(True))
+                if points_hash(lat, lon) == kept.grid_hash:
+                    first = not kept.tag
+                    kept.tag = tag
+                    kept.save(path)
+                    log("  ETag des coordonnées relevé pour la première fois, mêmes centres : indices gardés." if first
+                        else "  Coordonnées republiées à l'identique (même empreinte) : indices gardés.")
+                    return kept
+                log("  Coordonnées changées chez Open-Meteo (autre empreinte) : indices refaits.")
+                nearest = build(lat, lon, window, log)
+                nearest.tag = tag
+                nearest.save(path)
+                return nearest
+            else:
+                log(f"  Indices du plus proche voisin relus ({os.path.getsize(path) / 1048576:.0f} Mo).")
+                return kept
+    lat, lon = source_points(source, (lambda: coordinates(refresh)) if coordinates else None)
     nearest = build(lat, lon, window, log)
+    nearest.tag = tag
     nearest.save(path)
     return nearest
 

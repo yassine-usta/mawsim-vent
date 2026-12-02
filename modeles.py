@@ -1,24 +1,28 @@
 """Modèles fins de l'atelier : ECMWF IFS 9 km, GFS 0,13°, ARPEGE Europe 0,1°, ICON-EU 7 km et ICON-2I 2,2 km.
 
-ICON mondial reste le modèle principal, à la racine de l'index et dans `layers`, comme avant (prepare.py, familles/). Les
-modèles de ce module ont chacun leur calcul, leurs heures, leur grille et leur entrée d'index, sous `models.<clé>` (voir
+ICON mondial reste le modèle principal, à la racine de l'index et dans `layers`, comme avant (prepare.py, familles/).
+Chaque modèle de ce module a son propre passage, son calcul, ses heures, sa grille et son manifeste (`<clé>/manifeste.json`),
+servi par son Worker ; l'index ne porte qu'une entrée fixe par modèle (`index_entry`), qui dit où lire ce manifeste (voir
 la note de format couloirs/format-tuiles-a4.md et le README, "Les modèles fins"). Leurs tuiles sont codées par les
-fonctions des familles d'ICON (vent.wind_channels, air.air_channels...) : mêmes canaux, mêmes codages, mêmes clés
-d'index ; seuls changent le dossier (`<clé>/t/...`), les niveaux et la zone.
+fonctions des familles d'ICON (vent.wind_channels, air.air_channels...) : mêmes canaux, mêmes codages, mêmes clés ;
+seuls changent le dossier (`<clé>/t/...`), les niveaux et la zone.
 
-Relevé du 2 décembre 2026 (data_spatial d'Open-Meteo, latest.json et static/meta.json de chaque jeu) :
+Relevé du 2 décembre 2026 (data_spatial d'Open-Meteo : latest.json, meta.json de chaque calcul, static/meta.json) :
 
-| Clé      | Jeu d'Open-Meteo             | Grille                         | Domaine                 | Calculs, horizon      |
-|----------|------------------------------|--------------------------------|-------------------------|-----------------------|
-| `ifs`    | `ecmwf_ifs`                  | Gauss réduite O1280, ~9 km     | monde                   | 4 par jour, 144 à 360 h |
-| `gfs`    | `ncep_gfs013` (+ `ncep_gfs025`) | Gauss T1534, 0,117°         | monde                   | 4 par jour, 384 h     |
-| `arpege` | `meteofrance_arpege_europe`  | régulière 0,1°                 | 20 à 72 N, 32 O à 42 E  | 4 par jour, 102 h     |
-| `iconeu` | `dwd_icon_eu_native`         | native ICON, ~6,5 km           | Europe, 25 à 71 N       | 4 principaux par jour, 120 h |
-| `icon2i` | `italia_meteo_arpae_icon_2i` | régulière 0,02° x 0,025°       | 33,7 à 48,9 N, 3 à 22 E | 2 par jour, 72 h      |
+| Clé      | Jeu d'Open-Meteo                | Grille                     | Domaine                 | Calculs, horizon            | Parution  |
+|----------|---------------------------------|----------------------------|-------------------------|-----------------------------|-----------|
+| `ifs`    | `ecmwf_ifs`                     | Gauss réduite O1280, ~9 km | monde                   | 0 et 12 h : 360 h ; 6 et 18 h : 144 h | 5,9 à 6,4 h |
+| `gfs`    | `ncep_gfs013` (+ `ncep_gfs025`) | Gauss T1534, 0,117°        | monde                   | 4 par jour, 384 h           | 5,2 à 7,8 h |
+| `arpege` | `meteofrance_arpege_europe`     | régulière 0,1°             | 20 à 72 N, 32 O à 42 E  | 4 par jour, 102 h           | 3,6 à 4,4 h |
+| `iconeu` | `dwd_icon_eu_native`            | native ICON, ~6,5 km       | Europe, 25 à 71,5 N     | 4 principaux par jour, 120 h | 3,2 à 5,6 h |
+| `icon2i` | `italia_meteo_arpae_icon_2i`    | régulière 0,02° x 0,025°   | 33,7 à 48,9 N, 3 à 22 E | 2 par jour, 72 h            | 2,0 h     |
+
+(La parution : l'écart entre l'heure du calcul et `last_modified_time` de son meta.json, sur 8 calculs.)
 
 `dwd_icon_eu` (grille régulière) est figé au calcul du 30 novembre 2026 12 h, comme `dwd_icon` : ICON-EU se lit sur sa
 grille native. Les calculs intermédiaires d'ICON-EU (3, 9, 15 et 21 h) ne vont qu'à 30 h : on prend le dernier calcul
-principal (0, 6, 12 ou 18 h).
+principal (0, 6, 12 ou 18 h). Ceux de 6 et 18 h d'ECMWF s'arrêtent à 144 h : la fin de la semaine vient du calcul d'avant,
+comme pour ICON mondial (source_icon.older_times).
 
 Grandeurs absentes, et comment elles sont faites (relevé des `variables` de chaque latest.json) :
 
@@ -31,16 +35,25 @@ Grandeurs absentes, et comment elles sont faites (relevé des `variables` de cha
 import dataclasses
 import datetime as dt
 import re
-import urllib.request
 
 import grilles
+import source_icon
 
-# Les niveaux de tuiles, communs à tout l'index : un identifiant désigne toujours la même maille. 0 à 2 sont ceux du
-# vent d'ICON mondial, 3 celui de la mer, du feu et des vagues (le douzième de degré).
+# Les niveaux de tuiles, communs à tout l'index : un identifiant désigne toujours la même maille, mais il n'est qu'une
+# étiquette (la maille se lit dans le champ `step` de chaque niveau). 0 à 2 sont ceux du vent d'ICON mondial, 3 celui de
+# la mer, du feu et des vagues (le douzième de degré).
 LEVELS = {0: 1.0, 1: 0.5, 2: 0.25, 3: 1.0 / 12.0, 4: 0.125, 5: 1.0 / 16.0, 6: 1.0 / 48.0}
 CELLS = 180
-HOURLY_HOURS = 48  # heure par heure jusque-là, puis toutes les trois heures, comme ICON mondial
-LAST_HOUR = 180
+LAST_HOUR = source_icon.LAST_HOUR  # sept jours et demi, comme ICON mondial
+MANIFEST = "manifeste.json"  # dans le dossier de chaque modèle (`<clé>/manifeste.json`), servi par son Worker
+# Garde des fichiers d'un Worker (publier.MARGE_FICHIERS, 15 000 sous les 20 000 permis), moins _headers et empreinte.json.
+WORKER_FILES = 15000 - 2
+
+
+def hourly_hours():
+    """Heure par heure jusque-là, puis toutes les trois heures : le pas d'ICON mondial (source_icon), lu à chaque appel
+    pour qu'un changement là-bas (48 h, puis 78 h) vaille ici aussi."""
+    return source_icon.HOURLY_HOURS
 
 
 def span(level):
@@ -48,20 +61,38 @@ def span(level):
 
 
 @dataclasses.dataclass(frozen=True)
+class Worker:
+    """Un Worker d'une famille d'un modèle : son suffixe (`mawsim-<clé>-<famille>` suivi de `-<suffixe>` s'il en a un),
+    ses niveaux, et pour un niveau découpé, ses lignes de tuiles (première, dernière, comprises)."""
+    suffix: str
+    levels: tuple
+    rows: tuple = None
+
+
+@dataclasses.dataclass(frozen=True)
 class Modele:
-    key: str  # clé dans index["models"] et dossier des tuiles
+    key: str  # clé de l'entrée dans index["models"], dossier des tuiles et nom des Workers
     dataset: str  # jeu de données d'Open-Meteo
     name: str  # nom montré
     km: float  # finesse annoncée
     source: grilles.Source
     levels: tuple  # identifiants des niveaux écrits, du plus large au plus fin
+    every: int  # heures entre deux calculs pris (ICON-EU : ses calculs principaux)
+    delay: int  # heures, arrondies au-dessus, entre un calcul et sa parution complète chez Open-Meteo (relevé)
+    variables: tuple  # grandeurs que le jeu doit publier : une qui manque arrête le modèle (échec net)
+    crs: tuple  # ("bbox", (sud, ouest, nord, est)) ou ("nom", texte) : ce que doit dire le crs_wkt du jeu
     zone: tuple = None  # (sud, nord, ouest, est) du domaine ; None : le monde
     fine_zone: tuple = None  # pour un modèle mondial : où écrire le niveau le plus fin ; None : partout
     families: tuple = ("vent", "air", "ciel", "nuages", "precipitations", "soleil")
-    complement: tuple = ()  # (jeu, grille, grandeurs) : grandeurs prises à un autre jeu du même calcul
-    main_runs: tuple = ()  # heures des calculs à prendre (vide : tous)
+    complement: tuple = ()  # (jeu, grille, grandeurs, crs) : grandeurs prises à un autre jeu du même calcul
+    sky_needs_complement: bool = False  # la pression vient du complément : sans lui, pas de famille du ciel
+    main_runs: tuple = ()  # heures des calculs à prendre (vide : toutes les `every` heures depuis 0 h)
+    complete_from_previous: bool = False  # les calculs courts (6 et 18 h d'ECMWF) finissent la semaine avec le précédent
+    workers: tuple = None  # Workers de chaque famille ; None : un seul, tous les niveaux
+    margin: float = 0.0  # degrés, près du bord du domaine, où l'app prend plutôt un autre modèle (note de format)
     attribution: str = ""
-    native_zone: bool = False  # zone valide déduite des centres (grille native d'un domaine qui n'est pas un rectangle)
+    native_zone: bool = False  # zone fixe vérifiée à chaque passage contre les centres (grille native, domaine non
+    # rectangulaire)
 
     @property
     def step(self):
@@ -70,6 +101,10 @@ class Modele:
     @property
     def coarse(self):
         return self.levels[0]
+
+    @property
+    def runs(self):
+        return self.main_runs or tuple(range(0, 24, self.every))
 
     def window(self):
         """La fenêtre de la grille fine : la Terre pour un modèle mondial, sinon les tuiles du niveau le plus large qui
@@ -83,40 +118,80 @@ class Modele:
             return 0, int(round(180.0 / span(level))) - 1, 0, int(round(360.0 / span(level))) - 1
         return grilles.tiles_for(span(level), area)
 
+    def worker_plan(self):
+        return self.workers or (Worker("", self.levels),)
+
+    def worker_tiles(self, worker):
+        """Les tuiles d'une heure dans un Worker d'une famille."""
+        count = 0
+        for level in worker.levels:
+            first_row, last_row, first_col, last_col = self.tiles(level)
+            if worker.rows:
+                first_row, last_row = max(first_row, worker.rows[0]), min(last_row, worker.rows[1])
+            count += (last_row - first_row + 1) * (last_col - first_col + 1)
+        return count
+
 
 GFS025 = grilles.Source("reguliere", (721, 1440), -90.0, 90.0, -180.0, 179.75)
+WIND = ("wind_u_component_10m", "wind_v_component_10m")
+COMMON = ("temperature_2m", "cloud_cover", "precipitation", "snowfall_water_equivalent", "cloud_cover_low",
+          "cloud_cover_mid", "cloud_cover_high")
 
 MODELS = {
     "ifs": Modele(
         "ifs", "ecmwf_ifs", "ECMWF IFS 9 km", 9.0,
         grilles.Source("octaedrique", (1, 6599680), octahedral=1280),
-        levels=(0, 1, 2, 3),
+        levels=(0, 1, 2, 3), every=6, delay=7,
+        variables=WIND + COMMON + ("wind_gusts_10m", "pressure_msl", "direct_radiation", "shortwave_radiation"),
+        crs=("nom", "Reduced Gaussian Grid O1280"),
         # Le niveau fin (1/12°, tuiles de 15°) sur la Terre habitée hors du Pacifique nord et des pôles : 168 tuiles par
-        # heure, 87 heures, 14 616 fichiers, sous la garde de 15 000 d'un Worker (voir le README).
+        # heure, lignes 3 à 10. À 78 h de pas horaire, 107 heures : 17 976 fichiers, découpés en deux Workers.
         fine_zone=(-45.0, 75.0, -135.0, 180.0),
-        attribution="Open-Meteo (CC BY 4.0), modèle IFS d'ECMWF (CC BY 4.0)"),
+        workers=(Worker("", (0, 1, 2)), Worker("fin1", (3,), (3, 6)), Worker("fin2", (3,), (7, 10))),
+        complete_from_previous=True,
+        attribution="Open-Meteo (CC BY 4.0), modèle IFS d'ECMWF (CC BY 4.0), modifié (regrillé)"),
     "gfs": Modele(
         "gfs", "ncep_gfs013", "GFS 0,13°", 13.0,
         grilles.Source("gaussienne", (1536, 3072), west=-180.0),
-        levels=(0, 1, 2, 4),
-        complement=("ncep_gfs025", GFS025, ("wind_gusts_10m", "pressure_msl")),
-        attribution="Open-Meteo (CC BY 4.0), modèle GFS de la NOAA"),
+        levels=(0, 1, 2, 4), every=6, delay=8,
+        variables=WIND + COMMON + ("shortwave_radiation", "diffuse_radiation"),
+        crs=("bbox", (-89.912125, -180.0, 89.912125, 179.88281)),
+        complement=("ncep_gfs025", GFS025, ("wind_gusts_10m", "pressure_msl"), ("bbox", (-90.0, -180.0, 90.0, 179.75))),
+        sky_needs_complement=True,
+        workers=(Worker("", (0, 1, 2)), Worker("fin", (4,))),
+        attribution="Open-Meteo (CC BY 4.0), modèle GFS de la NOAA (domaine public), modifié (regrillé)"),
     "arpege": Modele(
         "arpege", "meteofrance_arpege_europe", "ARPEGE Europe 0,1°", 11.0,
         grilles.Source("reguliere", (521, 741), 20.0, 72.0, -32.0, 42.0),
-        levels=(2, 3), zone=(20.0, 72.0, -32.0, 42.0),
+        levels=(2, 3), every=6, delay=5,
+        variables=WIND + COMMON + ("wind_gusts_10m", "pressure_msl"),
+        crs=("bbox", (20.0, -32.0, 72.0, 42.0)),
+        zone=(20.0, 72.0, -32.0, 42.0),
         families=("vent", "air", "ciel", "nuages", "precipitations"),
-        attribution="Open-Meteo (CC BY 4.0), modèle ARPEGE de Météo-France (Licence Ouverte)"),
+        attribution="Open-Meteo (CC BY 4.0), modèle ARPEGE de Météo-France (Licence Ouverte 2.0), modifié (regrillé)"),
     "iconeu": Modele(
         "iconeu", "dwd_icon_eu_native", "ICON-EU 7 km", 7.0,
         grilles.Source("icosaedrique", (1, 768608)),
-        levels=(2, 4, 5), zone=(24.8, 71.7, -25.5, 64.0), main_runs=(0, 6, 12, 18), native_zone=True,
-        attribution="Open-Meteo (CC BY 4.0), modèle ICON-EU du DWD"),
+        levels=(2, 4, 5), every=6, delay=6,
+        variables=WIND + COMMON + ("wind_gusts_10m", "pressure_msl", "rain", "showers", "direct_radiation",
+                                   "diffuse_radiation"),
+        crs=("nom", "ICON Native Grid"),
+        # La zone fixe : le plus grand rectangle couvert par les centres d'ICON-EU (grilles.inner_zone, calculé le 2
+        # décembre 2026), vérifiée à chaque passage.
+        zone=(25.0, 71.5, -25.125, 63.625), main_runs=(0, 6, 12, 18), native_zone=True,
+        attribution="Open-Meteo (CC BY 4.0), modèle ICON-EU du DWD (CC BY 4.0), modifié (regrillé)"),
     "icon2i": Modele(
         "icon2i", "italia_meteo_arpae_icon_2i", "ICON-2I 2,2 km", 2.2,
         grilles.Source("reguliere", (761, 761), 33.7, 48.9, 3.0, 22.0),
-        levels=(5, 6), zone=(33.7, 48.9, 3.0, 22.0),
-        attribution="Open-Meteo (CC BY 4.0), modèle ICON-2I d'ItaliaMeteo-ARPAE (CC BY 4.0)"),
+        levels=(5, 6), every=12, delay=3,
+        variables=COMMON + ("wind_speed_10m", "wind_direction_10m", "wind_gusts_10m", "pressure_msl", "rain", "showers",
+                            "direct_radiation", "shortwave_radiation"),
+        crs=("bbox", (33.7, 3.0, 48.9, 22.0)),
+        zone=(33.7, 48.9, 3.0, 22.0),
+        # La bande du bord où un modèle à domaine limité est rappelé vers le modèle qui le pilote (inférée des réglages
+        # habituels d'ICON-LAM, pas mesurée) : Gabès, Djerba et Tozeur y sont (note de format).
+        margin=0.3,
+        attribution="Open-Meteo (CC BY 4.0), modèle ICON-2I d'ItaliaMeteo-ARPAE (CC BY 4.0), modifié (regrillé)"),
 }
 
 
@@ -131,14 +206,22 @@ def choose(names):
     return [MODELS[n] for n in MODELS if n in wanted]
 
 
+def lead(run, valid):
+    return round((valid - run).total_seconds() / 3600)
+
+
 def wanted_times(run, valid_times):
-    """Heure par heure sur 48 h, puis toutes les trois heures jusqu'à sept jours et demi, parmi les heures du calcul."""
-    kept = []
-    for valid in valid_times:
-        hours = round((valid - run).total_seconds() / 3600)
-        if 0 <= hours <= LAST_HOUR and (hours <= HOURLY_HOURS or hours % 3 == 0):
-            kept.append(valid)
-    return kept
+    """Heure par heure sur hourly_hours(), puis toutes les trois heures jusqu'à sept jours et demi, parmi les heures du
+    calcul (un calcul au pas de six heures au-delà de 144 h, ECMWF, n'en donne que celles qu'il a)."""
+    hourly = hourly_hours()
+    return [valid for valid in valid_times if 0 <= lead(run, valid) <= LAST_HOUR
+            and (lead(run, valid) <= hourly or lead(run, valid) % 3 == 0)]
+
+
+def older_times(previous, previous_times, last):
+    """Les heures que le calcul d'avant ([previous], ses heures [previous_times]) ajoute après [last], la dernière du
+    calcul court, choisies comme les siennes (wanted_times) : chacune garde ses propres pas."""
+    return [valid for valid in wanted_times(previous, previous_times) if valid > last]
 
 
 def steps(valid_times):
@@ -148,15 +231,55 @@ def steps(valid_times):
     return {b: round((b - a).total_seconds() / 3600) for a, b in zip(ordered, ordered[1:])}
 
 
-LISTING = "https://openmeteo.s3.us-west-2.amazonaws.com/?list-type=2&prefix=data_spatial/{dataset}/{run:%Y/%m/%d/%H%M}Z/"
+def align(model, moment):
+    """Le dernier calcul pris par le modèle à [moment] ou avant (ICON-EU : le dernier principal)."""
+    moment = moment.replace(minute=0, second=0, microsecond=0)
+    back = min((moment.hour - hour) % 24 for hour in model.runs)
+    return moment - dt.timedelta(hours=back)
 
 
-def listed_times(dataset, run, fetch=None):
-    """Les heures d'un calcul, d'après la liste des fichiers du serveur (pour un calcul que latest.json ne décrit plus)."""
-    def default(url):
-        with urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "mawsim-atelier"}), timeout=60) as r:
-            return r.read().decode("utf-8")
+def stale_after(model):
+    """Âge au-delà duquel un calcul est figé : deux cycles plus le délai de parution."""
+    return dt.timedelta(hours=2 * model.every + model.delay)
 
-    text = (fetch or default)(LISTING.format(dataset=dataset, run=run))
-    found = re.findall(r"/(\d{4}-\d{2}-\d{2}T\d{4})\.om</Key>", text)
-    return sorted(dt.datetime.strptime(t, "%Y-%m-%dT%H%M").replace(tzinfo=dt.timezone.utc) for t in found)
+
+META = "{source}/{dataset}/{run:%Y/%m/%d/%H%M}Z/meta.json"
+
+
+def meta_url(source, dataset, run):
+    """Le meta.json d'un calcul (même forme que latest.json) : ses heures, ses grandeurs et s'il est complet."""
+    return META.format(source=source, dataset=dataset, run=run)
+
+
+BBOX = re.compile(r"BBOX\[\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*,\s*([-\d.]+)\s*\]")
+
+
+def check_crs(expected, wkt, label):
+    """Rend la raison si le crs_wkt d'un jeu ne dit plus ce que le catalogue attend (domaine ou grille changés chez
+    Open-Meteo), sinon None. Un crs_wkt absent ne bloque pas (les anciens meta.json n'en ont pas toujours)."""
+    if not wkt:
+        return None
+    kind, value = expected
+    if kind == "nom":
+        return None if value in wkt else f"{label} : la grille n'est plus \"{value}\" ({wkt[:80]}...)"
+    found = BBOX.search(wkt)
+    if not found:
+        return f"{label} : le crs_wkt n'a plus de BBOX"
+    bbox = tuple(float(x) for x in found.groups())
+    if any(abs(a - b) > 1e-3 for a, b in zip(bbox, value)):
+        return f"{label} : domaine {bbox}, le catalogue attend {value}"
+    return None
+
+
+def index_entry(key):
+    """L'entrée fixe d'un modèle dans index["models"] : de quoi trouver son manifeste. Elle ne change qu'avec le
+    catalogue ; `base` (l'adresse du Worker `mawsim-<clé>-index`) est ajoutée à la publication."""
+    model = MODELS[key]
+    zone = None if model.zone is None else {"south": model.zone[0], "north": model.zone[1], "west": model.zone[2],
+                                            "east": model.zone[3]}
+    return {"kind": "model", "name": model.name, "dataset": model.dataset, "km": model.km, "zone": zone,
+            "margin": model.margin, "latest": MANIFEST, "source": model.attribution}
+
+
+def index_entries(keys=None):
+    return {key: index_entry(key) for key in (keys or MODELS)}
