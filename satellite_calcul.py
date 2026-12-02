@@ -72,7 +72,8 @@ def level_grid(identifier):
 
 # Les grilles de calcul (voir en tête) et la grille de lecture du disque : 0,02° (contrat, 6.3), un point de plus de chaque
 # côté pour la moyenne des bords. SATELLITE_PAS_DISQUE=0.04 lit le disque directement aux points du niveau 1 (sans moyenne :
-# le serveur interpole, ce que le contrat n'admet qu'après vérification ; voir le rapport A7) et divise sa lecture par quatre.
+# le serveur interpole, ce que le contrat n'admet qu'après vérification ; voir le rapport A7). Quatre fois moins de points,
+# mais 13 à 28 s gagnées seulement sur 250 de lecture (mesuré le 2 décembre 2026) : le serveur paie l'aire lue.
 G4 = level_grid(4)
 G3 = level_grid(3)
 G1 = level_grid(1)
