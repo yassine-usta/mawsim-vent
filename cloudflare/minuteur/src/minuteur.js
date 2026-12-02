@@ -13,13 +13,24 @@
 // Chaque passage qu'il lance porte dans son titre la clé du calcul ("icon 2026-11-22T06:00Z") : c'est ce qui permet de
 // compter les essais sans rien stocker.
 //
+// Il lance aussi stations.yml (les relevés SYNOP du DWD), par ses propres décisions, séparées de celles de vent.yml : la
+// planification de GitHub n'a jamais lancé ce workflow depuis son envoi, et les relevés vieillissaient. Il le lance dans les
+// fenêtres où le DWD a publié (de :20 à :34 et de :50 à :04, en UTC), seulement si aucun passage n'est en attente ou en cours et
+// qu'aucun n'a commencé depuis ECART_STATIONS_MINUTES, quel que soit son déclencheur (la planification de GitHub, gardée en
+// secours, comprise) : les deux voies ne se doublent pas. Une erreur de l'un des deux ne retient pas l'autre.
+//
 // Secrets du Worker (rangés par l'utilisateur, jamais dans le dépôt) : GITHUB_TOKEN (jeton limité au dépôt de
 // l'atelier, droit Actions en lecture et écriture) et DEPOT ("propriétaire/nom" du dépôt).
-// Variables (wrangler.toml) : SOURCE, MODELE (celui de vent.yml), MODELE_CAMS, GITHUB_API, BRANCHE, WORKFLOW.
+// Variables (wrangler.toml) : SOURCE, MODELE (celui de vent.yml), MODELE_CAMS, GITHUB_API, BRANCHE, WORKFLOW, WORKFLOW_STATIONS
+// (absente : les stations ne sont pas lancées).
 
 export const MAX_ESSAIS = 2;
 export const FENETRE_HEURES = 12;
 export const ATTENTE_MINUTES = 30;
+export const ECART_STATIONS_MINUTES = 25;
+// Fenêtres des relevés, en minutes de l'heure UTC, bornes comprises : de :20 à :34 et de :50 à :04 (le DWD publie l'heure H de 2
+// à 40 minutes après H ; le cron de cinq minutes tombe sur :20, :25, :30 et :50, :55, :00).
+export const FENETRES_STATIONS = [[20, 34], [50, 4]];
 const EN_COURS = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
 
 /** "2026-11-22T06:00:00Z" ou "2026-11-22T06:00Z" -> "2026-11-22T06:00Z" (la forme de l'index). */
@@ -77,6 +88,28 @@ export function decider({ icon, cams, index, passages, maintenant }) {
   return { action: "lancer", raison: cible.raison, cle: cible.cle, forcer: cible.forcer };
 }
 
+/** Vrai si [maintenant] est dans une des fenêtres des stations (la deuxième passe minuit d'heure : de :50 à :04). */
+export function dansFenetreStations(maintenant) {
+  const minute = maintenant.getUTCMinutes();
+  return FENETRES_STATIONS.some(([debut, fin]) => (debut <= fin ? minute >= debut && minute <= fin : minute >= debut || minute <= fin));
+}
+
+/**
+ * Ce qu'il faut faire pour stations.yml, sans réseau. Rend {action: "rien" | "attendre" | "lancer", raison}.
+ * passages : les derniers passages de stations.yml, quel que soit leur déclencheur (ou null s'ils sont illisibles : on ne lance pas
+ * un passage dont on ne sait pas s'il doublerait un autre).
+ */
+export function deciderStations({ passages, maintenant }) {
+  if (!dansFenetreStations(maintenant)) return { action: "rien", raison: "hors fenêtre (:20 à :34, :50 à :04)" };
+  if (!Array.isArray(passages)) return { action: "rien", raison: "passages illisibles : pas de lancement" };
+  const enCours = passages.find((p) => EN_COURS.has(p.status));
+  if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };
+  const limite = maintenant.getTime() - ECART_STATIONS_MINUTES * 60e3;
+  const recent = passages.find((p) => Date.parse(p.created_at) > limite);
+  if (recent) return { action: "attendre", raison: `un passage a commencé il y a moins de ${ECART_STATIONS_MINUTES} min` };
+  return { action: "lancer", raison: "fenêtre ouverte, aucun passage récent" };
+}
+
 async function lireJson(reponse, quoi) {
   if (!reponse.ok) throw new Error(`${quoi} : ${reponse.status}`);
   return reponse.json();
@@ -100,9 +133,16 @@ function enTetesGithub(env) {
   };
 }
 
-/** Un tour du minuteur : lit, décide, lance au besoin. Rend la décision (pour les journaux et les essais). */
-export async function tour(env, maintenant = new Date()) {
-  if (!env.GITHUB_TOKEN || !env.DEPOT) throw new Error("secrets GITHUB_TOKEN et DEPOT absents");
+async function lancer(env, fichier, entrees) {
+  const reponse = await fetch(`${env.GITHUB_API}/repos/${env.DEPOT}/actions/workflows/${fichier}/dispatches`, {
+    method: "POST",
+    headers: { ...enTetesGithub(env), "Content-Type": "application/json" },
+    body: JSON.stringify(entrees ? { ref: env.BRANCHE, inputs: entrees } : { ref: env.BRANCHE }),
+  });
+  if (!reponse.ok) throw new Error(`lancement de ${fichier} refusé par GitHub : ${reponse.status} ${await reponse.text()}`);
+}
+
+async function tourVent(env, maintenant) {
   const workflow = `${env.GITHUB_API}/repos/${env.DEPOT}/actions/workflows/${env.WORKFLOW}`;
   const [icon, cams, index, liste] = await Promise.all([
     lireOuNull(fetch(`${env.SOURCE}/${env.MODELE}/latest.json`), "latest.json d'ICON"),
@@ -115,12 +155,41 @@ export async function tour(env, maintenant = new Date()) {
   console.log(`${decision.action} : ${decision.raison}`);
   if (decision.action !== "lancer") return decision;
 
-  const reponse = await fetch(`${workflow}/dispatches`, {
-    method: "POST",
-    headers: { ...enTetesGithub(env), "Content-Type": "application/json" },
-    body: JSON.stringify({ ref: env.BRANCHE, inputs: { forcer: String(decision.forcer), calcul: decision.cle } }),
-  });
-  if (!reponse.ok) throw new Error(`lancement refusé par GitHub : ${reponse.status} ${await reponse.text()}`);
-  console.log(`vent.yml lancé (${decision.cle}, forcer : ${decision.forcer})`);
+  await lancer(env, env.WORKFLOW, { forcer: String(decision.forcer), calcul: decision.cle });
+  console.log(`${env.WORKFLOW} lancé (${decision.cle}, forcer : ${decision.forcer})`);
   return decision;
+}
+
+async function tourStations(env, maintenant) {
+  // Hors fenêtre, aucune requête : le cron de cinq minutes tombe huit fois sur douze hors des fenêtres.
+  if (!dansFenetreStations(maintenant)) {
+    const decision = deciderStations({ passages: [], maintenant });
+    console.log(`stations : ${decision.action} : ${decision.raison}`);
+    return decision;
+  }
+  const liste = await fetch(`${env.GITHUB_API}/repos/${env.DEPOT}/actions/workflows/${env.WORKFLOW_STATIONS}/runs?per_page=10`, { headers: enTetesGithub(env) })
+    .then((r) => lireJson(r, "liste des passages de stations"));
+  const decision = deciderStations({ passages: liste.workflow_runs || [], maintenant });
+  console.log(`stations : ${decision.action} : ${decision.raison}`);
+  if (decision.action !== "lancer") return decision;
+
+  await lancer(env, env.WORKFLOW_STATIONS, null);
+  console.log(`${env.WORKFLOW_STATIONS} lancé`);
+  return decision;
+}
+
+/**
+ * Un tour du minuteur : lit, décide, lance au besoin, pour vent.yml puis pour stations.yml (si WORKFLOW_STATIONS est donnée), chacun
+ * de son côté : l'erreur de l'un ne retient pas l'autre, et le tour la relance à la fin pour qu'elle reste visible dans les journaux.
+ * Rend la décision de vent.yml, avec celle des stations sous "stations".
+ */
+export async function tour(env, maintenant = new Date()) {
+  if (!env.GITHUB_TOKEN || !env.DEPOT) throw new Error("secrets GITHUB_TOKEN et DEPOT absents");
+  const [vent, stations] = await Promise.allSettled([tourVent(env, maintenant), env.WORKFLOW_STATIONS ? tourStations(env, maintenant) : Promise.resolve(null)]);
+  if (vent.status === "rejected") {
+    if (stations.status === "rejected") console.log(`stations : erreur aussi (${stations.reason.message})`);
+    throw vent.reason;
+  }
+  if (stations.status === "rejected") throw stations.reason;
+  return { ...vent.value, stations: stations.value };
 }

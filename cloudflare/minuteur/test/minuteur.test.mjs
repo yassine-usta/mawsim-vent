@@ -179,3 +179,170 @@ test("des passages sans titre ou mal datés ne comptent pas comme essais et ne f
   const d = decider({ icon: icon("2026-11-22T06:00:00Z"), cams: CAMS, index: index("2026-11-22T00:00Z"), passages, maintenant: MAINTENANT });
   assert.equal(d.action, "lancer");
 });
+
+// --- stations.yml : lancé aussi par le minuteur, par ses propres décisions -------------------------------------------------------------
+
+import { ECART_STATIONS_MINUTES, FENETRES_STATIONS, dansFenetreStations, deciderStations } from "../src/minuteur.js";
+
+const A = (minute, heureUtc = 10) => new Date(Date.UTC(2026, 11, 2, heureUtc, minute));
+const passageStations = (minutes, maintenant, status = "completed", event = "schedule") => ({
+  status, conclusion: status === "completed" ? "success" : null, event, display_title: "Stations",
+  created_at: new Date(maintenant.getTime() - minutes * 60e3).toISOString(),
+});
+
+test("les fenêtres des stations : de :20 à :34 et de :50 à :04, bornes comprises", () => {
+  assert.deepEqual(FENETRES_STATIONS, [[20, 34], [50, 4]]);
+  const dedans = [20, 25, 30, 34, 50, 55, 0, 4];
+  const dehors = [5, 10, 15, 19, 35, 40, 45, 49];
+  for (const m of dedans) assert.equal(dansFenetreStations(A(m)), true, `:${m}`);
+  for (const m of dehors) assert.equal(dansFenetreStations(A(m)), false, `:${m}`);
+});
+
+test("hors fenêtre, rien n'est lancé, même sans aucun passage", () => {
+  const d = deciderStations({ passages: [], maintenant: A(40) });
+  assert.equal(d.action, "rien");
+  assert.match(d.raison, /hors fenêtre/);
+});
+
+test("dans la fenêtre et sans passage, stations.yml est lancé", () => {
+  assert.equal(deciderStations({ passages: [], maintenant: A(25) }).action, "lancer");
+  assert.equal(deciderStations({ passages: [], maintenant: A(55) }).action, "lancer");
+  assert.equal(deciderStations({ passages: [], maintenant: A(0, 11) }).action, "lancer");
+});
+
+for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
+  test(`un passage de stations ${status} n'est jamais doublé, même vieux`, () => {
+    const maintenant = A(25);
+    const d = deciderStations({ passages: [passageStations(120, maintenant, status)], maintenant });
+    assert.equal(d.action, "attendre");
+  });
+}
+
+test(`un passage commencé il y a moins de ${ECART_STATIONS_MINUTES} minutes fait attendre, quel que soit son déclencheur`, () => {
+  const maintenant = A(30);
+  for (const event of ["schedule", "workflow_dispatch", "push"]) {
+    const d = deciderStations({ passages: [passageStations(ECART_STATIONS_MINUTES - 1, maintenant, "completed", event)], maintenant });
+    assert.equal(d.action, "attendre", event);
+  }
+});
+
+test(`un passage commencé il y a ${ECART_STATIONS_MINUTES} minutes ou plus ne retient plus`, () => {
+  const maintenant = A(25);
+  assert.equal(deciderStations({ passages: [passageStations(ECART_STATIONS_MINUTES + 1, maintenant)], maintenant }).action, "lancer");
+  assert.equal(deciderStations({ passages: [passageStations(ECART_STATIONS_MINUTES, maintenant)], maintenant }).action, "lancer");
+});
+
+test("la planification de GitHub qui a tourné à :22 retient le minuteur de :25 : pas de doublon", () => {
+  const maintenant = A(25);
+  const planifie = passageStations(3, maintenant, "in_progress", "schedule");
+  assert.equal(deciderStations({ passages: [planifie], maintenant }).action, "attendre");
+});
+
+test("des passages illisibles ou sans date : jamais de lancement à l'aveugle, jamais de plantage", () => {
+  assert.equal(deciderStations({ passages: null, maintenant: A(25) }).action, "rien");
+  assert.equal(deciderStations({ passages: undefined, maintenant: A(25) }).action, "rien");
+  assert.equal(deciderStations({ passages: [{ status: "completed", created_at: "pas une date" }, { status: "completed" }], maintenant: A(25) }).action, "lancer");
+});
+
+// Un tour entier, vent.yml et stations.yml, avec de faux serveurs.
+function fauxServeursDeux({ ventPrets = true, passagesVent = [], passagesStations = [], statutVent = 204, statutStations = 204, ventListe = 200, stationsListe = 200, avecStations = true }) {
+  const appels = [];
+  const repondre = (corps, status = 200) => new Response(JSON.stringify(corps), { status, headers: { "Content-Type": "application/json" } });
+  const index = { run: ventPrets ? "2026-11-22T06:00Z" : "2026-11-22T00:00Z", layers: { dust: { run: "2026-11-22T00:00Z" }, uv: { run: "2026-11-22T00:00Z" } } };
+  globalThis.fetch = async (url, options = {}) => {
+    url = String(url);
+    appels.push({ url, options });
+    if (url.endsWith("/modele_essai/latest.json")) return repondre(icon("2026-11-22T06:00:00Z"));
+    if (url.endsWith("/cams_essai/latest.json")) return repondre(CAMS);
+    if (url.includes("/stations.yml/runs?")) return stationsListe !== 200 ? new Response("refus", { status: stationsListe }) : repondre({ workflow_runs: passagesStations });
+    if (url.includes("/vent.yml/runs?")) return ventListe !== 200 ? new Response("refus", { status: ventListe }) : repondre({ workflow_runs: passagesVent });
+    if (url.endsWith("/vent.yml/dispatches")) return new Response(null, { status: statutVent });
+    if (url.endsWith("/stations.yml/dispatches")) return new Response(null, { status: statutStations });
+    throw new Error(`adresse inattendue : ${url}`);
+  };
+  const env = {
+    SOURCE: "https://source.test/data_spatial", MODELE: "modele_essai", MODELE_CAMS: "cams_essai", GITHUB_API: "https://github.test", BRANCHE: "main", WORKFLOW: "vent.yml",
+    GITHUB_TOKEN: "jeton-de-test", DEPOT: "proprietaire/depot", INDEX: { fetch: async () => repondre(index) },
+  };
+  if (avecStations) env.WORKFLOW_STATIONS = "stations.yml";
+  const lances = () => appels.filter((a) => a.url.endsWith("/dispatches")).map((a) => a.url.split("/workflows/")[1]);
+  return { appels, env, lances };
+}
+
+test("dans la fenêtre, un tour lance stations.yml avec la branche et le jeton, sans entrée", async () => {
+  const { appels, env, lances } = fauxServeursDeux({});
+  const d = await tour(env, A(25));
+  assert.equal(d.action, "rien"); // vent.yml est à jour
+  assert.equal(d.stations.action, "lancer");
+  assert.deepEqual(lances(), ["stations.yml/dispatches"]);
+  const lancement = appels.find((a) => a.url.endsWith("/stations.yml/dispatches"));
+  assert.equal(lancement.url, "https://github.test/repos/proprietaire/depot/actions/workflows/stations.yml/dispatches");
+  assert.equal(lancement.options.headers.Authorization, "Bearer jeton-de-test");
+  assert.deepEqual(JSON.parse(lancement.options.body), { ref: "main" });
+});
+
+test("hors fenêtre, aucune requête ne concerne stations.yml", async () => {
+  const { appels, env, lances } = fauxServeursDeux({});
+  const d = await tour(env, A(40));
+  assert.equal(d.stations.action, "rien");
+  assert.ok(!appels.some((a) => a.url.includes("stations.yml")));
+  assert.deepEqual(lances(), []);
+});
+
+test("vent.yml et stations.yml se lancent chacun pour soi dans le même tour", async () => {
+  const { env, lances } = fauxServeursDeux({ ventPrets: false });
+  const d = await tour(env, A(25));
+  assert.equal(d.action, "lancer");
+  assert.equal(d.stations.action, "lancer");
+  assert.deepEqual(lances().sort(), ["stations.yml/dispatches", "vent.yml/dispatches"]);
+});
+
+test("un passage de vent.yml en cours ne retient pas stations.yml, et inversement", async () => {
+  const maintenant = A(25);
+  let { env, lances } = fauxServeursDeux({ ventPrets: false, passagesVent: [{ ...passage("Vent", 3, "in_progress", null) }] });
+  assert.equal((await tour(env, maintenant)).action, "attendre");
+  assert.deepEqual(lances(), ["stations.yml/dispatches"]);
+  ({ env, lances } = fauxServeursDeux({ ventPrets: false, passagesStations: [passageStations(3, maintenant, "in_progress")] }));
+  assert.equal((await tour(env, maintenant)).action, "lancer");
+  assert.deepEqual(lances(), ["vent.yml/dispatches"]);
+});
+
+test("un passage de stations en cours ou récent (planification de GitHub comprise) : pas de lancement", async () => {
+  const maintenant = A(25);
+  for (const passagesStations of [[passageStations(3, maintenant, "in_progress", "schedule")], [passageStations(10, maintenant, "completed", "workflow_dispatch")]]) {
+    const { env, lances } = fauxServeursDeux({ passagesStations });
+    assert.equal((await tour(env, maintenant)).stations.action, "attendre");
+    assert.deepEqual(lances(), []);
+  }
+});
+
+test("la liste des passages de stations en erreur : vent.yml part quand même, aucun lancement de stations, l'erreur reste visible", async () => {
+  const { env, lances } = fauxServeursDeux({ ventPrets: false, stationsListe: 500 });
+  await assert.rejects(tour(env, A(25)), /liste des passages de stations : 500/);
+  assert.deepEqual(lances(), ["vent.yml/dispatches"]);
+});
+
+test("la liste des passages de vent en erreur : stations.yml part quand même, l'erreur de vent reste visible", async () => {
+  const { env, lances } = fauxServeursDeux({ ventListe: 403 });
+  await assert.rejects(tour(env, A(25)), /liste des passages : 403/);
+  assert.deepEqual(lances(), ["stations.yml/dispatches"]);
+});
+
+test("un lancement de stations refusé par GitHub est une erreur, et vent.yml est parti avant", async () => {
+  const { env, lances } = fauxServeursDeux({ ventPrets: false, statutStations: 403 });
+  await assert.rejects(tour(env, A(25)), /lancement de stations.yml refusé par GitHub : 403/);
+  assert.deepEqual(lances().sort(), ["stations.yml/dispatches", "vent.yml/dispatches"]);
+});
+
+test("un lancement de vent refusé ne retient pas stations.yml", async () => {
+  const { env, lances } = fauxServeursDeux({ ventPrets: false, statutVent: 403 });
+  await assert.rejects(tour(env, A(25)), /lancement de vent.yml refusé par GitHub : 403/);
+  assert.ok(lances().includes("stations.yml/dispatches"));
+});
+
+test("sans WORKFLOW_STATIONS, le minuteur ne touche pas aux stations", async () => {
+  const { appels, env } = fauxServeursDeux({ avecStations: false });
+  const d = await tour(env, A(25));
+  assert.equal(d.stations, null);
+  assert.ok(!appels.some((a) => a.url.includes("stations.yml")));
+});

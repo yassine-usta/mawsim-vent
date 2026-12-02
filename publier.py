@@ -23,8 +23,14 @@ Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par fami
     "fingerprint" (l'empreinte des tuiles de la famille), ne sont ajoutés qu'à l'index publié sur Cloudflare.
   - Les tuiles publiées sont celles de la préparation, octet pour octet (liens durs ou copies du dossier du site).
   - Une famille nouvelle a son Worker d'elle-même ("mawsim-<clé d'index>"). Garde : une famille de plus de
-    MARGE_FICHIERS fichiers (15 000, sous les 20 000 permis) arrête tout avant le premier envoi. Ce jour-là, on la
-    découpera par niveaux (README, "Publication").
+    MARGE_FICHIERS fichiers (15 000, sous les 20 000 permis) ou un fichier de plus de 25 Mio n'est pas envoyée, et elle
+    seule : le message du journal la nomme, l'index garde son entrée en ligne si elle en a une (sinon la retire), le reste
+    part, et le job finit en échec. Le vent, lui, arrête tout (sans lui, pas d'index). Ce jour-là, on la découpera par
+    niveaux (README, "Publication").
+  - CLOUDFLARE_SEUL : les familles (clés d'index) que Cloudflare est seul à servir. GitHub Pages ne les reçoit pas (leurs
+    tuiles et leur entrée "layers.<clé>" sont retirées du site avant sa vérification, sa limite est de 1 Go), et quand
+    le site n'en a pas une (calcul pas encore prêt, serveur muet), l'index de Cloudflare garde l'entrée en ligne,
+    marquée "kept", tant que ses heures ne sont pas toutes passées.
   - Envoi par wrangler (figé par cloudflare/package-lock.json) : les familles d'abord, l'index en dernier, toujours.
     Chaque Worker de famille sert un fichier empreinte.json (ses tuiles, ses en-têtes, sa configuration) ; une famille
     dont le Worker sert déjà la même empreinte n'est pas renvoyée (le feu dans la journée), et une empreinte illisible
@@ -103,8 +109,40 @@ def check_site(site):
 
 
 def github_pages(site, options=None):
-    """GitHub Pages est publié par les actions du workflow : rien à écrire dans le dossier."""
+    """GitHub Pages est publié par les actions du workflow : rien à écrire dans le dossier (les familles de
+    CLOUDFLARE_SEUL en ont été retirées avant la vérification, par retirer_cloudflare_seul)."""
     return 0
+
+
+def retirer_cloudflare_seul(site, keys=None):
+    """Retire du site les familles que Cloudflare seul sert : leur dossier de tuiles et leur entrée de l'index (qui est
+    réécrit). Rend [(clé, fichiers, octets)] de ce qui a été retiré, pour que le journal dise ce que Pages n'a pas à porter."""
+    keys = CLOUDFLARE_SEUL if keys is None else keys
+    index, problem = read_index(site)
+    if problem or not isinstance(index.get("layers"), dict):
+        return []  # le site abîmé sera refusé par check_site, qui dit pourquoi
+    removed, changed = [], False
+    for key in keys:
+        if key not in index["layers"]:
+            continue
+        entry = index["layers"].pop(key)
+        changed = True
+        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
+            continue
+        folder = family_folder(entry)
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
+            continue  # jamais un chemin hors du site
+        target = os.path.join(site, folder)
+        files = family_files(site, folder) if os.path.isdir(target) else []
+        octets = sum(os.path.getsize(os.path.join(site, *name.split("/"))) for name in files)
+        shutil.rmtree(target, ignore_errors=True)
+        removed.append((key, len(files), octets))
+    if changed:
+        with open(os.path.join(site, "index.json"), "w", encoding="utf-8") as out:
+            json.dump(index, out, ensure_ascii=False, indent=1)
+        for key, count, octets in removed:
+            print(f"GitHub Pages : la famille {key} n'y va pas (Cloudflare seul) : {count} fichiers, {octets / 1048576:.0f} Mio retirés du site.")
+    return removed
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -113,7 +151,10 @@ def github_pages(site, options=None):
 # Le Worker de chaque famille, d'après sa place dans l'index (None : la racine, le vent). Les noms sont ceux des modules
 # de familles/ (test_publier.py vérifie que la table les suit). Une famille absente de la table prend sa clé d'index.
 WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "precipitation": "precipitations", "sun": "soleil",
-           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "fire": "feu"}
+           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu"}
+# Les familles que Cloudflare est seul à servir (clés d'index) : trop lourdes pour GitHub Pages (1 Go pour tout le site, que
+# l'app installée lit encore). Une famille de plus (le satellite, plus tard) : une clé de plus ici.
+CLOUDFLARE_SEUL = ("waves",)
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
 # Limites des fichiers statiques des Workers, offre gratuite (https://developers.cloudflare.com/workers/platform/limits/).
@@ -261,11 +302,33 @@ def set_entry(index, key, entry):
         index.setdefault("layers", {})[key] = entry
 
 
-def carry_kept(index, live):
-    """Les familles faites une fois ("kept": true) de l'index en ligne et absentes du site : leur entrée est reprise."""
+def expired(entry, now):
+    """Vrai si toutes les heures d'une entrée sont passées (ou illisibles) : l'app n'y trouverait plus rien."""
+    try:
+        last = max(dt.datetime.strptime(text[:16], "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc) for text in entry["times"])
+    except (KeyError, TypeError, ValueError):
+        return True
+    return last < now
+
+
+def carry_kept(index, live, now=None):
+    """Les familles faites une fois ("kept": true) de l'index en ligne et absentes du site : leur entrée est reprise. Et
+    les familles de CLOUDFLARE_SEUL que le site n'a pas (calcul pas prêt, serveur muet) : leur entrée en ligne est reprise
+    et marquée "kept", son Worker servant encore les tuiles, tant qu'il lui reste une heure à venir."""
+    now = now or dt.datetime.now(dt.timezone.utc)
     carried = []
     for key, entry in ((live or {}).get("layers") or {}).items():
-        if isinstance(entry, dict) and entry.get("kept") and key not in index.get("layers", {}):
+        if not isinstance(entry, dict) or key in index.get("layers", {}):
+            continue
+        if key in CLOUDFLARE_SEUL and entry.get("path"):
+            # Marquée "kept" ou non (une entrée déjà gardée au passage d'avant l'est), elle doit avoir une heure à venir.
+            if expired(entry, now):
+                print(f"{worker_name(key)} : absente du site, et l'entrée en ligne n'a plus d'heure à venir : retirée de l'index", flush=True)
+                continue
+            print(f"{worker_name(key)} : absente du site (calcul pas prêt ?), l'index garde l'entrée en ligne, marquée kept", flush=True)
+            index.setdefault("layers", {})[key] = {**entry, "kept": True}
+            carried.append(key)
+        elif entry.get("kept"):
             index.setdefault("layers", {})[key] = entry
             carried.append(key)
     return carried
@@ -393,9 +456,9 @@ def publish_families(families, index, live, deploy, read):
     return failures, publishable
 
 
-def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_json):
+def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_json, now=None):
     """Range le site par Worker dans options.dossier, puis l'envoie (sauf avec options.sans_envoi). Rend 0 si tout est
-    en ligne, 1 sinon. [deploy], [live] et [read] servent aux essais, sans réseau."""
+    en ligne, 1 sinon. [deploy], [live], [read] et [now] servent aux essais, sans réseau."""
     options = options or argparse.Namespace(dossier="cloudflare-envoi", sans_envoi=True)
     suffix = os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/")
     if not suffix:
@@ -409,17 +472,30 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
         return 1
     envoi = options.dossier
     os.makedirs(envoi, exist_ok=True)
-    try:
-        families = [bundle_family(site, envoi, key, entry, suffix) for key, entry in site_families(index)]
-    except ValueError as error:
-        print(f"Le site ne tient pas dans les limites de Cloudflare : {error}")
-        return 1
+    families, refused = [], {}
+    for key, entry in site_families(index):
+        try:
+            families.append(bundle_family(site, envoi, key, entry, suffix))
+        except ValueError as error:
+            if key is None:  # sans le vent, pas d'index : tout s'arrête
+                print(f"Le vent ne tient pas dans les limites de Cloudflare, rien n'est envoyé : {error}")
+                return 1
+            print(f"Famille {WORKERS.get(key, key)} NON ENVOYÉE, les autres partent : {error}", flush=True)
+            refused[key] = str(error)
     for family in families:
         set_entry(index, family["key"], {**get_entry(index, family["key"]), "base": family["base"], "fingerprint": family["fingerprint"]})
 
     if live is None and not options.sans_envoi:
         live = fetch_live(suffix, read)
-    carried = carry_kept(index, live)
+    for key in refused:
+        online = get_entry(live, key)
+        if online:
+            print(f"{worker_name(key)} : refusée, l'index garde l'entrée en ligne (son Worker sert encore le calcul d'avant)", flush=True)
+            set_entry(index, key, online)
+        else:
+            index.get("layers", {}).pop(key, None)
+            print(f"{worker_name(key)} : refusée, sans entrée en ligne : retirée de l'index", flush=True)
+    carried = carry_kept(index, live, now)
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
     print_report(families, carried)
@@ -427,7 +503,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     if options.sans_envoi:
         write_index(envoi, index)
         print(f"Dossier d'envoi prêt, rien n'est envoyé : {envoi}")
-        return 0
+        return 1 if refused else 0
     started = time.time()
     try:
         failures, publishable = publish_families(families, index, live, deploy, read)
@@ -443,8 +519,9 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
               "CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
         return 1
     print(f"Envoi terminé en {time.time() - started:.0f} s.")
-    if failures:
-        print(f"Index en ligne, mais familles en échec (entrée d'avant gardée ou retirée) : {', '.join(failures)}")
+    if failures or refused:
+        names = failures + [WORKERS.get(key, key) for key in refused]
+        print(f"Index en ligne, mais familles en échec (entrée d'avant gardée ou retirée) : {', '.join(names)}")
         return 1
     print("Tout est en ligne sur Cloudflare.")
     return 0
@@ -465,6 +542,8 @@ def main(argv=None):
     parser.add_argument("--sans-envoi", action="store_true", help="cloudflare : ranger sans rien envoyer (essais)")
     args = parser.parse_args(argv)
 
+    if args.cible == "github-pages":
+        retirer_cloudflare_seul(args.site)  # avant la vérification : Pages ne reçoit pas ces familles
     problems = check_site(args.site)
     if problems:
         print("Le site n'est pas publiable :")

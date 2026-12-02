@@ -128,11 +128,30 @@ jobs:
           key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-${{ steps.coordonnees.outputs.etag }}
           restore-keys: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-
 
+      # Les vagues viennent d'un autre calcul que ICON (Météo-France, deux par jour, publié vers 12 h et minuit UTC) : un passage
+      # d'ICON sans nouveau calcul de Météo-France reprend les tuiles du cache (114 Mio, 14 190 fichiers) au lieu de
+      # retélécharger 1,15 Go. La clé est le calcul ("2026120200") ; vide tant que le calcul n'est pas complet.
+      - name: Calcul de Météo-France (vagues)
+        id: vagues-calcul
+        if: steps.nouveau.outputs.publier == 'oui'
+        run: |
+          calcul=$(curl -sf --retry 3 "$SOURCE/meteofrance_wave/latest.json"             | python3 -c 'import json, re, sys; d = json.load(sys.stdin); print(re.sub("[-:TZ]", "", d["reference_time"])[:10] if d.get("completed") else "")' || true)
+          echo "calcul=$calcul" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/cache/restore@v6
+        id: vagues-avant
+        if: steps.nouveau.outputs.publier == 'oui' && steps.vagues-calcul.outputs.calcul != ''
+        with:
+          path: vagues-cache
+          key: vagues-${{ steps.vagues-calcul.outputs.calcul }}
+
+      # L'étape des vagues a une échéance de 20 minutes (vagues.DEADLINE) : passée, elle n'ouvre plus d'heure, et le vent est
+      # publié même si le serveur de Météo-France ralentit.
       - name: Préparer les tuiles
         if: steps.nouveau.outputs.publier == 'oui'
         run: |
           pip install --quiet -r requirements.txt
-          python prepare.py site --model "$MODELE" --poids poids-icon --fire-cache feu-cache --received "${{ steps.nouveau.outputs.vu }}"
+          python prepare.py site --model "$MODELE" --poids poids-icon --fire-cache feu-cache --vagues-cache vagues-cache --received "${{ steps.nouveau.outputs.vu }}"
 
       # Des poids calculés dans ce passage sont gardés, même si la préparation a échoué plus loin (ils sont écrits en
       # entier ou pas du tout).
@@ -141,6 +160,22 @@ jobs:
         with:
           path: poids-icon
           key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-${{ steps.coordonnees.outputs.etag }}
+
+      # Les vagues : le cache n'est écrit que pour un calcul entier (prepare.py n'écrit pas vagues.json sinon), sous la clé du
+      # calcul que dit vagues.json. Gardé même si un job suivant échoue.
+      - name: Clé des vagues
+        id: vagues-apres
+        if: "!cancelled() && steps.nouveau.outputs.publier == 'oui'"
+        run: |
+          if [ -f vagues-cache/vagues.json ]; then
+            echo "cle=$(python3 -c 'import json; print(json.load(open("vagues-cache/vagues.json"))["cle"])')" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/cache/save@v6
+        if: "!cancelled() && steps.nouveau.outputs.publier == 'oui' && steps.vagues-apres.outputs.cle != '' && (steps.vagues-avant.outputs.cache-hit != 'true' || steps.vagues-apres.outputs.cle != steps.vagues-calcul.outputs.calcul)"
+        with:
+          path: vagues-cache
+          key: vagues-${{ steps.vagues-apres.outputs.cle }}
 
       # Une nouvelle clé seulement si les tuiles du feu ont été refaites (leur entrée a changé).
       - name: Clé du feu
@@ -186,7 +221,9 @@ jobs:
           name: site
           path: site
 
-      # Vérifie le site (index lisible, tuiles présentes) : un site abîmé n'est pas publié.
+      # Retire d'abord du site les familles que Cloudflare seul sert (publier.CLOUDFLARE_SEUL : les vagues, 114 Mio, que la
+      # limite de 1 Go de Pages ne porterait pas), tuiles et entrée d'index ; puis le vérifie (index lisible, tuiles
+      # présentes) : un site abîmé n'est pas publié. L'artefact "site" des autres jobs garde tout.
       - name: Vérifier le site
         run: python publier.py site --cible github-pages
 

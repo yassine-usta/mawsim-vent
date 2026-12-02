@@ -29,7 +29,7 @@ def make_context(tmp_path, **changes):
 
 class TestListe:
     def test_the_list_is_the_one_in_prepare(self):
-        assert prepare.FAMILIES == ("vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants", "feu")
+        assert prepare.FAMILIES == ("vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants", "vagues", "feu")
 
     def test_every_module_of_the_folder_is_listed_and_every_name_has_a_module(self):
         files = {os.path.splitext(os.path.basename(path))[0] for path in glob.glob(os.path.join(HERE, "familles", "*.py"))}
@@ -49,7 +49,7 @@ class TestListe:
         layers = [m.LAYER for m in prepare.load_families()]
         assert len(set(layers)) == len(layers)
         assert layers.count(None) == 1  # seul le vent, la famille historique, est à la racine
-        assert layers == [None, "air", "sky", "clouds", "precipitation", "sun", "dust", "uv", "sea", "current", "fire"]
+        assert layers == [None, "air", "sky", "clouds", "precipitation", "sun", "dust", "uv", "sea", "current", "waves", "fire"]
 
     def test_hourly_families_are_those_that_read_the_icon_file(self):
         hourly = [m.NAME for m in prepare.load_families() if hasattr(m, "write_hour")]
@@ -65,7 +65,7 @@ class TestListe:
     def test_options_remove_families(self):
         assert prepare.choose_families() == list(prepare.FAMILIES)
         assert prepare.choose_families(no_sea=True) == ["vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "feu"]
-        assert prepare.choose_families(no_fire=True) == ["vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants"]
+        assert prepare.choose_families(no_fire=True) == ["vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants", "vagues"]
         assert prepare.choose_families("air, ciel", no_sea=True) == ["air", "ciel"]
         assert prepare.choose_families("eau,feu", no_sea=True) == ["feu"]
 
