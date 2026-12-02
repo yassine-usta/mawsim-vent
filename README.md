@@ -481,8 +481,8 @@ politique des données d'EUMETSAT ; le fichier demande la mention "Copyright EUM
 l'utilisateur (secrets `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD`) : le même échange que le client officiel EUMDAC 4.0.0
 (formulaire du CAS, code PKCE pris dans le fragment de l'adresse de retour, jeton d'accès), codé avec la bibliothèque standard
 dans `satellite_eumetsat.py`. Le jeton (8 h) est gardé d'un passage à l'autre dans le cache d'Actions (`jeton-eumetsat`),
-chiffré avec une clé tirée du compte : environ 3 connexions au CAS par jour au lieu de 144 ; illisible, expiré ou refusé, le
-passage se reconnecte, chaque fois avec une boîte à témoins vide. Un mot de passe refusé finit en erreur (un courriel) et se
+chiffré avec une clé tirée de `CLOUDFLARE_API_TOKEN` (jamais du mot de passe ; ce jeton changé, le cache devient illisible et l'atelier se reconnecte) : environ 3 connexions au CAS par jour au lieu de 144 ; illisible, expiré ou refusé, le
+passage se reconnecte, chaque fois avec une boîte à témoins vide. Un premier mot de passe refusé fait échouer un seul passage (un courriel), puis se
 note dans `etat.json` (`refus_compte`) : plus de connexion pendant 6 heures, pour ne pas faire verrouiller le compte. Le
 fichier n'est pas toujours au Data Store à la première demande (médiane de parution 17,7 min, 13 % entre 26 et 36 min,
 catalogue public) : il est redemandé une fois après la lecture d'EUMETView, 2 à 4 minutes plus tard. Le fichier (manuel PUM-40B,

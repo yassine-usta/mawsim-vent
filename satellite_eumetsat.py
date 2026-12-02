@@ -25,10 +25,11 @@ téléchargement vers un autre hôte est suivie sans l'en-tête Authorization (c
 renverrait). Chaque connexion neuve part d'une boîte à témoins vide.
 
 Jeton gardé (JetonGarde) : le jeton vaut 8 heures ; il est gardé d'un passage à l'autre dans le cache d'Actions, chiffré avec
-une clé tirée de l'identifiant et du mot de passe (PBKDF2), soit environ 3 connexions au CAS par jour au lieu de 144. Illisible,
-d'un autre compte, expiré ou refusé (401) : connexion neuve. Mot de passe refusé par le CAS : erreur (::error::, un courriel de
-GitHub), refus noté dans etat.json par satellite.py et plus de nouvel essai pendant quelques heures (144 refus par jour
-pourraient faire verrouiller le compte). **Non essayé contre le vrai Data Store** (aucun compte en local) : essais sur des réponses enregistrées d'après le code
+une clé tirée du jeton d'API de Cloudflare (CLOUDFLARE_API_TOKEN), jamais du mot de passe : environ 3 connexions au CAS par
+jour au lieu de 144. Illisible, d'un autre compte, expiré, refusé (401), ou jeton de Cloudflare changé : connexion neuve. Mot
+de passe refusé par le CAS : Connexion.refus, plus aucun appel au CAS dans le passage ; satellite.py fait échouer le premier
+passage refusé (un courriel de GitHub), note le refus dans etat.json et ne retente qu'au bout de 6 heures, sans échec (144
+refus par jour pourraient faire verrouiller le compte). **Non essayé contre le vrai Data Store** (aucun compte en local) : essais sur des réponses enregistrées d'après le code
 d'EUMDAC. Si la connexion échoue, l'image part sans pluie ; elle ne tombe jamais pour cela.
 """
 import base64
@@ -81,22 +82,25 @@ def mask(secret):
 
 
 class JetonGarde:
-    """Le jeton d'accès gardé dans un fichier entre deux passages (cache d'Actions, que les flux du dépôt public peuvent
-    relire : il est donc chiffré). Clés tirées de l'identifiant et du mot de passe par PBKDF2-SHA256 (200 000 tours, sel de
-    16 octets neuf à chaque écriture) ; chiffrement par flux HMAC-SHA256 en mode compteur, puis authentification HMAC-SHA256
-    de l'en-tête, du sel et du chiffré (chiffrer puis authentifier) : bibliothèque standard seule, sans dépendance de plus.
-    Un fichier illisible, modifié ou d'un autre compte rend None (connexion neuve)."""
+    """Le jeton d'accès gardé dans un fichier entre deux passages. Le cache d'Actions de la branche par défaut se lit depuis
+    une demande de fusion : le fichier ne doit rien contenir d'exploitable sans un secret. Les clés sont donc tirées de
+    [secret], le jeton d'API de Cloudflare (CLOUDFLARE_API_TOKEN, à forte entropie, déjà présent dans l'étape), par HMAC-SHA256
+    avec un sel de 16 octets neuf à chaque écriture ; jamais du mot de passe EUMETSAT (le contrôle d'intégrité confirmerait
+    chaque essai d'un mot de passe hors ligne). Chiffrement par flux HMAC-SHA256 en mode compteur, puis authentification
+    HMAC-SHA256 de l'en-tête, du sel et du chiffré (chiffrer puis authentifier) : bibliothèque standard seule. Le compte EUMETSAT
+    n'y figure que par une empreinte HMAC (un autre compte : jeton écarté). Un fichier illisible, modifié, d'un autre compte,
+    ou écrit avec un autre jeton de Cloudflare (jeton changé) rend None : l'atelier se reconnecte au CAS."""
 
-    ENTETE = b"MJ1"
-    TOURS = 200_000
+    ENTETE = b"MJ2"
 
-    def __init__(self, path, user, password):
+    def __init__(self, path, secret, user):
         self.path = path
-        self.secret = f"{user}\0{password}".encode()
+        self.secret = secret.encode() if isinstance(secret, str) else secret
+        self.account = hmac.new(self.secret, b"mawsim-jeton-eumetsat/compte\0" + user.encode(), hashlib.sha256).hexdigest()[:32]
 
     def _keys(self, salt):
-        key = hashlib.pbkdf2_hmac("sha256", self.secret, b"mawsim-jeton-eumetsat" + salt, self.TOURS, dklen=64)
-        return key[:32], key[32:]
+        derive = lambda label: hmac.new(self.secret, b"mawsim-jeton-eumetsat/" + label + b"\0" + salt, hashlib.sha256).digest()  # noqa: E731
+        return derive(b"chiffrement"), derive(b"authentification")
 
     @staticmethod
     def _stream(key, size):
@@ -105,7 +109,7 @@ class JetonGarde:
     def save(self, token, expires):
         salt = secrets.token_bytes(16)
         enc, mac = self._keys(salt)
-        plain = json.dumps({"jeton": token, "expire": expires}).encode()
+        plain = json.dumps({"jeton": token, "expire": expires, "compte": self.account}).encode()
         cipher = bytes(a ^ b for a, b in zip(plain, self._stream(enc, len(plain))))
         tag = hmac.new(mac, self.ENTETE + salt + cipher, hashlib.sha256).digest()
         folder = os.path.dirname(self.path)
@@ -129,6 +133,8 @@ class JetonGarde:
             return None
         try:
             kept = json.loads(bytes(a ^ b for a, b in zip(cipher, self._stream(enc, len(cipher)))))
+            if kept.get("compte") != self.account:
+                return None
             return str(kept["jeton"]), float(kept["expire"])
         except (ValueError, KeyError, TypeError):
             return None
@@ -220,12 +226,14 @@ class Connexion:
 
     @classmethod
     def from_env(cls, env=None, jeton=None):
-        """La connexion du compte des secrets, ou None sans eux. [jeton] : fichier du jeton gardé (cache d'Actions)."""
+        """La connexion du compte des secrets, ou None sans eux. [jeton] : fichier du jeton gardé (cache d'Actions), chiffré
+        avec CLOUDFLARE_API_TOKEN ; sans ce secret, le jeton n'est pas gardé (une connexion par passage)."""
         env = os.environ if env is None else env
         user, password = env.get("EUMETSAT_USERNAME", "").strip(), env.get("EUMETSAT_PASSWORD", "")
         if not (user and password):
             return None
-        return cls(user, password, garde=JetonGarde(jeton, user, password) if jeton else None)
+        secret = env.get("CLOUDFLARE_API_TOKEN", "").strip()
+        return cls(user, password, garde=JetonGarde(jeton, secret, user) if jeton and secret else None)
 
     def token(self):
         if self._token and self.clock() < self._expires - 600:
@@ -346,11 +354,7 @@ def read_rain(moment, connexion, log=print, last=True):
     try:
         data = connexion.download(pluie.COLLECTION, name, entry=name)
     except RefusCompte as error:
-        if not getattr(connexion, "refus_annonce", False):
-            connexion.refus_annonce = True
-            print("::error::Data Store d'EUMETSAT : identifiant ou mot de passe refusé. Images sans pluie et plus de connexion "
-                  "pendant quelques heures (etat.json, refus_compte) ; vérifier EUMETSAT_USERNAME et EUMETSAT_PASSWORD.", flush=True)
-        log(f"  pluie : {error} ; image sans pluie")
+        log(f"  pluie : {error} ; image sans pluie")  # l'annonce et le code de sortie : satellite.note_connexion
         return None
     except ErreurDataStore as error:
         log(f"  pluie : Data Store en échec ({error}), image sans pluie")  # messages écrits ici : étape et code HTTP

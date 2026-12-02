@@ -48,7 +48,7 @@ jobs:
       - name: Installer les dépendances
         run: pip install --quiet --require-hashes -r requirements-satellite.txt
 
-      # Le jeton du Data Store (valable 8 h), chiffré avec une clé tirée du compte EUMETSAT (satellite_eumetsat.JetonGarde) :
+      # Le jeton du Data Store (valable 8 h), chiffré avec une clé tirée de CLOUDFLARE_API_TOKEN (satellite_eumetsat.JetonGarde) :
       # environ 3 connexions au CAS par jour au lieu de 144. La clé change à chaque jeton neuf, restore-keys prend le plus
       # récent ; illisible ou refusé, le passage se reconnecte.
       - uses: actions/cache/restore@v6
@@ -59,7 +59,7 @@ jobs:
 
       # La pluie H40B se lit au Data Store d'EUMETSAT avec le compte de l'utilisateur (connexion v2) ; sans ces deux secrets,
       # les images partent sans pluie. Une panne d'EUMETView ou du Data Store finit en avertissement, en échec seulement
-      # sans image publiée depuis 80 minutes ; un mot de passe refusé finit en erreur une fois, puis 6 h sans connexion.
+      # sans image publiée depuis 80 minutes ; un premier mot de passe refusé fait échouer un seul passage, puis 6 h sans connexion ni échec.
       - name: Composer et publier l'image nouvelle
         id: passage
         run: |

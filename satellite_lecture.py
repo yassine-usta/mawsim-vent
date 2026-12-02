@@ -176,24 +176,36 @@ def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=
     """Attend que l'image [moment] paraisse dans les capacités de chaque couche attendue de [layers] (l'infrarouge seul par
     défaut ; avec le visible, celui-ci n'est attendu que s'il est encore produit, expected_layers), relues toutes les [pause]
     secondes jusqu'à [deadline] (horloge [clock]). Rend l'heure la plus récente présente dans toutes les couches attendues
-    (la plus petite de leurs dernières heures, >= moment), ou None à l'échéance. [report] (dict) reçoit "illisibles" (relectures
-    en échec), "lectures", "attendues" (couches attendues à la dernière relecture) et "dernieres" ({couche: dernière heure})."""
+    (la plus petite de leurs dernières heures, >= moment), ou None à l'échéance. Chaque couche se lit à part : des capacités de
+    l'infrarouge illisibles font relire (relecture en échec) ; celles d'une autre couche (le visible) illisibles reprennent sa
+    dernière heure lue pendant cette attente, ou, sans elle, la couche n'est pas attendue (une panne des seules capacités du
+    visible ne bloque pas l'image). [report] (dict) reçoit "illisibles" (relectures dont l'infrarouge a échoué), "lectures",
+    "attendues" (couches attendues à la dernière relecture) et "dernieres" ({couche: dernière heure connue})."""
     layers = tuple(layers or (INFRAROUGE,))
     report = report if report is not None else {}
     report.setdefault("illisibles", 0)
     report.setdefault("lectures", 0)
+    known = {}
     while True:
-        try:
-            report["lectures"] += 1
-            latest = {layer: latest_time(opener, clock, layer) for layer in layers}
+        report["lectures"] += 1
+        for layer in layers:
+            try:
+                known[layer] = latest_time(opener, clock, layer)
+            except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
+                if layer == layers[0]:
+                    known.pop(layer, None)
+                    report["illisibles"] += 1
+                    print(f"  capacités illisibles ({type(error).__name__}), nouvel essai", flush=True)
+                    break
+                print(f"  capacités de {layer} illisibles ({type(error).__name__}) : "
+                      f"{'dernière heure lue reprise' if layer in known else 'couche pas attendue'}", flush=True)
+        if layers[0] in known:
+            latest = {layer: known[layer] for layer in layers if layer in known}
             wanted = expected_layers(latest, layers[0])
             report["attendues"], report["dernieres"] = wanted, latest
             present = min(latest[layer] for layer in wanted)
             if present >= moment:
                 return present
-        except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
-            report["illisibles"] += 1
-            print(f"  capacités illisibles ({type(error).__name__}), nouvel essai", flush=True)
         if clock() + pause > deadline:
             return None
         sleep(pause)

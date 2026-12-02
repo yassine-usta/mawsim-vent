@@ -405,6 +405,9 @@ def add_satellite(index, live, suffix, read=read_json):
                  "kept": True} if ready else None
     if entry:
         index.setdefault("layers", {})["satellite"] = entry
+    else:
+        # carry_kept a pu remettre l'entrée en ligne ("kept") : un fond pas prêt la retire pour de bon.
+        index.get("layers", {}).pop("satellite", None)
 
 
 def wrangler_command(folder):

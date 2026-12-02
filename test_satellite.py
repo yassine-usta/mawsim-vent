@@ -1079,18 +1079,18 @@ def test_connexion_v2_et_telechargement():
 def test_jeton_garde_chiffre_et_repris(tmp_path, monkeypatch, capsys):
     import satellite_eumetsat as eum
     path = str(tmp_path / "jeton" / "jeton.bin")
-    garde = eum.JetonGarde(path, "u", "bon")
+    garde = eum.JetonGarde(path, "jeton-cloudflare", "u")
     garde.save("jeton-secret", 2_000_000_000.0)
     raw = open(path, "rb").read()
-    assert b"jeton-secret" not in raw and b"bon" not in raw  # chiffré
+    assert b"jeton-secret" not in raw and b"bon" not in raw and b"u\"" not in raw  # chiffré, sans le mot de passe
     assert garde.load() == ("jeton-secret", 2_000_000_000.0)
-    assert eum.JetonGarde(path, "u", "autre").load() is None  # autre mot de passe : illisible
-    assert eum.JetonGarde(path, "v", "bon").load() is None  # autre compte
+    assert eum.JetonGarde(path, "autre-jeton-cloudflare", "u").load() is None  # jeton de Cloudflare changé : illisible
+    assert eum.JetonGarde(path, "jeton-cloudflare", "v").load() is None  # autre compte EUMETSAT
     with open(path, "r+b") as f:  # un octet changé : refusé
         f.seek(len(raw) - 1)
         f.write(bytes([raw[-1] ^ 1]))
     assert garde.load() is None
-    assert eum.JetonGarde(str(tmp_path / "absent.bin"), "u", "bon").load() is None
+    assert eum.JetonGarde(str(tmp_path / "absent.bin"), "jeton-cloudflare", "u").load() is None
     # Jeton gardé et valable : aucune connexion au CAS ; masqué dans les journaux d'Actions.
     monkeypatch.setenv("GITHUB_ACTIONS", "true")
     garde.save("ancien", 2_000_000_000.0)
@@ -1116,7 +1116,9 @@ def test_jeton_garde_chiffre_et_repris(tmp_path, monkeypatch, capsys):
     monkeypatch.delenv("GITHUB_ACTIONS")
     eum.mask("x")
     assert "::add-mask::" not in capsys.readouterr().out
-    assert eum.Connexion.from_env({"EUMETSAT_USERNAME": "u", "EUMETSAT_PASSWORD": "p"}, jeton=path).garde.path == path
+    env = {"EUMETSAT_USERNAME": "u", "EUMETSAT_PASSWORD": "p", "CLOUDFLARE_API_TOKEN": "c"}
+    assert eum.Connexion.from_env(env, jeton=path).garde.path == path
+    assert eum.Connexion.from_env({"EUMETSAT_USERNAME": "u", "EUMETSAT_PASSWORD": "p"}, jeton=path).garde is None
 
 
 def test_mot_de_passe_refuse_erreur_une_fois_puis_pause(tmp_path, monkeypatch, capsys):
@@ -1127,16 +1129,27 @@ def test_mot_de_passe_refuse_erreur_une_fois_puis_pause(tmp_path, monkeypatch, c
     assert eum.read_rain(t("2026-12-02T12:20"), connexion, log=logs.append) is None
     assert eum.read_rain(t("2026-12-02T12:30"), connexion, log=logs.append) is None  # rattrapage du même passage
     assert connexion.refus and connexion.connexions == 1  # une seule tentative au CAS
-    out = capsys.readouterr().out
-    assert out.count("::error::") == 1 and "ancien" not in out and "ancien" not in " ".join(logs)
+    assert "ancien" not in capsys.readouterr().out and "ancien" not in " ".join(logs)
     # Le passage note le refus dans etat.json et ne se reconnecte plus pendant REFUS_PAUSE.
     first, moment = published(tmp_path, monkeypatch)
     now = moment + dt.timedelta(minutes=25)
     sat.note_connexion(first, connexion, now)
+    sat.note_connexion(first, connexion, now)  # rattrapage du même passage : rien de plus
+    out = capsys.readouterr().out
+    assert out.count("::error::") == 1 and "ancien" not in out
+    assert first.refus_nouveau and sat.refusal_exit(first, 0) == 1  # premier refus : le passage échoue (courriel)
     assert first.refus == sat.fmt(now) and first.dirty() and first.rain_paused(now + dt.timedelta(hours=5))
     assert not first.rain_paused(now + sat.REFUS_PAUSE + dt.timedelta(minutes=1))
     first.bundle(moment, moment)
     assert json.loads(first.new["/" + sat.ETAT])["refus_compte"] == sat.fmt(now)
+    # Après la pause, encore refusé : avertissement seulement, pas d'échec.
+    later = make_passage(tmp_path / "suite", {})
+    later.refus = sat.fmt(now)
+    again = eum.Connexion("u", "ancien", http=FakeCas(password="nouveau"))
+    eum.read_rain(t("2026-12-02T18:20"), again, log=lambda *_: None)
+    sat.note_connexion(later, again, now + dt.timedelta(hours=7))
+    out = capsys.readouterr().out
+    assert "::warning::" in out and "::error::" not in out and sat.refusal_exit(later, 0) == 0
     # Une connexion réussie plus tard efface le refus.
     ok = eum.Connexion("u", "bon", http=FakeCas(product=h40b_file()))
     eum.read_rain(t("2026-12-02T18:20"), ok, log=lambda *_: None)
@@ -1438,23 +1451,40 @@ def test_sortie_jeton_neuf_pour_le_cache(tmp_path, monkeypatch):
     assert out.read_text(encoding="utf-8") == "jeton_neuf=oui\n"
 
 
-def test_outil_de_comparaison_de_la_pluie():
+def test_outil_de_comparaison_de_la_pluie_sans_compte(tmp_path):
     import satellite_comparer_pluie as comparer
-    import satellite_eumetsat as eum
-    data = h40b_file(lambda x, y: np.clip(3.0 * np.sin(x / 4.0e5 + 0.3) * np.cos(y / 3.0e5 + 0.7), 0, None))
-    rain = eum.pluie.decode(data)
-    lats, lons = np.arange(59.5, 20, -0.5), np.arange(-19.5, 40, 0.5)
-    same = rain.on(lats, lons)
-    connexion = eum.Connexion("u", "bon", http=FakeCas(product=data))
+
+    def field(lats, lons):
+        la, lo = np.meshgrid(lats, lons, indexing="ij")
+        return np.clip(4 * np.sin(la / 1.3 + 0.4) * np.cos(lo / 1.7 + 0.2), 0, None)
+
+    moment = t("2026-12-02T12:00")
+    grid = calc.level_grid(2)
+    rain = field(grid.lats(), grid.lons())
+    files = {}
+    for row, col in calc.tiles_of(2):
+        ys, xs = calc.tile_slice(2, row, col)
+        if not (17 <= row <= 18 and 24 <= col <= 25):
+            continue
+        rgb = calc.encode(np.zeros_like(rain[ys, xs]), np.full_like(rain[ys, xs], 100.0), rain[ys, xs])
+        buffer = io.BytesIO()
+        Image.fromarray(np.ascontiguousarray(rgb), "RGB").save(buffer, format="PNG")
+        files[f"https://base/s/{moment:%Y%m%d%H%M}/2/{row}-{col}.png"] = buffer.getvalue()
+    app = {"times": [sat.fmt(moment)], "rain_times": [sat.fmt(moment)], "path": sat.TUILES, "rain": {"max": calc.RAIN_MAX},
+           "levels": [{"id": 2, "step": 0.02, "base": "https://base/", "times": [sat.fmt(moment)]}]}
+    files["https://base/satellite.json"] = json.dumps(app).encode()
+
+    def reference(flip):
+        def read(s, w, n, e, m):
+            lats, lons = np.arange(n, s, -0.05), np.arange(w, e, 0.05)
+            return (field(-lats, lons) if flip else field(lats, lons)), lats, lons
+        return read
+
     logs = []
-    assert comparer.run(t("2026-12-02T12:00"), (20, -20, 60, 40), 0, connexion,
-                        read_reference=lambda *a: (same.copy(), lats, lons), log=logs.append) == 0
+    box = (40.0, 1.0, 47.0, 14.0)
+    assert comparer.run("https://base", None, 2, box, 0.1, read=files.__getitem__, read_reference=reference(False),
+                        log=logs.append, now=moment + dt.timedelta(hours=1)) == 0
     assert "Conforme" in logs[-1]
-    # Une pluie de référence retournée nord-sud (orientation fausse du décodage) : pas conforme, la variante retournée colle.
-    flipped = comparer.pluie.Pluie(np.ascontiguousarray(rain.rain[::-1]), rain.nx, rain.ny, rain.h, rain.a, rain.b, rain.lon0,
-                                   rain.sweep).on(lats, lons)
-    connexion = eum.Connexion("u", "bon", http=FakeCas(product=data))
-    assert comparer.run(t("2026-12-02T12:00"), (20, -20, 60, 40), 0, connexion,
-                        read_reference=lambda *a: (flipped, lats, lons), log=logs.append) == 1
+    assert comparer.run("https://base", moment, 2, box, 0.1, read=files.__getitem__, read_reference=reference(True),
+                        log=logs.append) == 1
     assert "nord sud retourne colle mieux" in logs[-1]
-    assert comparer.run(t("2026-12-02T12:00"), (20, -20, 60, 40), 0, None, log=logs.append) == 1

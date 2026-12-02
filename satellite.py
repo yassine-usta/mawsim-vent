@@ -521,6 +521,7 @@ class Passage:
         self.failures = dict(main.get("echecs", {}))
         self.counts = {name: list(main.get("fond", {}).get(name, [0] * calc.KNOTS)) for name in GRILLES}
         self.refus = main.get("refus_compte")  # dernier refus du compte EUMETSAT par le CAS (heure), ou None
+        self.refus_nouveau = False  # premier refus vu dans ce passage : le passage finit en échec (courriel)
         self.knots = {}
         self.changed = False
         self._initial = (set(self.absent), dict(self.failures), self.refus)
@@ -850,11 +851,11 @@ def run_pass(args, log=print, clock=utc_now):
     note_connexion(passage, connexion, clock())
     newest_published = available if done else last
     if newest_published is None:
-        return stale_exit(passage, clock())
+        return refusal_exit(passage, stale_exit(passage, clock()))
     if args.sans_envoi:
         files, _ = passage.bundle(newest_published, received)
         log(f"Rien n'est envoyé (--sans-envoi) : {', '.join(f'{w} {len(f)} fichiers' for w, f in files.items())}")
-        return 0
+        return refusal_exit(passage, 0)
     try:
         if passage.dirty():
             send(passage, newest_published, received, api, log)
@@ -879,22 +880,42 @@ def run_pass(args, log=print, clock=utc_now):
         return 1
     except envoi.ErreurCloudflare as error:
         annonce("warning", f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
-        return stale_exit(passage, clock())
-    return stale_exit(passage, clock()) if not done else 0
+        return refusal_exit(passage, stale_exit(passage, clock()))
+    return refusal_exit(passage, stale_exit(passage, clock()) if not done else 0)
+
+
+
+def refusal_exit(passage, code):
+    """Le code de sortie, 1 si le compte EUMETSAT vient d'être refusé pour la première fois (un seul passage en échec, pour le
+    courriel de GitHub ; le refus est noté dans etat.json par l'envoi, les passages suivants ne retentent qu'après REFUS_PAUSE)."""
+    return 1 if passage.refus_nouveau else code
 
 
 def note_connexion(passage, connexion, now):
     """Après une image : un refus du compte par le CAS est noté (etat.json, refus_compte : plus de connexion pendant
-    REFUS_PAUSE) ; une connexion réussie efface un refus ancien. Un jeton neuf est signalé à satellite.yml (sortie jeton_neuf),
-    qui garde son fichier chiffré dans le cache d'Actions."""
+    REFUS_PAUSE). Le premier refus (aucun refus en cours) est une erreur et fait échouer le passage, une seule fois, pour que
+    GitHub envoie un courriel (passage.refus_nouveau) ; les refus suivants, toutes les REFUS_PAUSE, ne sont qu'un avertissement,
+    jusqu'à une connexion réussie, qui efface le refus. Un jeton neuf est signalé à satellite.yml (sortie jeton_neuf), qui
+    garde son fichier chiffré dans le cache d'Actions."""
     if connexion is None:
         return
     if connexion.renouvele and not getattr(connexion, "sortie_ecrite", False):
         connexion.sortie_ecrite = True
         write_output("jeton_neuf", "oui")
     if connexion.refus:
-        if not passage.rain_paused(now):
-            passage.refus = fmt(now)
+        if getattr(connexion, "refus_note", False):
+            return  # déjà noté dans ce passage (rattrapage)
+        connexion.refus_note = True
+        new = passage.refus is None
+        passage.refus = fmt(now)
+        if new:
+            passage.refus_nouveau = True
+            annonce("error", "Data Store d'EUMETSAT : identifiant ou mot de passe refusé. Ce passage échoue une fois (ce "
+                    "courriel) ; les images partent sans pluie, nouvel essai toutes les 6 heures, sans échec, jusqu'à une "
+                    "connexion réussie. Vérifier EUMETSAT_USERNAME et EUMETSAT_PASSWORD.")
+        else:
+            annonce("warning", "Data Store d'EUMETSAT : identifiant ou mot de passe toujours refusé (premier refus déjà signalé) ; "
+                    "images sans pluie, prochain essai dans 6 heures.")
     elif connexion.connexions and connexion.renouvele:
         passage.refus = None
 
