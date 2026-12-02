@@ -1,11 +1,17 @@
 """Essais sans réseau d'ICON sur sa grille native : le regrillage (regrille.py), la lecture partielle (lecture_natif.py)
-et un passage complet de prepare.py sur un petit fichier natif d'essai, écrit par omfiles.
+et un passage complet de prepare.py sur un petit fichier natif d'essai, écrit par omfiles. Les erreurs du réseau sont
+jouées par un petit serveur HTTP local (127.0.0.1), qui échoue quand on le lui demande.
 
 La vraie grille d'ICON a 2 949 120 triangles ; ces essais prennent 20 000 points répartis sur la sphère (une spirale de
 Fibonacci, environ 1,6° entre voisins), assez pour mesurer l'erreur du regrillage sans attendre.
 """
+import datetime as dt
+import http.client
+import http.server
 import json
 import os
+import threading
+import urllib.error
 
 import numpy as np
 import pytest
@@ -39,10 +45,17 @@ def smooth(lat, lon):
     return np.cos(la) * np.cos(lo) + 0.5 * np.sin(2 * la) * np.sin(lo)
 
 
+@pytest.fixture(autouse=True)
+def no_network(monkeypatch):
+    """Ni ETag demandé à Open-Meteo, ni attente entre deux reprises."""
+    monkeypatch.setattr(regrille, "fetch_tag", lambda url, tries=3: "")
+    monkeypatch.setattr(lecture_natif, "PAUSE", 0.0)
+
+
 @pytest.fixture(scope="module")
 def grid():
     lat, lon = fibonacci()
-    return lat, lon, regrille.build(lat, lon, step=2.0, log=lambda text: None)
+    return lat, lon, regrille.build(lat, lon, step=2.0, log=lambda text: None, linear=True)
 
 
 class TestRegrillage:
@@ -66,7 +79,7 @@ class TestRegrillage:
 
     def test_a_smooth_field_is_regridded_with_a_bounded_error(self, grid):
         lat, lon, weights = grid
-        out = weights.apply(smooth(lat, lon))
+        out = weights.apply(smooth(lat, lon), regrille.LINEAR)
         tlat, tlon, shape = regrille.target_points(2.0)
         truth = smooth(tlat, tlon).reshape(shape)
         error = np.abs(out - truth)
@@ -75,10 +88,10 @@ class TestRegrillage:
 
     def test_a_constant_stays_constant_and_values_stay_between_their_neighbours(self, grid):
         lat, lon, weights = grid
-        assert np.allclose(weights.apply(np.full(POINTS, 1013.25, dtype=np.float32)), 1013.25, atol=1e-3)
+        assert np.allclose(weights.apply(np.full(POINTS, 1013.25, dtype=np.float32), regrille.LINEAR), 1013.25, atol=1e-3)
         rng = np.random.default_rng(1)
         noise = rng.uniform(0.0, 100.0, POINTS).astype(np.float32)  # une nébulosité au hasard
-        out = weights.apply(noise)
+        out = weights.apply(noise, regrille.LINEAR)
         assert out.min() >= 0.0 and out.max() <= 100.0
         near = noise[weights.index].reshape(91, 180, 3)
         assert np.all(out >= near.min(axis=-1) - 1e-3) and np.all(out <= near.max(axis=-1) + 1e-3)
@@ -101,8 +114,20 @@ class TestRegrillage:
             assert regrille.method_of(name) == regrille.DEFAULT
 
     def test_a_field_of_another_grid_is_refused(self, grid):
-        with pytest.raises(ValueError):
+        with pytest.raises(regrille.GridError):
             grid[2].apply(np.zeros(POINTS + 1, dtype=np.float32))
+        # Pas une ValueError : Frame.raw la prendrait pour une grandeur absente du fichier.
+        assert not issubclass(regrille.GridError, ValueError)
+
+    def test_the_linear_part_is_only_computed_when_a_field_uses_it(self, grid, monkeypatch):
+        lat, lon, linear = grid
+        assert not regrille.needs_linear()  # le réglage du 2 décembre 2026 : plus proche voisin pour tout
+        alone = regrille.build(lat, lon, step=2.0, log=lambda text: None)
+        assert not alone.linear and alone.index is None and np.array_equal(alone.nearest, linear.nearest)
+        with pytest.raises(regrille.GridError):
+            alone.apply(np.zeros(POINTS, dtype=np.float32), regrille.LINEAR)
+        monkeypatch.setitem(regrille.METHODS, "cloud_cover", regrille.LINEAR)  # une seule grandeur suffit
+        assert regrille.needs_linear() and regrille.build(lat, lon, step=2.0, log=lambda text: None).linear
 
 
 def write_coordinates(path, lat, lon):
@@ -112,38 +137,93 @@ def write_coordinates(path, lat, lon):
     writer.close(writer.write_group("", children))
 
 
+class Coordinates:
+    """Le fichier des coordonnées chez Open-Meteo : ce qu'il contient et son ETag, que l'essai change à volonté."""
+
+    URL = "https://openmeteo.s3.us-west-2.amazonaws.com/data/essai_native/static/coordinates.om"
+
+    def __init__(self, monkeypatch, lat, lon, tag="v1"):
+        self.lat, self.lon, self.tag = lat, lon, tag
+        self.downloads = 0
+        monkeypatch.setattr(regrille, "fetch_tag", lambda url, tries=3: self.tag)
+
+    def download(self, url, path):
+        assert url == self.URL
+        self.downloads += 1
+        write_coordinates(path, self.lat, self.lon)
+
+
+def load(tmp_path, cells, server, logs=None):
+    return regrille.load_or_build(str(tmp_path), "essai_native", cells, server.download, step=5.0,
+                                  log=(logs.append if logs is not None else lambda t: None))
+
+
 class TestPoidsGardes:
-    def test_weights_are_saved_read_back_and_reused(self, tmp_path):
+    def test_weights_are_saved_read_back_and_reused(self, tmp_path, monkeypatch):
         lat, lon = fibonacci(3000)
-        downloads = []
-
-        def download(url, path):
-            downloads.append(url)
-            write_coordinates(path, lat, lon)
-
-        first = regrille.load_or_build(str(tmp_path), "essai_native", 3000, download, step=5.0, log=lambda t: None)
-        assert downloads == ["https://openmeteo.s3.us-west-2.amazonaws.com/data/essai_native/static/coordinates.om"]
-        saved = os.path.join(tmp_path, "poids-essai_native-5.npz")
-        assert os.path.exists(saved)
-        again = regrille.load_or_build(str(tmp_path), "essai_native", 3000, download, step=5.0, log=lambda t: None)
-        assert len(downloads) == 1  # relus, pas recalculés
-        assert np.array_equal(first.index, again.index) and np.array_equal(first.weight, again.weight)
+        server = Coordinates(monkeypatch, lat, lon)
+        first = load(tmp_path, 3000, server)
+        assert server.downloads == 1
+        assert os.path.exists(tmp_path / "poids-essai_native-5.npz")
+        again = load(tmp_path, 3000, server)
+        assert server.downloads == 1  # relus, pas recalculés
         assert np.array_equal(first.nearest, again.nearest) and again.shape == first.shape
-        assert again.grid_hash == regrille.grid_hash(lat, lon)
-
-    def test_weights_of_another_grid_or_a_broken_file_are_rebuilt(self, tmp_path):
-        lat, lon = fibonacci(3000)
-        write_coordinates(tmp_path / "coordonnees-essai_native.om", lat, lon)
-        built = []
+        assert again.grid_hash == regrille.grid_hash(lat, lon) and again.tag == "v1"
+        assert not again.linear  # plus proche voisin seul : pas de triangulation gardée
+        # Une grandeur passée en linéaire : les poids sont refaits avec leur partie linéaire, puis relus tels quels.
+        monkeypatch.setitem(regrille.METHODS, "cloud_cover", regrille.LINEAR)
         logs = []
-        regrille.load_or_build(str(tmp_path), "essai_native", 3000, lambda url, path: built.append(url), step=5.0,
-                               log=logs.append)
-        with pytest.raises(ValueError):  # la grille du fichier horaire a 3001 centres, les coordonnées 3000
-            regrille.load_or_build(str(tmp_path), "essai_native", 3001, lambda url, path: None, step=5.0, log=logs.append)
+        linear = load(tmp_path, 3000, server, logs)
+        assert linear.linear and any("partie linéaire" in line for line in logs)
+        assert load(tmp_path, 3000, server).linear and server.downloads == 1
+
+    def test_a_broken_file_is_rebuilt_without_downloading_again(self, tmp_path, monkeypatch):
+        lat, lon = fibonacci(3000)
+        server = Coordinates(monkeypatch, lat, lon)
+        load(tmp_path, 3000, server)
         (tmp_path / "poids-essai_native-5.npz").write_bytes(b"abime")
-        weights = regrille.load_or_build(str(tmp_path), "essai_native", 3000, lambda url, path: None, step=5.0, log=logs.append)
-        assert weights.cells == 3000 and built == []  # coordonnées déjà là : rien téléchargé
+        logs = []
+        weights = load(tmp_path, 3000, server, logs)
+        assert weights.cells == 3000 and server.downloads == 1  # coordonnées déjà là : rien téléchargé
         assert any("illisibles" in line for line in logs)
+
+    def test_a_grid_with_more_centres_fetches_the_coordinates_again(self, tmp_path, monkeypatch):
+        old = fibonacci(3000)
+        server = Coordinates(monkeypatch, *old)
+        load(tmp_path, 3000, server)
+        # Open-Meteo passe à une grille de 3200 centres : le fichier horaire en a 3200, les coordonnées gardées 3000.
+        server.lat, server.lon = fibonacci(3200)
+        logs = []
+        weights = load(tmp_path, 3200, server, logs)
+        assert weights.cells == 3200 and server.downloads == 2
+        assert weights.grid_hash == regrille.grid_hash(server.lat, server.lon)
+        assert any("3000 centres" in line for line in logs)
+
+    def test_coordinates_that_never_match_raise_a_grid_error(self, tmp_path, monkeypatch):
+        server = Coordinates(monkeypatch, *fibonacci(3000))
+        with pytest.raises(regrille.GridError):  # le fichier horaire a 3001 centres, les coordonnées 3000
+            load(tmp_path, 3001, server)
+        assert server.downloads == 2  # retéléchargées une fois avant de renoncer
+
+    def test_republished_coordinates_are_compared_by_their_hash(self, tmp_path, monkeypatch):
+        lat, lon = fibonacci(3000)
+        server = Coordinates(monkeypatch, lat, lon, tag="v1")
+        first = load(tmp_path, 3000, server)
+        # Même fichier republié (autre ETag, mêmes centres) : poids gardés, ETag noté, coordonnées relues une fois.
+        server.tag = "v2"
+        logs = []
+        same = load(tmp_path, 3000, server, logs)
+        assert server.downloads == 2 and np.array_equal(same.nearest, first.nearest)
+        assert any("identique" in line for line in logs)
+        assert load(tmp_path, 3000, server).tag == "v2" and server.downloads == 2
+        # Centres déplacés, même nombre : les poids sont refaits.
+        server.tag, server.lat = "v3", np.clip(lat + 2.5, -90, 90).astype(np.float32)
+        moved = load(tmp_path, 3000, server)
+        assert server.downloads == 3 and moved.grid_hash != first.grid_hash and moved.tag == "v3"
+        assert not np.array_equal(moved.nearest, first.nearest)
+        # ETag illisible (serveur muet) : les poids gardés servent tels quels.
+        server.tag = ""
+        assert load(tmp_path, 3000, server).grid_hash == moved.grid_hash and server.downloads == 3
 
 
 def write_native_hour(path, fields, cells):
@@ -162,12 +242,21 @@ class LocalServer:
     def __init__(self, files):
         self.files = files  # adresse -> chemin
         self.requests = []
+        self.tails = []
 
     def fetch(self, url, start, end, tries=4):
         self.requests.append((url, start, end))
         with open(self.files[url], "rb") as source:
             source.seek(start)
             return source.read(end - start)
+
+    def tail(self, url, length, tries=4):
+        total = self.size(url)
+        start = max(0, total - length)
+        self.tails.append((url, start, total))
+        with open(self.files[url], "rb") as source:
+            source.seek(start)
+            return source.read(), total
 
     def size(self, url):
         return os.path.getsize(self.files[url])
@@ -185,24 +274,27 @@ class TestLecturePartielle:
 
     def test_only_the_wanted_fields_are_read_in_blocks(self, hour):
         server, fields, cells = hour
-        source = lecture_natif.RangeSource("https://serveur.test/heure.om", block=16384, fetch=server.fetch, size=server.size)
+        source = lecture_natif.RangeSource("https://serveur.test/heure.om", block=16384, fetch=server.fetch, tail=server.tail)
         values = lecture_natif.read_native(source, "grandeur_3")
         assert np.allclose(values, fields["grandeur_3"], atol=0.006)
         assert lecture_natif.read_native(source, "absente") is None
         total = server.size("https://serveur.test/heure.om")
         assert source.downloaded < total / 2  # une grandeur sur douze, plus l'en-tête et la fin du fichier
         assert all((end - start) % 16384 == 0 or end == total for _, start, end in server.requests)
+        # La taille vient de la première requête, sur la fin du fichier, dont le dernier bloc n'est jamais redemandé.
+        assert server.tails == [("https://serveur.test/heure.om", total - 16384, total)]
+        assert all(end <= (total - 1) // 16384 * 16384 for _, start, end in server.requests)
 
     def test_a_block_is_never_downloaded_twice_even_from_several_threads(self, hour):
         server, fields, cells = hour
         reader = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: None, tuple(fields), block=8192,
-                                            fetch=server.fetch, size=server.size)
+                                            fetch=server.fetch, tail=server.tail)
         starts = [start for _, start, _ in server.requests]
         blocks = [b for _, start, end in server.requests for b in range(start // 8192, (end - 1) // 8192 + 1)]
         assert len(blocks) == len(set(blocks)) and len(starts) == len(set(starts))
         for name, expected in fields.items():
             assert np.allclose(reader.values(name), expected, atol=0.006)
-        assert reader.downloaded == sum(end - start for _, start, end in server.requests)
+        assert reader.downloaded == sum(end - start for _, start, end in server.requests + server.tails)
 
     def test_the_reader_regrids_and_tells_missing_fields(self, hour):
         server, fields, cells = hour
@@ -214,7 +306,7 @@ class TestLecturePartielle:
                 return values[:6].reshape(2, 3)
 
         reader = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: Weights(), ("grandeur_0",),
-                                            fetch=server.fetch, size=server.size)
+                                            fetch=server.fetch, tail=server.tail)
         grid = reader.get_child_by_name("grandeur_0").read_array((slice(None), slice(None)))
         assert grid.shape == (2, 3) and seen == [(cells, regrille.method_of("grandeur_0"))]
         with pytest.raises(ValueError):
@@ -222,11 +314,23 @@ class TestLecturePartielle:
         frame = source_icon.Frame(reader, None, None, "dwd_icon")
         assert frame.raw("absente") is None and frame.raw("grandeur_0").shape == (2, 3)
 
+    def test_a_grid_error_is_not_taken_for_a_missing_field(self, hour):
+        server, fields, cells = hour
+
+        class Mismatch:
+            def apply(self, values, method):
+                raise regrille.GridError("grille native de 50000 points, poids faits pour 49000")
+
+        reader = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: Mismatch(), ("grandeur_0",),
+                                            fetch=server.fetch, tail=server.tail)
+        with pytest.raises(regrille.GridError):
+            source_icon.Frame(reader, None, None, "dwd_icon").raw("grandeur_0")
+
     def test_kept_blocks_are_read_back_without_network(self, hour, tmp_path):
         server, fields, cells = hour
         local = str(tmp_path / "heure.blocs.npz")
         first = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: None, ("grandeur_5",), local=local,
-                                           fetch=server.fetch, size=server.size)
+                                           fetch=server.fetch, tail=server.tail)
         first.close()
         assert os.path.exists(local)
 
@@ -234,7 +338,7 @@ class TestLecturePartielle:
             raise AssertionError("réseau appelé")
 
         again = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: None, ("grandeur_5",), local=local,
-                                           fetch=no_network, size=no_network)
+                                           fetch=no_network, tail=no_network)
         assert np.array_equal(again.values("grandeur_5"), first.values("grandeur_5")) and again.downloaded == 0
 
     def test_runs_of_blocks(self):
@@ -276,7 +380,7 @@ class TestPassageNatif:
         monkeypatch.setattr(prepare, "fetch_json", lambda url, timeout=60: latest)
         monkeypatch.setattr(outils, "download", download)
         monkeypatch.setattr(lecture_natif, "fetch_range", server.fetch)
-        monkeypatch.setattr(lecture_natif, "fetch_size", server.size)
+        monkeypatch.setattr(lecture_natif, "fetch_tail", server.tail)
         monkeypatch.setattr(regrille, "STEP", 0.25)
         site = str(tmp_path / "site")
         weights = str(tmp_path / "poids")
@@ -284,7 +388,7 @@ class TestPassageNatif:
                              "--familles", "vent,air,ciel,nuages,precipitations,soleil"])
         assert code == 0
         assert coordinates == ["https://openmeteo.s3.us-west-2.amazonaws.com/data/dwd_icon_global_native/static/coordinates.om"]
-        assert os.listdir(weights) == ["coordonnees-dwd_icon_global_native.om", "poids-dwd_icon_global_native-0.25.npz"]
+        assert sorted(os.listdir(weights)) == ["coordonnees-dwd_icon_global_native.om", "poids-dwd_icon_global_native-0.25.npz"]
         with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
             index = json.load(source)
         assert index["model"] == "dwd_icon" and index["source_model"] == "dwd_icon_global_native"
@@ -307,3 +411,122 @@ class TestPassageNatif:
         # Un second passage relit les poids et ne retélécharge pas les coordonnées.
         assert prepare.main([site, "--limit", "1", "--no-sea", "--no-fire", "--poids", weights, "--familles", "vent"]) == 0
         assert len(coordinates) == 1
+
+
+class FlakyHandler(http.server.BaseHTTPRequestHandler):
+    """Sert un fichier par plages d'octets (Range), en jouant d'abord les pannes de server.faults, une par requête :
+    "503" (réponse 5xx), "coupure" (corps coupé net : IncompleteRead), "courte" (corps complet mais plus court que la
+    plage), "sans-taille" (réponse partielle sans Content-Range), "404"."""
+
+    def log_message(self, *_):
+        pass
+
+    def do_GET(self):
+        server = self.server
+        data = server.data
+        server.seen.append(self.headers["Range"])
+        fault = server.faults.pop(0) if server.faults else None
+        if fault in ("503", "404"):
+            self.send_error(int(fault))
+            return
+        spec = self.headers["Range"].split("=", 1)[1]
+        if spec.startswith("-"):
+            start, end = max(0, len(data) - int(spec[1:])), len(data)
+        else:
+            a, z = spec.split("-")
+            start, end = int(a), min(int(z) + 1, len(data))
+        body = data[start:end]
+        if fault == "courte":
+            body = body[:len(body) // 2]
+        self.send_response(206)
+        if fault != "sans-taille":
+            self.send_header("Content-Range", f"bytes {start}-{start + len(body) - 1}/{len(data)}")
+        self.send_header("Content-Length", str(end - start if fault == "coupure" else len(body)))
+        self.end_headers()
+        self.wfile.write(body[:len(body) // 3] if fault == "coupure" else body)
+        if fault == "coupure":
+            self.close_connection = True
+
+
+class TestReprisesDuReseau:
+    """Les vraies fonctions du réseau (urllib), contre un serveur local qui échoue à la demande."""
+
+    @pytest.fixture()
+    def server(self, tmp_path):
+        cells = 50_000
+        rng = np.random.default_rng(3)
+        fields = {f"grandeur_{i}": rng.uniform(-10, 10, cells).round(2) for i in range(6)}
+        path = tmp_path / "heure.om"
+        write_native_hour(path, fields, cells)
+        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0), FlakyHandler)
+        httpd.data, httpd.faults, httpd.seen, httpd.fields = path.read_bytes(), [], [], fields
+        httpd.url = f"http://127.0.0.1:{httpd.server_address[1]}/heure.om"
+        thread = threading.Thread(target=httpd.serve_forever, daemon=True)
+        thread.start()
+        yield httpd
+        httpd.shutdown()
+        httpd.server_close()
+
+    def test_the_size_comes_from_the_first_request_after_a_failed_header_and_a_cut(self, server):
+        server.faults = ["503", "coupure", "sans-taille"]
+        data, total = lecture_natif.fetch_tail(server.url, 4096)
+        assert total == len(server.data) and data == server.data[-4096:]
+        assert server.seen == ["bytes=-4096"] * 4  # trois pannes reprises, aucune requête HEAD
+
+    def test_a_range_is_retried_after_a_5xx_a_cut_and_a_short_body(self, server):
+        server.faults = ["503", "coupure", "courte"]
+        assert lecture_natif.fetch_range(server.url, 1000, 9000) == server.data[1000:9000]
+        assert len(server.seen) == 4
+
+    def test_a_cut_in_the_body_is_an_http_exception_that_is_retried(self, server):
+        assert issubclass(http.client.IncompleteRead, http.client.HTTPException)
+        server.faults = ["coupure"]
+        assert lecture_natif.fetch_range(server.url, 0, 20000) == server.data[:20000]
+
+    def test_a_missing_file_is_not_retried(self, server):
+        server.faults = ["404"]
+        with pytest.raises(urllib.error.HTTPError):
+            lecture_natif.fetch_range(server.url, 0, 100)
+        assert len(server.seen) == 1
+
+    def test_a_failure_that_persists_raises_after_all_tries(self, server):
+        server.faults = ["503"] * lecture_natif.TRIES
+        with pytest.raises(urllib.error.HTTPError):
+            lecture_natif.fetch_range(server.url, 0, 100)
+        assert len(server.seen) == lecture_natif.TRIES
+
+    def test_a_whole_hour_survives_faults_on_the_header_and_in_the_body(self, server):
+        server.faults = ["coupure", None, "503", None, "courte", None, "coupure"]
+        reader = lecture_natif.NativeReader(server.url, lambda n: None, tuple(server.fields), block=8192)
+        for name, expected in server.fields.items():
+            assert np.allclose(reader.values(name), expected, atol=0.006)
+        assert server.seen[0] == "bytes=-8192" and server.faults == []
+
+    def test_a_network_failure_is_never_taken_for_a_missing_field(self, server):
+        server.faults = [None] + ["503"] * 200  # la taille passe, puis plus rien
+        with pytest.raises(urllib.error.HTTPError):
+            lecture_natif.NativeReader(server.url, lambda n: None, ("grandeur_0",), block=8192)
+
+
+class TestPasDeTroisHeures:
+    """Les échéances avec la source native : heure par heure jusqu'à 48 h, puis de trois en trois ; le cumul des
+    précipitations couvre une heure tant qu'ICON est horaire (78 h), trois heures ensuite."""
+
+    def test_the_native_source_keeps_the_hourly_then_three_hourly_steps(self, tmp_path):
+        run = dt.datetime(2026, 12, 2, 0, tzinfo=dt.timezone.utc)
+        steps = list(range(0, 79)) + list(range(81, 181, 3))  # comme latest.json du jeu natif, le 2 décembre 2026
+        latest = {"reference_time": f"{run:%Y-%m-%dT%H:%M:%SZ}",
+                  "valid_times": [f"{run + dt.timedelta(hours=h):%Y-%m-%dT%H:%MZ}" for h in steps]}
+        from contexte import Contexte
+        ctx = Contexte(out=str(tmp_path), work=str(tmp_path), model="dwd_icon", source="dwd_icon_global_native",
+                       latest=latest, run=run)
+        hours = [round((valid - run).total_seconds() / 3600) for valid, _ in source_icon.plan(ctx).times]
+        assert hours == list(range(0, 49)) + list(range(51, 181, 3))
+        assert all(origin == run for _, origin in source_icon.plan(ctx).times)
+        assert outils.source_url(ctx.dataset, run, run).startswith(f"{outils.SOURCE}/dwd_icon_global_native/")
+        precipitations = prepare.load_families(["precipitations"])[0]
+
+        def span(h):
+            return precipitations.span_hours(ctx, source_icon.Frame(None, run + dt.timedelta(hours=h), run, ctx.model))
+
+        assert [span(h) for h in (1, 51, 78, 81, 180)] == [1.0, 1.0, 1.0, 3.0, 3.0]

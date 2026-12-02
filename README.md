@@ -29,7 +29,7 @@ d'index. La liste des familles est `FAMILIES`, dans `prepare.py`, et nulle part 
 | `air`      | `familles/air.py`      | ICON : température, nébulosité      | `a/`   | `layers.air`       |
 | `ciel`     | `familles/ciel.py`     | ICON : pression, pluie              | `s/`   | `layers.sky`       |
 | `nuages`   | `familles/nuages.py`   | ICON : nuages bas, moyens, hauts    | `n/`   | `layers.clouds`    |
-| `precipitations` | `familles/precipitations.py` | ICON : pluie, neige, neige roulée | `p/` | `layers.precipitation` |
+| `precipitations` | `familles/precipitations.py` | ICON : pluie, neige, reste du total | `p/` | `layers.precipitation` |
 | `soleil`   | `familles/soleil.py`   | ICON : rayonnement, ensoleillement  | `r/`   | `layers.sun`       |
 | `poussiere` | `familles/poussiere.py` | CAMS : poussière au sol, épaisseur optique | `d/` | `layers.dust` |
 | `uv`       | `familles/uv.py`       | CAMS : indice UV, indice UV par ciel clair | `u/` | `layers.uv` |
@@ -134,10 +134,20 @@ figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_sp
     pondérée des trois centres du triangle qui le contient. Continue et sans dépassement, elle lisse un peu et s'écarte
     de l'API (0,12 °C d'écart moyen à l'ancienne grille, 12,96 °C à Tunis contre 12,1 °C) ; c'est pourquoi elle n'est
     pas la méthode par défaut.
-- **Les poids** (trois centres et trois poids par point, plus le plus proche voisin : 116 Mo) se calculent en 40 s environ
-  et sont gardés dans le dossier `--poids`, que `vent.yml` garde dans le cache d'Actions (clé `poids-<modèle>-<empreinte
-  de regrille.py>`). Une version ou une grille qui ne correspond plus les fait recalculer. Les appliquer prend quelques
-  dizaines de millisecondes par grandeur.
+- **Les poids** : le plus proche voisin seul tant qu'aucune grandeur n'est en barycentrique (16 Mio, 2 s, 0,5 Gio de
+  mémoire) ; la partie barycentrique (trois centres et trois poids par point) n'est calculée que si une grandeur la
+  demande (111 Mio, 40 s environ, 2,2 Gio). Ils sont gardés dans le dossier `--poids`, que `vent.yml` garde dans le cache
+  d'Actions (clé `poids-<modèle>-<empreinte de regrille.py>-<ETag des coordonnées>`). Ils sont refaits quand ils ne
+  conviennent plus : autre version, autre maille, autre nombre de centres que le fichier horaire (les coordonnées sont
+  alors retéléchargées), partie barycentrique manquante, ou coordonnées republiées par Open-Meteo avec d'autres centres
+  (ETag changé et empreinte `grid_hash` différente). Une faute qui demeure lève `regrille.GridError`, et non une
+  `ValueError` : le journal dit que la grille a changé, pas qu'une grandeur manque. Les appliquer prend quelques dizaines
+  de millisecondes par grandeur.
+- **Le réseau** : environ 28 requêtes par heure, 2 600 par passage. La taille du fichier vient de l'en-tête
+  `Content-Range` de la première requête, qui demande le dernier bloc (pas de requête HEAD). Chaque requête est reprise
+  quatre fois en tout après une erreur passagère (coupure, délai, 5xx, réponse tronquée en plein corps ou plus courte que
+  la plage) ; 403, 404 et 416 ne sont pas repris. Une coupure qui persiste fait échouer l'heure avec son erreur, jamais
+  avec "grandeur absente".
 - **L'index** garde `"model": "dwd_icon"`, que l'app connaît (elle affiche "ICON"), à la racine et dans chaque famille
   d'ICON ; il gagne à la racine `"source_model": "dwd_icon_global_native"`, le jeu de données lu. Chemins, canaux, codages
   et autres champs ne changent pas.
@@ -161,8 +171,10 @@ Trois familles horaires d'ICON pour les couches Nuages et Soleil de l'applicatio
 tuiles que l'air et le ciel. La note de format complète (décodage, plages, exemples) est tenue à côté de l'application.
 
 - `n/` (nuages) : rouge, nuages bas ; vert, moyens ; bleu, hauts. De 0 à 100 %, octet = % x 2,5. Valeurs de l'instant.
-- `p/` (précipitations) : rouge, pluie (pluie et averses) ; vert, neige (en eau) ; bleu, neige roulée (le reste du total
-  d'ICON, gardé au-delà de 0,25 mm sur le pas pour ne pas prendre les arrondis pour de la neige roulée). En mm par heure,
+- `p/` (précipitations) : rouge, pluie (pluie et averses) ; vert, neige (en eau) ; bleu, le reste du total d'ICON,
+  gardé au-delà de 0,25 mm sur le pas (clé d'index `graupel`). Ce reste, pris d'abord pour de la neige roulée, n'était que
+  la pluie ou la neige faibles que perdait l'ancienne grille régulière ; sur la grille native il ne dépasse pas 0,10 mm et
+  le canal bleu reste vide (mesure du 2 décembre 2026). En mm par heure,
   moyenne du pas écoulé, racine jusqu'à 60 comme la pluie du ciel : `valeur = (octet / 255)² x 60`. La pluie du ciel (`s/`)
   reste le total, inchangée.
 - `r/` (soleil) : rouge, rayonnement global (direct + diffus, W/m², octet x 5) ; vert, ensoleillement (minutes de soleil par
@@ -430,7 +442,7 @@ python prepare.py sortie --limit 2 --familles vent,air --no-fire
 python -m pytest
 ```
 
-Le premier passage calcule les poids du regrillage (environ 40 s et 2 Go de mémoire) ; les suivants les relisent du
+Le premier passage calcule les poids du regrillage (2 s environ au plus proche voisin) ; les suivants les relisent du
 dossier `--poids`.
 
 `python comparer.py ANCIEN NOUVEAU` compare deux sites préparés : mêmes tuiles octet pour octet, mêmes champs

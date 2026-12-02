@@ -29,17 +29,27 @@ passer de l'une à l'autre ne demande aucun recalcul.
   s'écarte de l'API : sur le même calcul, 0,12 °C d'écart moyen à l'ancienne grille (2,8 °C au 99e centile sur les
   côtes), et 12,96 °C à Tunis contre 12,1 °C pour l'API. Écartée par défaut pour cela le 2 décembre 2026.
 
-Les poids (trois centres et trois poids par point, et le plus proche voisin) se calculent une fois, en 40 s environ,
-puis sont gardés dans un fichier (`POIDS`, environ 115 Mo) que le workflow garde dans le cache d'Actions. Les appliquer à
-une grandeur prend quelques dizaines de millisecondes.
+Les poids se calculent une fois puis sont gardés dans un fichier (`POIDS`) que le workflow garde dans le cache d'Actions.
+Le plus proche voisin seul (aucune grandeur en "lineaire", le réglage du 2 décembre 2026) : un centre par point, 16 Mio,
+quelques secondes. La partie linéaire (trois centres et trois poids par point, triangulation de la sphère) n'est calculée
+que si une grandeur la demande (`needs_linear`) : 111 Mio, 40 s environ et 2,2 Gio de mémoire. Appliquer les poids à une
+grandeur prend quelques dizaines de millisecondes.
+
+Des poids gardés sont refaits quand ils ne conviennent plus : autre version de ce fichier (VERSION), autre maille, autre
+nombre de centres que le fichier horaire, partie linéaire absente mais demandée, ou coordonnées republiées par
+Open-Meteo (leur ETag a changé et leur empreinte `grid_hash` aussi ; même empreinte, les poids sont gardés). Un nombre de
+centres qui ne correspond pas fait aussi retélécharger les coordonnées. Une faute qui demeure lève GridError, qui n'est
+pas une ValueError : le journal dit alors que la grille a changé, et non qu'une grandeur manque au fichier.
 """
 import hashlib
 import os
 import time
+import urllib.error
+import urllib.request
 
 import numpy as np
 
-VERSION = 1  # change quand le calcul des poids ou la grille d'arrivée change : les poids gardés sont alors refaits
+VERSION = 2  # change quand le calcul des poids, leur fichier ou la grille d'arrivée change : les poids gardés sont refaits
 STEP = 0.125  # degrés
 ROWS = int(round(180 / STEP)) + 1  # 1441, du pôle Sud au pôle Nord
 COLS = int(round(360 / STEP))  # 2880, depuis -180°
@@ -56,8 +66,18 @@ EPS = 1e-7  # tolérance des coordonnées barycentriques (un point sur une arêt
 BATCH = 200_000
 
 
+class GridError(RuntimeError):
+    """La grille native ne correspond pas aux poids ou aux coordonnées : une faute du regrillage, à ne pas confondre avec
+    une grandeur absente du fichier (ValueError, que les familles tolèrent)."""
+
+
 def method_of(name):
     return METHODS.get(name, DEFAULT)
+
+
+def needs_linear():
+    """Vrai si une grandeur est regrillée en "lineaire" : il faut alors la triangulation dans les poids."""
+    return DEFAULT == LINEAR or LINEAR in METHODS.values()
 
 
 def target_points(step=STEP):
@@ -89,36 +109,46 @@ def barycentric(points, a, b, c):
 
 
 class Weights:
-    """Les poids d'un regrillage : pour chaque point de la grille d'arrivée, trois centres (index) et leurs poids
-    (linéaire), et le centre le plus proche (proche voisin)."""
+    """Les poids d'un regrillage : pour chaque point de la grille d'arrivée, le centre le plus proche (proche voisin) et,
+    si une grandeur la demande, trois centres (index) et leurs poids (linéaire)."""
 
-    def __init__(self, index, weight, nearest, shape, cells, step=STEP, grid_hash="", fallback=0):
-        self.index = index  # (n, 3) int32
-        self.weight = weight  # (n, 3) float32, somme 1
+    def __init__(self, index, weight, nearest, shape, cells, step=STEP, grid_hash="", fallback=0, tag=""):
+        self.index = index  # (n, 3) int32, ou None sans partie linéaire
+        self.weight = weight  # (n, 3) float32, somme 1, ou None
         self.nearest = nearest  # (n,) int32
         self.shape = tuple(shape)  # (lignes, colonnes) de la grille d'arrivée
         self.cells = int(cells)  # nombre de centres de la grille native
         self.step = float(step)
         self.grid_hash = grid_hash  # empreinte des coordonnées natives
         self.fallback = int(fallback)  # points placés par les trois plus proches voisins, faute de triangle
+        self.tag = tag  # ETag du fichier des coordonnées chez Open-Meteo, "" s'il n'a pas pu être lu
 
-    def apply(self, values, method=LINEAR):
-        """La grille régulière (lignes du sud au nord) d'une grandeur native [values] (un tableau de [cells] valeurs)."""
+    @property
+    def linear(self):
+        return self.index is not None
+
+    def apply(self, values, method=None):
+        """La grille régulière (lignes du sud au nord) d'une grandeur native [values] (un tableau de [cells] valeurs), par
+        [method] (DEFAULT si rien n'est dit)."""
+        method = DEFAULT if method is None else method
         values = np.asarray(values, dtype=np.float32).reshape(-1)
         if values.size != self.cells:
-            raise ValueError(f"grille native de {values.size} points, poids faits pour {self.cells}")
+            raise GridError(f"grille native de {values.size} points, poids faits pour {self.cells}")
         if method == NEAREST:
             out = values[self.nearest]
         else:
+            if not self.linear:
+                raise GridError("poids sans partie linéaire : regrille.needs_linear() était faux à leur calcul")
             g = values[self.index]
             out = g[:, 0] * self.weight[:, 0] + g[:, 1] * self.weight[:, 1] + g[:, 2] * self.weight[:, 2]
         return out.reshape(self.shape)
 
     def save(self, path):
         partial = path + ".part.npz"
-        np.savez(partial, index=self.index, weight=self.weight, nearest=self.nearest,
+        linear = {"index": self.index, "weight": self.weight} if self.linear else {}
+        np.savez(partial, nearest=self.nearest,
                  meta=np.array([VERSION, self.shape[0], self.shape[1], self.cells, self.fallback], dtype=np.int64),
-                 step=np.array(self.step), grid_hash=np.array(self.grid_hash))
+                 step=np.array(self.step), grid_hash=np.array(self.grid_hash), tag=np.array(self.tag), **linear)
         os.replace(partial, path)
 
     @classmethod
@@ -127,8 +157,10 @@ class Weights:
             version, rows, cols, cells, fallback = (int(x) for x in data["meta"])
             if version != VERSION:
                 raise ValueError(f"poids de la version {version}, attendue {VERSION}")
-            return cls(data["index"], data["weight"], data["nearest"], (rows, cols), cells, float(data["step"]),
-                       str(data["grid_hash"]), fallback)
+            index = data["index"] if "index" in data.files else None
+            weight = data["weight"] if "weight" in data.files else None
+            return cls(index, weight, data["nearest"], (rows, cols), cells, float(data["step"]), str(data["grid_hash"]),
+                       fallback, str(data["tag"]))
 
 
 def grid_hash(lat, lon):
@@ -138,20 +170,25 @@ def grid_hash(lat, lon):
     return digest.hexdigest()[:16]
 
 
-def build(lat, lon, step=STEP, log=print):
-    """Calcule les poids du regrillage des centres natifs ([lat], [lon] en degrés) vers la grille régulière de [step]."""
+def build(lat, lon, step=STEP, log=print, linear=None):
+    """Calcule les poids du regrillage des centres natifs ([lat], [lon] en degrés) vers la grille régulière de [step] :
+    le plus proche voisin, et la partie linéaire si [linear] (needs_linear() par défaut)."""
     from scipy.spatial import ConvexHull, cKDTree  # seulement pour calculer les poids, une fois
 
     started = time.time()
+    linear = needs_linear() if linear is None else linear
     lat = np.asarray(lat, dtype=np.float64).reshape(-1)
     lon = np.asarray(lon, dtype=np.float64).reshape(-1)
     source = unit_vectors(lat, lon)
-    # Triangulation de Delaunay sur la sphère : l'enveloppe convexe des points de la sphère unité.
-    triangles = ConvexHull(source).simplices.astype(np.int64)
     tlat, tlon, shape = target_points(step)
     target = unit_vectors(tlat, tlon)
     tree = cKDTree(source)
     _, nearest = tree.query(target, k=1, workers=-1)
+    if not linear:
+        log(f"  Poids du regrillage calculés (plus proche voisin) : {len(target)} points, en {time.time() - started:.0f} s.")
+        return Weights(None, None, nearest.astype(np.int32), shape, len(source), step, grid_hash(lat, lon))
+    # Triangulation de Delaunay sur la sphère : l'enveloppe convexe des points de la sphère unité.
+    triangles = ConvexHull(source).simplices.astype(np.int64)
     # Pour chaque centre, les triangles dont il est un sommet (tableau complété par -1).
     flat = triangles.reshape(-1)
     order = np.argsort(flat, kind="stable")
@@ -218,31 +255,87 @@ def read_coordinates(path):
         reader.close()
 
 
-def download_coordinates(dataset, folder, download):
+def fetch_tag(url, tries=3):
+    """L'ETag du fichier des coordonnées (une requête d'un octet), ou "" si le serveur ne répond pas : les poids gardés
+    servent alors tels quels, un passage n'échoue pas pour cela."""
+    for attempt in range(1, tries + 1):
+        try:
+            sent = urllib.request.Request(url, headers={"Range": "bytes=0-0", "User-Agent": "mawsim-atelier"})
+            with urllib.request.urlopen(sent, timeout=60) as response:
+                response.read()
+                return (response.headers.get("ETag") or "").strip('"')
+        except Exception:  # urllib, http.client ou délai : un ETag manquant ne doit rien casser
+            if attempt < tries:
+                time.sleep(attempt)
+    return ""
+
+
+def coordinates(folder, dataset, cells, download, refresh=False, log=print):
+    """Les coordonnées des [cells] centres natifs, téléchargées une fois dans [folder] ; [refresh] les retélécharge. Un
+    fichier gardé abîmé, ou dont le nombre de centres ne correspond pas, est retéléchargé une fois ; une faute qui
+    demeure lève GridError."""
     path = os.path.join(folder, f"coordonnees-{dataset}.om")
-    if not os.path.exists(path):
-        download(STATIC.format(dataset=dataset), path)
-    return path
+    for attempt in (1, 2):
+        if refresh and os.path.exists(path):
+            os.remove(path)
+        if not os.path.exists(path):
+            download(STATIC.format(dataset=dataset), path)
+        try:
+            lat, lon = read_coordinates(path)
+        except Exception as error:
+            if attempt == 2:
+                raise GridError(f"coordonnées illisibles ({error})") from error
+            log(f"  Coordonnées gardées illisibles ({error}) : retéléchargées.")
+        else:
+            if lat.size == cells:
+                return lat, lon
+            if attempt == 2:
+                raise GridError(f"coordonnées de {lat.size} centres, le fichier horaire en a {cells}")
+            log(f"  Coordonnées gardées pour {lat.size} centres, le fichier horaire en a {cells} : retéléchargées.")
+        refresh = True
 
 
 def load_or_build(folder, dataset, cells, download, step=None, log=print):
     """Les poids pour [dataset] ([cells] centres natifs) : relus du dossier [folder] s'ils y sont et conviennent,
     sinon calculés (après le téléchargement des coordonnées) et gardés dans ce dossier. [step] : STEP par défaut."""
     step = STEP if step is None else step
+    linear = needs_linear()
     os.makedirs(folder, exist_ok=True)
     path = os.path.join(folder, POIDS.format(dataset=dataset, step=f"{step:g}"))
+    tag = fetch_tag(STATIC.format(dataset=dataset))
+    kept = None
     if os.path.exists(path):
         try:
-            weights = Weights.load(path)
-            if weights.cells == cells and abs(weights.step - step) < 1e-9:
-                log(f"  Poids du regrillage relus ({os.path.getsize(path) / 1048576:.0f} Mo).")
-                return weights
-            log(f"  Poids gardés pour {weights.cells} centres, la grille en a {cells} : ils sont refaits.")
+            kept = Weights.load(path)
         except Exception as error:  # fichier abîmé ou d'une autre version
-            log(f"  Poids gardés illisibles ({error}) : ils sont refaits.")
-    lat, lon = read_coordinates(download_coordinates(dataset, folder, download))
-    if lat.size != cells:
-        raise ValueError(f"coordonnées de {lat.size} centres, la grille en a {cells}")
-    weights = build(lat, lon, step, log)
+            log(f"  Poids gardés illisibles ou d'une autre version ({error}) : ils sont refaits.")
+    refresh = False
+    if kept is not None:
+        if kept.cells != cells:
+            log(f"  Poids gardés pour {kept.cells} centres, le fichier horaire en a {cells} : ils sont refaits.")
+            refresh = True
+        elif abs(kept.step - step) >= 1e-9 or kept.shape != (int(round(180 / step)) + 1, int(round(360 / step))):
+            log(f"  Poids gardés pour une maille de {kept.step:g}°, il faut {step:g}° : ils sont refaits.")
+        elif linear and not kept.linear:
+            log("  Poids gardés sans la partie linéaire, qu'une grandeur demande : ils sont refaits.")
+        elif tag and kept.tag != tag:
+            # Coordonnées republiées : les poids ne servent encore que si les centres n'ont pas bougé.
+            lat, lon = coordinates(folder, dataset, cells, download, refresh=True, log=log)
+            if grid_hash(lat, lon) == kept.grid_hash:
+                kept.tag = tag
+                kept.save(path)
+                log("  Coordonnées republiées à l'identique (même empreinte) : poids gardés.")
+                return kept
+            log("  Coordonnées changées chez Open-Meteo (autre empreinte) : poids refaits.")
+            weights = build(lat, lon, step, log, linear)
+            weights.tag = tag
+            weights.save(path)
+            return weights
+        else:
+            log(f"  Poids du regrillage relus ({os.path.getsize(path) / 1048576:.0f} Mo).")
+            return kept
+    lat, lon = coordinates(folder, dataset, cells, download, refresh=refresh, log=log)
+    weights = build(lat, lon, step, log, linear)
+    weights.tag = tag
     weights.save(path)
     return weights

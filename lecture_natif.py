@@ -10,10 +10,16 @@ parallèle (WORKERS fils), chacune par son propre lecteur, sur la même source.
 Mesures du 2 décembre 2026 : 16 à 26 Mo par heure (15 grandeurs, blocs de 1 Mio ; moins à l'heure du calcul, sans
 pluie ni rayonnement) au lieu de 128 à 139 Mo pour le fichier entier.
 
+Réseau : environ 28 requêtes par heure, 2 600 par passage. La taille du fichier n'est pas demandée à part (pas de HEAD) :
+elle vient de l'en-tête Content-Range de la première requête, qui demande le dernier bloc. Chaque requête est reprise
+après une erreur passagère (coupure, délai, 5xx, réponse tronquée en plein corps ou plus courte que la plage), TRIES
+fois en tout ; 403, 404 et 416 ne sont pas repris. Une coupure qui persiste lève son erreur, jamais "grandeur absente".
+
 `NativeReader` présente l'heure aux familles comme le lecteur d'un fichier régulier d'avant : `get_child_by_name(nom)`
 rend une grandeur dont `read_array` donne la grille régulière (regrille.py), ou lève ValueError si le fichier ne l'a pas.
 """
 import concurrent.futures
+import http.client
 import os
 import threading
 import time
@@ -27,55 +33,109 @@ import regrille
 BLOCK = 1 << 20  # 1 Mio : assez gros pour peu de requêtes, assez petit pour ne pas tirer les grandeurs voisines
 WORKERS = 8
 AGENT = "mawsim-atelier"
+TRIES = 4
+PAUSE = 2.0  # secondes d'attente avant une reprise, fois le numéro de l'essai (les essais la mettent à 0)
+# Erreurs reprises : coupures, délais, réponses 5xx (HTTPError est une URLError), réponses tronquées en plein corps
+# (http.client.IncompleteRead est une HTTPException) ou plus courtes que la plage demandée (TruncatedRange).
+RETRIED = (urllib.error.URLError, http.client.HTTPException, TimeoutError, ConnectionError, OSError)
+FINAL = (403, 404, 416)  # le fichier ou la plage n'existe pas : inutile d'insister
 
 
 class TruncatedRange(OSError):
-    """Le serveur a rendu moins d'octets que demandé."""
+    """Le serveur a rendu moins d'octets que demandé, ou une réponse partielle sans la taille du fichier."""
 
 
-def fetch_range(url, start, end, tries=4):
-    """Les octets [start, end) de [url], en reprenant après une coupure."""
+def request(url, byte_range, check, tries=TRIES):
+    """Une requête GET avec l'en-tête Range [byte_range], reprise après une erreur passagère ; [check(données, en-têtes,
+    statut)] valide la réponse (en levant TruncatedRange) et rend le résultat."""
     for attempt in range(1, tries + 1):
         try:
-            request = urllib.request.Request(url, headers={"Range": f"bytes={start}-{end - 1}", "User-Agent": AGENT})
-            with urllib.request.urlopen(request, timeout=120) as response:
+            sent = urllib.request.Request(url, headers={"Range": byte_range, "User-Agent": AGENT})
+            with urllib.request.urlopen(sent, timeout=120) as response:
                 data = response.read()
-            if len(data) != end - start:
-                raise TruncatedRange(f"{len(data)} octets reçus sur {end - start}")
-            return data
-        except (urllib.error.URLError, TimeoutError, ConnectionError, OSError) as error:
-            if isinstance(error, urllib.error.HTTPError) and error.code in (403, 404):
-                raise  # le fichier n'existe pas : inutile d'insister
+                headers, status = response.headers, response.status
+            return check(data, headers, status)
+        except RETRIED as error:
+            if isinstance(error, urllib.error.HTTPError) and error.code in FINAL:
+                raise
             if attempt == tries:
                 raise
-            time.sleep(2 * attempt)
+            time.sleep(PAUSE * attempt)
 
 
-def fetch_size(url):
-    request = urllib.request.Request(url, method="HEAD", headers={"User-Agent": AGENT})
-    with urllib.request.urlopen(request, timeout=60) as response:
-        return int(response.headers["Content-Length"])
+def fetch_range(url, start, end, tries=TRIES):
+    """Les octets [start, end) de [url]."""
+    def check(data, headers, status):
+        if len(data) != end - start:
+            raise TruncatedRange(f"{len(data)} octets reçus sur {end - start}")
+        return data
+
+    return request(url, f"bytes={start}-{end - 1}", check, tries)
+
+
+def total_size(headers):
+    """La taille du fichier, d'après l'en-tête Content-Range d'une réponse partielle ("bytes 10-19/130000")."""
+    text = headers.get("Content-Range") or ""
+    try:
+        return int(text.rsplit("/", 1)[1])
+    except (IndexError, ValueError):
+        raise TruncatedRange(f"réponse partielle sans la taille du fichier (Content-Range : {text!r})") from None
+
+
+def fetch_tail(url, length, tries=TRIES):
+    """Les [length] derniers octets de [url] (là où omfiles commence sa lecture) et la taille du fichier, lue dans
+    l'en-tête Content-Range de la même réponse : une seule requête, sans HEAD à part. Un serveur qui ignore la plage
+    rend le fichier entier, accepté tel quel."""
+    def check(data, headers, status):
+        if status == 200:
+            expected = headers.get("Content-Length")
+            if expected is not None and len(data) != int(expected):
+                raise TruncatedRange(f"{len(data)} octets reçus sur {expected}")
+            return data, len(data)
+        total = total_size(headers)
+        if len(data) != min(length, total):
+            raise TruncatedRange(f"{len(data)} octets reçus sur {min(length, total)}")
+        return data, total
+
+    return request(url, f"bytes=-{length}", check, tries)
 
 
 class RangeSource:
     """Un fichier distant lu par blocs, pour omfiles (méthodes `size` et `cat_file` de fsspec). Sûr entre fils : un bloc
     demandé par deux fils à la fois n'est téléchargé qu'une fois."""
 
-    def __init__(self, url, block=BLOCK, fetch=None, size=None, blocks=None, length=None):
+    def __init__(self, url, block=BLOCK, fetch=None, tail=None, blocks=None, length=None):
         self.url = url
         self.block = block
         self._fetch = fetch or fetch_range  # lus à l'appel : les essais remplacent le réseau
-        self._size = size or fetch_size
+        self._tail = tail or fetch_tail
         self.blocks = dict(blocks or {})
         self.length = length
         self.downloaded = 0  # octets reçus du réseau
         self.requests = 0
+        self.error = None  # la dernière erreur du réseau, que omfiles pourrait déguiser en "grandeur absente"
         self._lock = threading.Lock()
+        self._size_lock = threading.Lock()
         self._pending = {}
 
     def size(self, path=None):
-        if self.length is None:
-            self.length = self._size(self.url)
+        """La taille du fichier. Inconnue, elle vient de la première requête, qui demande le dernier bloc (la fin du
+        fichier, que omfiles lit d'abord) : ce bloc est gardé, rien n'est perdu."""
+        with self._size_lock:
+            if self.length is None:
+                try:
+                    data, total = self._tail(self.url, self.block)
+                except Exception as error:
+                    self.error = error
+                    raise
+                start = total - len(data)
+                with self._lock:
+                    self.downloaded += len(data)
+                    self.requests += 1
+                    for number in range(-(-start // self.block), (total - 1) // self.block + 1):
+                        offset = number * self.block - start
+                        self.blocks[number] = data[offset:offset + self.block]
+                self.length = total
         return self.length
 
     def _download(self, first, last):
@@ -109,6 +169,9 @@ class RangeSource:
             try:
                 for a, z in runs(mine):
                     self._download(a, z)
+            except Exception as error:
+                self.error = error
+                raise
             finally:
                 with self._lock:
                     for number in mine:
@@ -163,8 +226,16 @@ def read_native(source, name, open_reader=open_om):
         try:
             child = reader.get_child_by_name(name)
         except (ValueError, KeyError):
+            if getattr(source, "error", None) is not None:
+                raise source.error  # une coupure du réseau, pas une grandeur absente
             return None
-        return np.asarray(child.read_array(tuple(slice(None) for _ in child.shape)), dtype=np.float32).reshape(-1)
+        try:
+            values = child.read_array(tuple(slice(None) for _ in child.shape))
+        except Exception:
+            if getattr(source, "error", None) is not None:
+                raise source.error from None  # omfiles l'enveloppe dans une RuntimeError : on rend l'erreur du réseau
+            raise
+        return np.asarray(values, dtype=np.float32).reshape(-1)
     finally:
         reader.close()
 
@@ -181,19 +252,19 @@ class NativeReader:
     """Une heure native, ouverte : [prefetch] (les grandeurs des familles) sont lues en parallèle dès l'ouverture, les
     autres à la demande. [weights_for(cells)] rend les poids du regrillage pour une grille de [cells] centres."""
 
-    def __init__(self, url, weights_for, prefetch=(), local=None, workers=WORKERS, block=BLOCK, fetch=None, size=None,
+    def __init__(self, url, weights_for, prefetch=(), local=None, workers=WORKERS, block=BLOCK, fetch=None, tail=None,
                  open_reader=open_om):
         blocks, length, kept_block = RangeSource.load(local) if local and os.path.exists(local) else (None, None, None)
         if kept_block not in (None, block):
             blocks, length = None, None
-        self.source = RangeSource(url, block, fetch, size, blocks, length)
+        self.source = RangeSource(url, block, fetch, tail, blocks, length)
         self.local = local
         self.weights_for = weights_for
         self.open_reader = open_reader
         self.native = {}
         self.grids = {}
         if prefetch:
-            self.source.size()  # une seule demande de la taille, avant les fils
+            self.source.size()  # la taille et la fin du fichier, une fois, avant les fils
             with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as pool:
                 for name, values in zip(prefetch, pool.map(lambda n: read_native(self.source, n, open_reader), prefetch)):
                     self.native[name] = values

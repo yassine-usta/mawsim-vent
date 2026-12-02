@@ -107,15 +107,26 @@ jobs:
           key: feu-${{ steps.jour.outputs.jour }}-
           restore-keys: feu-${{ steps.jour.outputs.jour }}-
 
-      # Les poids du regrillage de la grille native d'ICON (regrille.py, environ 115 Mo, et les coordonnées des triangles,
-      # 18 Mo) : calculés une fois, en une à deux minutes, puis gardés dans le cache d'Actions. La clé suit regrille.py :
-      # une méthode changée les refait. Sans cache (expiré après sept jours sans passage), prepare.py les recalcule.
+      # Les poids du regrillage de la grille native d'ICON (regrille.py ; plus proche voisin seul, 16 Mio, et les
+      # coordonnées des triangles, 18 Mo) : calculés une fois, en quelques secondes, puis gardés dans le cache d'Actions.
+      # La clé suit regrille.py (une méthode changée les refait) et l'ETag des coordonnées chez Open-Meteo (une grille
+      # republiée les refait). ETag illisible : le dernier cache de ce regrille.py est repris, et prepare.py vérifie
+      # lui-même. Sans cache (expiré après sept jours sans passage), prepare.py les recalcule.
+      - name: ETag des coordonnées d'ICON
+        id: coordonnees
+        if: steps.nouveau.outputs.publier == 'oui'
+        run: |
+          etag=$(curl -sfI --retry 3 "https://openmeteo.s3.us-west-2.amazonaws.com/data/$MODELE/static/coordinates.om" \
+            | tr -d '\r"' | awk 'tolower($1) == "etag:" {print $2}' || true)
+          echo "etag=${etag:-inconnu}" >> "$GITHUB_OUTPUT"
+
       - uses: actions/cache/restore@v6
         id: poids-avant
         if: steps.nouveau.outputs.publier == 'oui'
         with:
           path: poids-icon
-          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}
+          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-${{ steps.coordonnees.outputs.etag }}
+          restore-keys: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-
 
       - name: Préparer les tuiles
         if: steps.nouveau.outputs.publier == 'oui'
@@ -126,10 +137,10 @@ jobs:
       # Des poids calculés dans ce passage sont gardés, même si la préparation a échoué plus loin (ils sont écrits en
       # entier ou pas du tout).
       - uses: actions/cache/save@v6
-        if: "!cancelled() && steps.nouveau.outputs.publier == 'oui' && steps.poids-avant.outputs.cache-hit != 'true' && hashFiles('poids-icon/poids-*.npz') != ''"
+        if: "!cancelled() && steps.nouveau.outputs.publier == 'oui' && steps.poids-avant.outputs.cache-hit != 'true' && steps.coordonnees.outputs.etag != 'inconnu' && hashFiles('poids-icon/poids-*.npz') != ''"
         with:
           path: poids-icon
-          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}
+          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}-${{ steps.coordonnees.outputs.etag }}
 
       # Une nouvelle clé seulement si les tuiles du feu ont été refaites (leur entrée a changé).
       - name: Clé du feu

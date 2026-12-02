@@ -13,3 +13,5 @@ stations-etat/
 cloudflare-envoi-stations/
 poids/
 poids-icon/
+cache/
+*.blocs.npz
