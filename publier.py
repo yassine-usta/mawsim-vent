@@ -18,9 +18,11 @@ Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par fami
     les fichiers statiques ne répondent pas aux requêtes partielles (Range), si bien qu'une archive de tuiles ne
     pourrait être lue que par du code, compté dans les 100 000 requêtes par jour de l'offre gratuite. Les tuiles
     restent donc des fichiers à part, servis gratuitement et sans plafond, une requête par tuile comme sur Pages.
-  - Chaque famille vit dans le Worker "mawsim-<famille>" (WORKERS), sous le même chemin que sur Pages : l'adresse d'une
-    tuile est le champ "base" de son entrée d'index suivi de son gabarit "path" rempli. Ces deux champs, "base" et
-    "fingerprint" (l'empreinte des tuiles de la famille), ne sont ajoutés qu'à l'index publié sur Cloudflare.
+  - Chaque famille vit dans le Worker "mawsim-<famille>" (WORKERS), sous un dossier à son empreinte : l'adresse d'une
+    tuile est le champ "base" de son entrée d'index suivi de son gabarit "path" rempli, et ce gabarit commence par
+    l'empreinte ("<empreinte>/t/{time}/..."). Une app qui tient encore l'index d'avant reçoit un 404 net au lieu de
+    mêler deux calculs, et relit l'index. Les champs "base" et "fingerprint" (l'empreinte des tuiles de la famille), et
+    le "path" préfixé, ne sont écrits que dans l'index publié sur Cloudflare.
   - Les tuiles publiées sont celles de la préparation, octet pour octet (liens durs ou copies du dossier du site).
   - Une famille nouvelle a son Worker d'elle-même ("mawsim-<clé d'index>"). Garde : une famille de plus de
     MARGE_FICHIERS fichiers (15 000, sous les 20 000 permis) ou un fichier de plus de 25 Mio n'est pas envoyée, et elle
@@ -168,6 +170,7 @@ WRANGLER_DELAI = 900  # secondes : un envoi bloqué compte comme un échec
 AGENT = "mawsim-atelier"  # workers.dev refuse les clients sans nom (contrôle d'intégrité du navigateur)
 SOUS_DOMAINE_ESSAI = "exemple.workers.dev"
 EMPREINTE = "empreinte.json"  # dans chaque Worker de famille : ce qu'il sert, relu avant de décider d'un envoi
+DISPOSITION = "empreinte/chemin"  # tuiles rangées sous le dossier de leur empreinte (chemins versionnés)
 # En-têtes des fichiers servis (_headers). Les tuiles gardent leur chemin d'un calcul à l'autre : dix minutes, comme
 # GitHub Pages aujourd'hui. L'index change à chaque calcul : une minute.
 EN_TETES_TUILES = "/*\n  ! Cache-Control\n  Cache-Control: public, max-age=600\n"
@@ -250,9 +253,15 @@ def write_worker(folder, worker, headers):
         json.dump(worker_config(worker), out, indent=1)
 
 
+def versioned(tiles, relative):
+    """Le chemin d'un fichier de famille dans son Worker : sous le dossier de l'empreinte de ses tuiles."""
+    return f"{tiles}/{relative}"
+
+
 def deployment_fingerprint(tiles, worker, headers):
-    """L'empreinte de ce que sert un Worker de famille : ses tuiles, ses en-têtes et sa configuration."""
-    text = json.dumps({"tiles": tiles, "headers": headers, "config": worker_config(worker)}, sort_keys=True)
+    """L'empreinte de ce que sert un Worker de famille : ses tuiles, leur disposition, ses en-têtes et sa configuration.
+    La disposition (DISPOSITION) compte : un Worker qui sert les mêmes tuiles à d'autres chemins est renvoyé."""
+    text = json.dumps({"tiles": tiles, "layout": DISPOSITION, "headers": headers, "config": worker_config(worker)}, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
@@ -276,14 +285,15 @@ def bundle_family(site, envoi, key, entry, suffix):
         total += size
     target = os.path.join(envoi, worker)
     write_worker(target, worker, EN_TETES_TUILES)
-    for relative in files:
-        place_file(os.path.join(site, *relative.split("/")), os.path.join(target, "public", *relative.split("/")))
     tiles = fingerprint(site, files)
+    for relative in files:
+        place_file(os.path.join(site, *relative.split("/")), os.path.join(target, "public", *versioned(tiles, relative).split("/")))
     deployed = deployment_fingerprint(tiles, worker, EN_TETES_TUILES)
     with open(os.path.join(target, "public", EMPREINTE), "w", encoding="utf-8") as out:
         json.dump({"empreinte": deployed, "tuiles": tiles}, out)
     return {"key": key, "label": label, "worker": worker, "folder": target, "files": len(files), "bytes": total,
-            "base": base_url(worker, suffix), "fingerprint": tiles, "deployed": deployed}
+            "base": base_url(worker, suffix), "fingerprint": tiles, "deployed": deployed,
+            "path": versioned(tiles, entry["path"])}
 
 
 def get_entry(index, key):
@@ -483,7 +493,8 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
             print(f"Famille {WORKERS.get(key, key)} NON ENVOYÉE, les autres partent : {error}", flush=True)
             refused[key] = str(error)
     for family in families:
-        set_entry(index, family["key"], {**get_entry(index, family["key"]), "base": family["base"], "fingerprint": family["fingerprint"]})
+        set_entry(index, family["key"], {**get_entry(index, family["key"]), "base": family["base"], "fingerprint": family["fingerprint"],
+                                         "path": family["path"]})
 
     if live is None and not options.sans_envoi:
         live = fetch_live(suffix, read)

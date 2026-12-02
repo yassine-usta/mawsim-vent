@@ -449,7 +449,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | Worker | Contenu |
 |--------|---------|
 | `mawsim-index` | `index.json` |
-| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
@@ -458,8 +458,11 @@ l'adresse `https://<worker>.<sous-domaine du compte>.workers.dev/`.
 
 L'index publié sur Cloudflare est celui de la préparation, plus deux champs par famille (à la racine pour le vent,
 dans chaque entrée de `layers` pour les autres) : `base`, l'adresse du Worker de la famille, et `fingerprint`,
-l'empreinte de ses tuiles. L'adresse d'une tuile est `base` suivi de `path` rempli. L'index de GitHub Pages ne change
-pas.
+l'empreinte de ses tuiles. Son `path` est celui du site précédé de cette empreinte (**chemins versionnés**,
+`"<empreinte>/t/{time}/{level}/{row}-{col}.png"`) : l'adresse d'une tuile est `base` suivi de `path` rempli, et l'app
+le remplit sans rien savoir de l'empreinte. Un nouveau calcul d'une famille change donc toutes ses adresses. Les
+entrées sans tuiles à elles (stations, satellite à manifeste, familles `kept` reprises de l'index en ligne) ne sont pas
+touchées. L'index de GitHub Pages ne change pas.
 
 `publier.py --cible cloudflare` :
 
@@ -489,13 +492,14 @@ on la découpera **par niveaux** : les niveaux 0 à 2 dans `mawsim-<famille>`, l
 (au besoin découpé par bandes de lignes), et l'entrée d'index gagnera un champ `level_bases` (`{"3": adresse}`) que
 l'app lira avant `base`. Une même tuile reste alors toujours dans le même Worker, d'un calcul à l'autre.
 
-Les chemins portent l'heure de validité, pas le calcul. Entre l'envoi des familles et celui de l'index (les minutes de
-l'envoi), un app qui tient l'index d'avant ne peut manquer que les heures que le nouveau calcul n'a plus : les 6
-premières heures de l'ancien calcul pour les familles d'ICON (et pour l'UV et la poussière, qui partent du même
-calcul), une heure de l'eau, deux des courants, la veille du feu au changement de jour. Toutes sont déjà passées à ce moment-là. L'index part toujours en dernier, il garde l'entrée en
-ligne d'une famille ratée, et une famille n'est sautée que si son Worker sert déjà l'empreinte voulue : l'index publié
-ne cite donc que des heures que les Workers servent, hors des minutes de l'envoi. Le trou ne persiste que si le job est
-coupé entre les deux, et seulement jusqu'au passage suivant.
+Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index (2 min 17 s
+au plus pour le vent, envoyé le premier, le 2 décembre 2026 à 12 h), une app qui tient l'index d'avant reçoit un 404
+net pour cette famille, au lieu de tuiles d'un autre calcul au même chemin (le vent de 12 h sous les heures de l'index
+de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. L'index part toujours en dernier, il garde
+l'entrée en ligne d'une famille ratée (son `path` compris, que son Worker sert encore), et une famille n'est sautée que
+si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION` entre dans l'empreinte d'envoi : un
+Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des
+minutes de l'envoi. Le trou ne persiste que si le job est coupé entre les deux, et seulement jusqu'au passage suivant.
 
 Familles faites une fois (par exemple un relief) : elles auront leur propre Worker, envoyé seulement quand on les
 refait. Leur entrée d'index porte `"kept": true`, et chaque passage la reprend de l'index en ligne sans toucher à leur

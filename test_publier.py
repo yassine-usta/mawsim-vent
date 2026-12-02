@@ -2,6 +2,7 @@
 préparation octet pour octet, l'index en dernier, et ne casse pas l'index en ligne quand un envoi échoue."""
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -170,8 +171,9 @@ def test_the_workers_follow_the_families():
 
 
 def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
-    """Chaque fichier du site est servi par un seul Worker, au même chemin, avec les mêmes octets ; chaque tuile de
-    l'index se retrouve en suivant base + path de son entrée ; les entrées ne gagnent que base et fingerprint."""
+    """Chaque fichier du site est servi par un seul Worker, sous le dossier de l'empreinte de sa famille, avec les mêmes
+    octets ; chaque tuile de l'index se retrouve en suivant base + path de son entrée ; les entrées ne gagnent que base
+    et fingerprint, et leur path est celui du site préfixé par l'empreinte."""
     envoi = options(tmp_path).dossier
     assert publier.main([site, "--cible", "cloudflare", "--dossier", envoi, "--sans-envoi"]) == 0
     index = published_index(envoi)
@@ -184,8 +186,9 @@ def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
                 continue
             assert relative not in served, f"{relative} servi par deux Workers"
             served[relative] = worker
-            assert read_bytes(os.path.join(public, *relative.split("/"))) == read_bytes(os.path.join(site, *relative.split("/")))
-    assert sorted(served) == [f for f in all_files(site) if f != "index.json"]
+            original = relative.split("/", 1)[1]  # sans le dossier de l'empreinte
+            assert read_bytes(os.path.join(public, *relative.split("/"))) == read_bytes(os.path.join(site, *original.split("/")))
+    assert sorted(name.split("/", 1)[1] for name in served) == [f for f in all_files(site) if f != "index.json"]
 
     with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
         prepared = json.load(source)
@@ -202,8 +205,9 @@ def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
                         assert served.get(relative.replace(os.sep, "/")) == worker, f"{key} : {relative} n'est pas chez {worker}"
                         checked += 1
         before = prepared if key is None else prepared["layers"][key]
-        after = {name: value for name, value in entry.items() if name not in ("base", "fingerprint", "layers")}
-        assert after == {name: value for name, value in before.items() if name != "layers"}
+        assert entry["path"] == f"{entry['fingerprint']}/{before['path']}"
+        after = {name: value for name, value in entry.items() if name not in ("base", "fingerprint", "path", "layers")}
+        assert after == {name: value for name, value in before.items() if name not in ("path", "layers")}
     assert checked == len(served)  # chaque fichier servi est une tuile décrite par l'index
 
 
@@ -251,6 +255,92 @@ def test_a_changed_tile_changes_the_fingerprint(site, tmp_path, suffix):
     again = FakeWrangler(served=first.served)
     assert publish(site, tmp_path, again, live) == 0
     assert again.sent == ["mawsim-air", "mawsim-index"]
+
+
+def test_the_tiles_live_under_the_folder_of_their_fingerprint(site, tmp_path, suffix):
+    """Chemins versionnés : le path de chaque famille commence par son empreinte, et son Worker range ses tuiles sous ce
+    dossier. Le gabarit après l'empreinte reste celui du site : l'app le remplit sans rien savoir de plus."""
+    prepared = {key: entry["path"] for key, entry in publier.site_families(layers_of_index(site))}
+    publish(site, tmp_path, FakeWrangler(), {})
+    envoi = options(tmp_path).dossier
+    index = published_index(envoi)
+    for key, entry in publier.site_families(index):
+        prefix, template = entry["path"].split("/", 1)
+        assert prefix == entry["fingerprint"] and template == prepared[key]
+        public = os.path.join(envoi, publier.worker_name(key), "public")
+        assert sorted(os.listdir(public)) == sorted([prefix, "_headers", publier.EMPREINTE])
+
+
+def test_a_new_calculation_moves_the_tiles_to_a_new_folder(site, tmp_path, suffix):
+    """Un calcul nouveau d'une famille change son empreinte, donc son dossier : l'index d'avant ne cite plus aucune de ses
+    tuiles dans le Worker renvoyé (404 net), au lieu de tuiles d'un autre calcul au même chemin."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    old = published_index(options(tmp_path).dossier)
+    tile = os.path.join(site, "a", "2026112106", "0", "0-0.png")
+    data = bytearray(read_bytes(tile))
+    data[-1] ^= 1
+    os.remove(tile)
+    with open(tile, "wb") as out:
+        out.write(data)
+    assert publish(site, tmp_path, FakeWrangler(served=first.served), old) == 0
+    new = published_index(options(tmp_path).dossier)
+    assert new["layers"]["air"]["path"] != old["layers"]["air"]["path"]
+    public = os.path.join(options(tmp_path).dossier, "mawsim-air", "public")
+    assert not os.path.exists(os.path.join(public, old["layers"]["air"]["fingerprint"]))
+    assert os.path.isdir(os.path.join(public, new["layers"]["air"]["fingerprint"]))
+    # Le vent n'a pas changé : même empreinte, même chemin, pas renvoyé.
+    assert new["path"] == old["path"]
+
+
+def test_workers_laid_out_before_versioned_paths_are_sent_again(site, tmp_path, suffix):
+    """Un Worker qui sert les mêmes tuiles à l'ancienne place (sans dossier d'empreinte) n'est pas "inchangé" : l'index
+    nouveau citerait des chemins qu'il n'a pas. Son empreinte d'envoi d'avant, sans la disposition, fait tout renvoyer."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    for url, served in first.served.items():
+        worker = urllib.parse.urlsplit(url).hostname.split(".")[0]
+        text = json.dumps({"tiles": served["tuiles"], "headers": publier.EN_TETES_TUILES, "config": publier.worker_config(worker)}, sort_keys=True)
+        served["empreinte"] = hashlib.sha256(text.encode()).hexdigest()[:32]  # la formule d'avant les chemins versionnés
+    again = FakeWrangler(served=first.served)
+    assert publish(site, tmp_path, again, published_index(options(tmp_path).dossier)) == 0
+    assert sorted(again.sent) == sorted(first.sent)
+
+
+def test_a_failed_family_keeps_the_versioned_path_its_worker_still_serves(site, tmp_path, suffix):
+    """Un calcul nouveau dont l'envoi échoue : l'index garde l'entrée en ligne, path compris (l'ancien dossier, que le
+    Worker sert encore), jamais le path du calcul qui n'est pas parti."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    live = published_index(options(tmp_path).dossier)
+    tile = os.path.join(site, "a", "2026112106", "0", "0-0.png")
+    data = bytearray(read_bytes(tile))
+    data[-1] ^= 1
+    os.remove(tile)
+    with open(tile, "wb") as out:
+        out.write(data)
+    assert publish(site, tmp_path, FakeWrangler(failing={"mawsim-air"}, served=first.served), live) == 1
+    air = published_index(options(tmp_path).dossier)["layers"]["air"]
+    assert air == live["layers"]["air"]
+    assert air["path"].startswith(live["layers"]["air"]["fingerprint"] + "/")
+
+
+def test_entries_without_tiles_are_left_as_they_are(site, tmp_path, suffix):
+    """Les entrées sans tuiles à elles (stations, satellite à manifeste, familles faites une fois) ne sont pas touchées :
+    ni dossier d'empreinte, ni path ajouté."""
+    satellite = {"kind": "satellite", "base": "https://mawsim-satellite.essai.workers.dev/", "latest": "satellite.json", "kept": True}
+    stations = {"kind": "stations", "base": "https://mawsim-stations.essai.workers.dev/", "latest": "latest.json", "kept": True}
+    live = {"run": "2026-11-21T00:00Z", "layers": {"relief": kept_entry(), "satellite": satellite, "stations": stations}}
+    publish(site, tmp_path, FakeWrangler(), live)
+    layers = published_index(options(tmp_path).dossier)["layers"]
+    assert layers["relief"] == kept_entry()
+    assert layers["satellite"] == satellite
+    assert layers["stations"] == stations
+
+
+def layers_of_index(site):
+    with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
+        return json.load(source)
 
 
 def test_a_failed_layer_keeps_its_online_entry(site, tmp_path, suffix):
