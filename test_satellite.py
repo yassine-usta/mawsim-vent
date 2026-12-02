@@ -542,3 +542,58 @@ def test_lectures_jour_nuit_et_infrarouge_absent():
     piece, rain_reader, _ = fake_reads(ir=False)
     with pytest.raises(lecture.ImageAbsente):
         sat.read_inputs(t("2026-12-02T12:40"), read_piece=piece, read_rain=rain_reader, log=lambda *_: None)
+
+
+def test_attente_de_l_image_par_les_capacites_fraiches():
+    caps = iter(["2026-12-02T12:30", "2026-12-02T12:30", "2026-12-02T12:40"])
+    urls = []
+
+    class Response(io.BytesIO):
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(url, timeout=60):
+        urls.append(url)
+        return Response(f'<Dimension name="time" default="{next(caps)}:00Z" units="ISO8601">'.encode())
+
+    now = [1000.0]
+    found = lecture.wait_for(t("2026-12-02T12:40"), deadline=2000, pause=15, opener=opener, clock=lambda: now[0],
+                             sleep=lambda s: now.__setitem__(0, now[0] + s))
+    assert found == t("2026-12-02T12:40")
+    assert len(urls) == 3 and len(set(urls)) == 3  # une adresse nouvelle à chaque relecture : pas la copie du cache
+    caps = iter(["2026-12-02T12:30"] * 10)
+    assert lecture.wait_for(t("2026-12-02T12:40"), deadline=1040, pause=15, opener=opener, clock=lambda: now[0],
+                            sleep=lambda s: now.__setitem__(0, now[0] + s)) is None
+
+
+def test_disque_lu_rapporte_aux_points_du_niveau_1():
+    grid = calc.DISQUE_LU
+    lats = np.repeat(grid.lats()[:, None], 3, axis=1)
+    g1 = calc.disc_to_g1(np.pad(lats, ((0, 0), (0, grid.nlon - 3)), mode="edge"))
+    assert g1.shape == calc.G1.shape
+    assert g1[:, 0] == pytest.approx(calc.G1.lats(), abs=1e-3)  # chaque point du niveau 1 au même lieu
+    assert calc.disc_to_g1(None) is None
+
+
+def test_image_absente_notee_seulement_si_elle_est_vieille(tmp_path, monkeypatch):
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+
+    def missing(moment, t2m, read_knot, log=print):
+        raise lecture.Voisine("le serveur a pris l'heure d'avant")
+
+    passage = make_passage(tmp_path, {})
+    fresh = dt.datetime.now(UTC).replace(second=0, microsecond=0) - dt.timedelta(minutes=20)
+    assert sat.process(passage, fresh, "index", log=lambda *_: None, compute=missing) is None
+    assert passage.absent == set()  # toute neuve : relue plus tard
+    old = fresh - dt.timedelta(hours=1)
+    assert sat.process(passage, old, "index", log=lambda *_: None, compute=missing) is None
+    assert passage.absent == {sat.fmt(old)}
+
+    def striped(moment, t2m, read_knot, log=print):
+        raise sat.Rayee("rangée claire")
+
+    assert sat.process(passage, fresh, "index", log=lambda *_: None, compute=striped) is None
+    assert sat.fmt(fresh) in passage.absent  # rayée : jamais relue

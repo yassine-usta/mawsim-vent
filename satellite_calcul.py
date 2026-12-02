@@ -12,6 +12,7 @@ L'opacité se calcule sur ces trois grilles, avec un fond de ciel clair à leur 
 des trois canaux de sortie (opacité, gris de l'infrarouge, pluie).
 """
 import math
+import os
 
 import numpy as np
 from PIL import Image
@@ -69,13 +70,27 @@ def level_grid(identifier):
                   -180 + lv["col_min"] * side, -180 + (lv["col_max"] + 1) * side, lv["step"])
 
 
-# Les grilles de calcul (voir en tête) et la grille de lecture du disque (0,02°, un point de plus de chaque côté pour la
-# moyenne des bords).
+# Les grilles de calcul (voir en tête) et la grille de lecture du disque : 0,02° (contrat, 6.3), un point de plus de chaque
+# côté pour la moyenne des bords. SATELLITE_PAS_DISQUE=0.04 lit le disque directement aux points du niveau 1 (sans moyenne :
+# le serveur interpole, ce que le contrat n'admet qu'après vérification ; voir le rapport A7) et divise sa lecture par quatre.
 G4 = level_grid(4)
 G3 = level_grid(3)
 G1 = level_grid(1)
 G4.nom, G3.nom, G1.nom = "g4", "g3", "g1"
-DISQUE_LU = Grille("disque", G1.lat_s - 0.02, G1.lat_n + 0.02, G1.lon_o - 0.02, G1.lon_e + 0.02, 0.02)
+PAS_DISQUE = float(os.environ.get("SATELLITE_PAS_DISQUE", "0.02"))
+FACTEUR_DISQUE = int(round(G1.step / PAS_DISQUE))
+_MARGE_DISQUE = PAS_DISQUE if FACTEUR_DISQUE > 1 else 0.0
+DISQUE_LU = Grille("disque", G1.lat_s - _MARGE_DISQUE, G1.lat_n + _MARGE_DISQUE, G1.lon_o - _MARGE_DISQUE, G1.lon_e + _MARGE_DISQUE,
+                   PAS_DISQUE)
+
+
+def disc_to_g1(values):
+    """Le disque lu, rapporté aux points du niveau 1 : moyenne des points fins (6.3), ou tel quel au pas de 0,04°."""
+    if values is None:
+        return None
+    if FACTEUR_DISQUE == 1:
+        return np.asarray(values, dtype=np.float32)
+    return average_down(values, FACTEUR_DISQUE, FACTEUR_DISQUE // 2, FACTEUR_DISQUE // 2, G1.nlat, G1.nlon)
 
 
 def tiles_of(identifier):

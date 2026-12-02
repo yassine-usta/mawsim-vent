@@ -173,9 +173,12 @@ def rain_on(values, north_edge, west_edge, step_lat, step_lon, lats, lons):
     return bilinear(values, rr, cc)
 
 
-def latest_time(opener=_open):
-    """La dernière image de l'infrarouge parue (capacités, valeur par défaut de la dimension du temps)."""
-    with opener(CAPACITES, timeout=60) as response:
+def latest_time(opener=_open, clock=time.time):
+    """La dernière image de l'infrarouge parue (capacités, valeur par défaut de la dimension du temps). Les capacités passent
+    par un cache Varnish de 120 s (en-tête "cache-control: public, max-age=120", relevé du 2 décembre 2026) : une image
+    nouvelle y paraîtrait jusqu'à 2 minutes plus tard. Un paramètre qui change toutes les 15 s fait lire la réponse fraîche,
+    une fois par relecture, sans charger davantage le serveur."""
+    with opener(f"{CAPACITES}&mawsim={int(clock() // 15)}", timeout=60) as response:
         text = response.read().decode("utf-8", "replace")
     found = re.search(r'name="time"\s+default="(\d{4}-\d\d-\d\dT\d\d:\d\d)', text)
     if not found:
@@ -188,7 +191,7 @@ def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=
     [clock]). Rend la dernière heure parue (>= moment), ou None à l'échéance."""
     while True:
         try:
-            last = latest_time(opener)
+            last = latest_time(opener, clock)
             if last >= moment:
                 return last
         except (OSError, urllib.error.URLError) as error:

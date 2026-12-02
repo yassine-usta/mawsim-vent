@@ -47,6 +47,7 @@ FENETRE_FINE = dt.timedelta(hours=6)  # 36 images à 10 minutes (5)
 FENETRE_HORAIRE = dt.timedelta(hours=72)  # puis les heures rondes jusqu'à 72 h
 ATTENTE = 9 * 60  # secondes d'attente au plus de l'image suivante
 RATTRAPAGE_AVANT = 5 * 60  # un rattrapage seulement si le passage a duré moins que cela
+ABSENTE_APRES = dt.timedelta(minutes=40)  # une image manquante plus vieille que cela n'est plus relue
 BANDE = 1000  # lignes par fichier du fond de ciel clair
 AGENT = "mawsim-atelier (satellite)"
 SOURCE = "Contient des données Meteosat modifiées, EUMETSAT {an} (CC BY 4.0) ; pluie : H SAF (EUMETSAT)"
@@ -324,7 +325,7 @@ def compute_image(moment, t2m, read_knot, read=read_inputs, log=print):
     durations["lecture"] = time.time() - started
 
     started = time.time()
-    disc_g1 = [None if a is None else calc.average_down(a, 2, 1, 1, calc.G1.nlat, calc.G1.nlon) for a in (vis_disc, gray_disc)]
+    disc_g1 = [calc.disc_to_g1(a) for a in (vis_disc, gray_disc)]
     sources = {"g3": (vis3, gray3, europe), "g1": (disc_g1[0], disc_g1[1], disc)}
     if gray4 is not None:
         sources["g4"] = (vis4, gray4, europe)
@@ -478,13 +479,14 @@ def process(passage, moment, t2m_url, log=print, compute=compute_image):
         return None
     try:
         levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, log=log)
-    except lecture.Voisine as error:
-        log(f"{fmt(moment)} : {error} ; image absente, pas de voisine à sa place")
-        passage.absent.add(fmt(moment))
-        return None
     except lecture.ImageAbsente as error:
-        log(f"{fmt(moment)} : absente chez EUMETView ({error})")
-        passage.absent.add(fmt(moment))
+        # Une image toute neuve peut être dans les capacités avant d'être servie partout : elle n'est notée absente (plus
+        # relue) que si elle a plus de ABSENTE_APRES ; sinon un passage suivant la rattrape.
+        old = dt.datetime.now(dt.timezone.utc) - moment > ABSENTE_APRES
+        kind = "voisine rendue à sa place" if isinstance(error, lecture.Voisine) else "absente chez EUMETView"
+        log(f"{fmt(moment)} : {kind} ({error}) ; {'notée absente' if old else 'à relire plus tard'}, pas de voisine à sa place")
+        if old:
+            passage.absent.add(fmt(moment))
         return None
     except Rayee as error:
         log(f"{fmt(moment)} : image rayée, sautée ({error})")
