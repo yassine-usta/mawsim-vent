@@ -750,7 +750,7 @@ def tiles_per_hour(steps):
 
 def test_the_biggest_pass_fits_the_margin(monkeypatch):
     """Au plus gros passage prévu, chaque famille tient sous la marge de 15 000 fichiers (elle-même sous les 20 000 d'un
-    Worker). Heures et niveaux tirés du code des familles, avec le pas horaire porté à 78 h."""
+    Worker). Heures et niveaux tirés du code des familles (pas horaire de 78 h)."""
     import datetime as dt
 
     import feu
@@ -764,9 +764,8 @@ def test_the_biggest_pass_fits_the_margin(monkeypatch):
     run = dt.datetime(2026, 11, 22, 0, tzinfo=dt.timezone.utc)
     hourly = lambda start, hours: [f"{start + dt.timedelta(hours=h):{fmt}}" for h in range(hours + 1)]  # noqa: E731
 
-    monkeypatch.setattr(source_icon, "HOURLY_HOURS", 78)
+    assert source_icon.HOURLY_HOURS == source_cams.HOURLY_HOURS == 78
     icon_hours = len(source_icon.wanted_times(run, hourly(run, source_icon.LAST_HOUR), outils.parse_time))
-    monkeypatch.setattr(source_cams, "HOURLY_HOURS", 78)
     cams_times = source_cams.wanted_times(hourly(run, 120), run, outils.parse_time)  # CAMS du même calcul : le plus long
     sea = cur = 0
     for minutes in range(0, 24 * 60, 10):

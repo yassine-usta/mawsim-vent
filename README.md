@@ -106,8 +106,9 @@ Sens de `received` selon la famille :
 - mer et courants (`sea`, `current`) : l'heure où la préparation a lu leur `latest.json`, propre à chaque modèle ;
 - feu (`fire`) : l'heure de fabrication des tuiles (`built` de `fire.json`), gardée tant que le cache du jour est repris.
 
-Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
-jours et demi.
+Heures préparées : heure par heure sur 78 h après le calcul (tout ce qu'ICON calcule à l'heure), puis toutes les trois
+heures jusqu'à sept jours et demi, soit 113 heures par calcul (93 avec les 48 h d'avant décembre 2026). Un calcul suivi
+par l'app a au plus 30 heures : les 48 heures de sa frise, au pas d'une heure, tombent toujours dans la partie horaire.
 
 ## ICON sur sa grille native
 
@@ -205,7 +206,7 @@ exemples) est tenue à côté de l'application.
   épaisseur optique des aérosols (`aerosol_optical_depth`, racine jusqu'à 5) ; bleu, 0. CAMS ne calcule la poussière que
   toutes les trois heures (les fichiers des heures intermédiaires ne l'ont pas) : `d/` n'a que les heures rondes de 3 en 3.
 - `u/` (UV) : rouge, indice UV (`uv_index`) ; vert, indice UV par ciel clair (`uv_index_clear_sky`) ; au dixième
-  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 48 h à partir du calcul d'ICON, puis toutes les trois
+  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 78 h à partir du calcul d'ICON, puis toutes les trois
   heures, comme les familles d'ICON.
 
 Deux niveaux de tuiles seulement, ceux du vent à 1° (niveau 0) et à 0,5° (niveau 1) : la grille de CAMS est à 0,4°, un niveau
