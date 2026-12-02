@@ -284,11 +284,13 @@ jours et demi (43 heures). La liste ne dépend que du calcul, pas de l'heure du 
 exactement les mêmes fichiers, et `publier.py` ne renvoie pas le Worker (son empreinte est la même). Les tuiles d'une heure sont
 `w/AAAAMMJJHH/<niveau>/<ligne>-<colonne>.png`.
 
-**Poids** (mesure du 2 décembre 2026, calcul de 0 h UTC, voir le rapport A3 pour le détail) : 2,7 Mo par heure, 330 tuiles par
-heure, soit 14 190 fichiers et environ 118 Mo pour un calcul entier. C'est sous la garde de 15 000 fichiers par Worker de
+**Poids** (mesure du 2 décembre 2026, calcul de 0 h UTC, voir le rapport A3 pour le détail) : 2,65 Mio par heure, 330 tuiles par
+heure, soit 14 190 fichiers et 114 Mio (119,5 Mo) pour un calcul entier, dont 86 Mio au niveau le plus fin (12 384 fichiers de 7 Ko
+en moyenne ; le plus gros fichier pèse 30 Ko). C'est sous la garde de 15 000 fichiers par Worker de
 `publier.py` (14 192 avec `_headers` et `empreinte.json`) : la famille a son Worker, `mawsim-vagues`, sans découpage par niveaux.
 Elle ne tient que parce que les heures sont de 3 h puis de 6 h : heure par heure, 330 tuiles dépasseraient la garde dès 46 heures.
-Passer à plus de 45 heures par calcul demandera le découpage par niveaux de la section "Cloudflare" ci-dessous. Une heure demande 27 Mo de téléchargement et 12 s de calcul : le passage entier quelques minutes.
+Passer à plus de 45 heures par calcul demandera le découpage par niveaux de la section "Cloudflare" ci-dessous. Une heure demande 27 Mo de téléchargement et 12 s de calcul : le passage entier a pris 8 à 10 minutes sur un
+ordinateur de bureau (1,15 Go à télécharger : c'est le réseau qui limite, pas le calcul).
 
 **Quand**, côté hébergement : le calcul de 0 h de Météo-France est publié chez Open-Meteo vers 12 h UTC, celui de 12 h vers minuit.
 L'atelier le lit au prochain passage d'ICON (le minuteur ne regarde pas `meteofrance_wave/latest.json`) : jusqu'à 6 heures de
@@ -299,7 +301,7 @@ dès que le calcul de Météo-France est complet reste à faire (couloir H).
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
 Worker de 14 190 fichiers.
 
-Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une trentaine de secondes) ; essais sans réseau :
+Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une demi-minute plus le téléchargement) ; essais sans réseau :
 `python -m pytest test_vagues.py`.
 
 ## Le feu
