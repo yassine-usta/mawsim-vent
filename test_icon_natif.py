@@ -509,7 +509,7 @@ class TestReprisesDuReseau:
 
 
 class TestPasDeTroisHeures:
-    """Les échéances avec la source native : heure par heure jusqu'à 48 h, puis de trois en trois ; le cumul des
+    """Les échéances avec la source native : heure par heure jusqu'à 78 h, puis de trois en trois ; le cumul des
     précipitations couvre une heure tant qu'ICON est horaire (78 h), trois heures ensuite."""
 
     def test_the_native_source_keeps_the_hourly_then_three_hourly_steps(self, tmp_path):
@@ -521,7 +521,7 @@ class TestPasDeTroisHeures:
         ctx = Contexte(out=str(tmp_path), work=str(tmp_path), model="dwd_icon", source="dwd_icon_global_native",
                        latest=latest, run=run)
         hours = [round((valid - run).total_seconds() / 3600) for valid, _ in source_icon.plan(ctx).times]
-        assert hours == list(range(0, 49)) + list(range(51, 181, 3))
+        assert hours == list(range(0, 79)) + list(range(81, 181, 3))
         assert all(origin == run for _, origin in source_icon.plan(ctx).times)
         assert outils.source_url(ctx.dataset, run, run).startswith(f"{outils.SOURCE}/dwd_icon_global_native/")
         precipitations = prepare.load_families(["precipitations"])[0]

@@ -1,5 +1,5 @@
 # Atelier du vent de Mawsim : regarde si Open-Meteo a publié un nouveau calcul d'ICON ; si oui, prépare les
-# tuiles et les publie (GitHub Pages, et Cloudflare quand il est allumé). Sinon, s'arrête en quelques secondes.
+# tuiles et les publie sur Cloudflare. Sinon, s'arrête en quelques secondes.
 #
 # Qui le lance :
 #   - le minuteur de Cloudflare (cloudflare/minuteur), toutes les cinq minutes, par workflow_dispatch, dès qu'un
@@ -8,11 +8,11 @@
 #   - la tâche planifiée ci-dessous, filet de secours si le minuteur se tait ;
 #   - à la main (workflow_dispatch).
 #
-# Trois temps, séparés :
+# Deux temps, séparés :
 #   - preparer : le calcul. Écrit le site dans le dossier "site" (prepare.py) et le dépose en artefact "site".
-#   - publier-pages (puis deployer-pages) : reprend l'artefact, le vérifie (publier.py) et le publie sur GitHub Pages.
-#   - publier-cloudflare : reprend le même artefact et le publie sur les fichiers statiques des Workers de
+#   - publier-cloudflare : reprend l'artefact, le vérifie et le publie sur les fichiers statiques des Workers de
 #     Cloudflare (publier.py --cible cloudflare). Il ne tourne que si la variable du dépôt CLOUDFLARE_ACTIF vaut "oui".
+# GitHub Pages n'est plus publié depuis décembre 2026 : l'app ne lit que Cloudflare.
 name: Vent
 run-name: ${{ inputs.calcul && format('Vent, {0}', inputs.calcul) || 'Vent' }}
 
@@ -32,8 +32,6 @@ on:
 
 permissions:
   contents: read
-  pages: write
-  id-token: write
   actions: write
 
 # Un seul passage à la fois ; celui qui tourne va à son terme.
@@ -67,22 +65,22 @@ jobs:
         with:
           persist-credentials: false
 
-      # Le calcul en ligne est le plus ancien des index publiés : Pages (que lit l'app installée pendant la transition)
-      # et Cloudflare quand il est allumé. Un hébergement resté en retard est ainsi rattrapé au passage suivant.
-      # L'adresse de Cloudflare vient d'un secret : le sous-domaine du compte ne va pas dans ce dépôt public, et son
-      # libellé est masqué dans les journaux.
+      # Le calcul en ligne est celui de l'index de Cloudflare. Son adresse vient d'un secret : le sous-domaine du compte
+      # ne va pas dans ce dépôt public, et son libellé est masqué dans les journaux. Cloudflare éteint (CLOUDFLARE_ACTIF
+      # pas à "oui") : aucun hébergement, rien n'est préparé.
       - name: Y a-t-il un nouveau calcul ?
         id: nouveau
         env:
           SOUS_DOMAINE: ${{ vars.CLOUDFLARE_ACTIF == 'oui' && secrets.CLOUDFLARE_SOUS_DOMAINE || '' }}
           FORCER: ${{ inputs.forcer }}
         run: |
-          pages="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}/index.json"
-          set -- --index "$pages"
-          if [ -n "$SOUS_DOMAINE" ]; then
-            echo "::add-mask::${SOUS_DOMAINE%%.*}"
-            set -- "$@" --index "https://mawsim-index.${SOUS_DOMAINE}/index.json"
+          if [ -z "$SOUS_DOMAINE" ]; then
+            echo "::warning title=Cloudflare éteint::CLOUDFLARE_ACTIF n'est pas à oui, ou le secret CLOUDFLARE_SOUS_DOMAINE manque : aucun hébergement, rien n'est préparé."
+            echo "publier=non" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
+          echo "::add-mask::${SOUS_DOMAINE%%.*}"
+          set -- --index "https://mawsim-index.${SOUS_DOMAINE}/index.json"
           if [ "$FORCER" = "true" ]; then set -- "$@" --forcer; fi
           python3 controle.py --source "$SOURCE" --modele "$MODELE" "$@"
 
@@ -192,7 +190,7 @@ jobs:
           path: feu-cache
           key: ${{ steps.feu-apres.outputs.cle }}
 
-      # Le site préparé, tel quel, pour les jobs de publication (un jour de conservation suffit).
+      # Le site préparé, tel quel, pour le job de publication (un jour de conservation suffit).
       - uses: actions/upload-artifact@v7
         if: steps.nouveau.outputs.publier == 'oui'
         with:
@@ -205,48 +203,8 @@ jobs:
           # Les PNG sont déjà compressés : ne pas les recompresser accélère l'envoi.
           compression-level: 0
 
-  publier-pages:
-    needs: preparer
-    if: needs.preparer.outputs.publier == 'oui'
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-
-      - uses: actions/setup-python@v7
-        with:
-          python-version: "3.12"
-
-      - uses: actions/download-artifact@v8
-        with:
-          name: site
-          path: site
-
-      # Retire d'abord du site les familles que Cloudflare seul sert (publier.CLOUDFLARE_SEUL : les vagues, 114 Mio, que la
-      # limite de 1 Go de Pages ne porterait pas), tuiles et entrée d'index ; puis le vérifie (index lisible, tuiles
-      # présentes) : un site abîmé n'est pas publié. L'artefact "site" des autres jobs garde tout.
-      - name: Vérifier le site
-        run: python publier.py site --cible github-pages
-
-      - uses: actions/upload-pages-artifact@v5
-        with:
-          path: site
-
-  # La mise en ligne vit dans un job à part, comme avant F2. Lancée dans le même job, juste après l'envoi de
-  # l'archive des pages, elle ne la trouvait pas encore (passage du 21 novembre 2026 : "No artifacts named
-  # github-pages were found for this workflow run").
-  deployer-pages:
-    needs: publier-pages
-    runs-on: ubuntu-latest
-    environment:
-      name: github-pages
-      url: ${{ steps.deploiement.outputs.page_url }}
-    steps:
-      - id: deploiement
-        uses: actions/deploy-pages@v5
-
-  # Cloudflare (fichiers statiques des Workers) : même artefact, un Worker par famille plus un pour l'index (voir
-  # publier.py et le README, "Publication"). Tourne à côté de GitHub Pages pendant la transition ; un échec ici ne
-  # retient pas Pages, et inversement.
+  # Cloudflare (fichiers statiques des Workers) : un Worker par famille plus un pour l'index (voir publier.py et le
+  # README, "Publication").
   publier-cloudflare:
     needs: preparer
     if: needs.preparer.outputs.publier == 'oui' && vars.CLOUDFLARE_ACTIF == 'oui'
@@ -277,7 +235,7 @@ jobs:
           name: site
           path: site
 
-      # Vérifie le site comme pour Pages, range chaque famille dans le dossier de son Worker, puis envoie les familles
+      # Vérifie le site, range chaque famille dans le dossier de son Worker, puis envoie les familles
       # qui ont changé (d'après l'empreinte écrite dans chaque Worker) et l'index en dernier.
       - name: Publier sur Cloudflare
         run: |

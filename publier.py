@@ -1,7 +1,6 @@
 """Publie le site que prepare.py a écrit : étape distincte de la préparation, avec ses propres jobs dans vent.yml.
 
-Usage : python publier.py SITE --cible github-pages
-        python publier.py SITE --cible cloudflare [--dossier ENVOI] [--sans-envoi]
+Usage : python publier.py SITE --cible cloudflare [--dossier ENVOI] [--sans-envoi]
         python publier.py SITE --verifier        (vérifie seulement, ne publie nulle part)
 
 L'étape fait deux choses :
@@ -10,27 +9,28 @@ L'étape fait deux choses :
      tuiles de ses premières et dernières heures présentes. Un site abîmé ou incomplet n'est jamais publié ;
   2. elle l'envoie vers la CIBLE choisie (CIBLES).
 
-GitHub Pages : publié par les actions du job "publier-pages" de vent.yml (upload-pages-artifact puis deploy-pages) ;
-ce script n'ajoute rien au dossier.
+GitHub Pages n'est plus publié depuis décembre 2026 : l'app ne lit que Cloudflare.
 
 Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par famille, plus un pour l'index.
   - Pourquoi pas un seul site : un Worker garde au plus 20 000 fichiers par version et le site en compte davantage ; et
     les fichiers statiques ne répondent pas aux requêtes partielles (Range), si bien qu'une archive de tuiles ne
     pourrait être lue que par du code, compté dans les 100 000 requêtes par jour de l'offre gratuite. Les tuiles
-    restent donc des fichiers à part, servis gratuitement et sans plafond, une requête par tuile comme sur Pages.
-  - Chaque famille vit dans le Worker "mawsim-<famille>" (WORKERS), sous le même chemin que sur Pages : l'adresse d'une
-    tuile est le champ "base" de son entrée d'index suivi de son gabarit "path" rempli. Ces deux champs, "base" et
-    "fingerprint" (l'empreinte des tuiles de la famille), ne sont ajoutés qu'à l'index publié sur Cloudflare.
+    restent donc des fichiers à part, servis gratuitement et sans plafond, une requête par tuile.
+  - Chaque famille vit dans le Worker "mawsim-<famille>" (WORKERS), sous un dossier à son empreinte : l'adresse d'une
+    tuile est le champ "base" de son entrée d'index suivi de son gabarit "path" rempli, et ce gabarit commence par
+    l'empreinte ("<empreinte>/t/{time}/..."). Une app qui tient encore l'index d'avant reçoit un 404 net au lieu de
+    mêler deux calculs, et relit l'index. Les champs "base" et "fingerprint" (l'empreinte des tuiles de la famille), et
+    le "path" préfixé, ne sont écrits que dans l'index publié sur Cloudflare.
   - Les tuiles publiées sont celles de la préparation, octet pour octet (liens durs ou copies du dossier du site).
   - Une famille nouvelle a son Worker d'elle-même ("mawsim-<clé d'index>"). Garde : une famille de plus de
     MARGE_FICHIERS fichiers (15 000, sous les 20 000 permis) ou un fichier de plus de 25 Mio n'est pas envoyée, et elle
     seule : le message du journal la nomme, l'index garde son entrée en ligne si elle en a une (sinon la retire), le reste
     part, et le job finit en échec. Le vent, lui, arrête tout (sans lui, pas d'index). Ce jour-là, on la découpera par
     niveaux (README, "Publication").
-  - CLOUDFLARE_SEUL : les familles (clés d'index) que Cloudflare est seul à servir. GitHub Pages ne les reçoit pas (leurs
-    tuiles et leur entrée "layers.<clé>" sont retirées du site avant sa vérification, sa limite est de 1 Go), et quand
-    le site n'en a pas une (calcul pas encore prêt, serveur muet), l'index de Cloudflare garde l'entrée en ligne,
-    marquée "kept", tant que ses heures ne sont pas toutes passées.
+  - CLOUDFLARE_SEUL : les familles (clés d'index) d'un autre calcul que celui d'ICON (les vagues de Météo-France). Le nom
+    date du temps où GitHub Pages ne les recevait pas ; il est gardé pour les couloirs qui le citent. Quand le site n'en
+    a pas une (calcul pas encore prêt, serveur muet), l'index de Cloudflare garde l'entrée en ligne, marquée "kept",
+    tant que ses heures ne sont pas toutes passées.
   - Envoi par wrangler (figé par cloudflare/package-lock.json) : les familles d'abord, l'index en dernier, toujours.
     Chaque Worker de famille sert un fichier empreinte.json (ses tuiles, ses en-têtes, sa configuration) ; une famille
     dont le Worker sert déjà la même empreinte n'est pas renvoyée (le feu dans la journée), et une empreinte illisible
@@ -108,43 +108,6 @@ def check_site(site):
     return problems
 
 
-def github_pages(site, options=None):
-    """GitHub Pages est publié par les actions du workflow : rien à écrire dans le dossier (les familles de
-    CLOUDFLARE_SEUL en ont été retirées avant la vérification, par retirer_cloudflare_seul)."""
-    return 0
-
-
-def retirer_cloudflare_seul(site, keys=None):
-    """Retire du site les familles que Cloudflare seul sert : leur dossier de tuiles et leur entrée de l'index (qui est
-    réécrit). Rend [(clé, fichiers, octets)] de ce qui a été retiré, pour que le journal dise ce que Pages n'a pas à porter."""
-    keys = CLOUDFLARE_SEUL if keys is None else keys
-    index, problem = read_index(site)
-    if problem or not isinstance(index.get("layers"), dict):
-        return []  # le site abîmé sera refusé par check_site, qui dit pourquoi
-    removed, changed = [], False
-    for key in keys:
-        if key not in index["layers"]:
-            continue
-        entry = index["layers"].pop(key)
-        changed = True
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-            continue
-        folder = family_folder(entry)
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
-            continue  # jamais un chemin hors du site
-        target = os.path.join(site, folder)
-        files = family_files(site, folder) if os.path.isdir(target) else []
-        octets = sum(os.path.getsize(os.path.join(site, *name.split("/"))) for name in files)
-        shutil.rmtree(target, ignore_errors=True)
-        removed.append((key, len(files), octets))
-    if changed:
-        with open(os.path.join(site, "index.json"), "w", encoding="utf-8") as out:
-            json.dump(index, out, ensure_ascii=False, indent=1)
-        for key, count, octets in removed:
-            print(f"GitHub Pages : la famille {key} n'y va pas (Cloudflare seul) : {count} fichiers, {octets / 1048576:.0f} Mio retirés du site.")
-    return removed
-
-
 # ---------------------------------------------------------------------------------------------------------------------
 # Cloudflare : un Worker à fichiers statiques par famille, plus un pour l'index (voir en tête du fichier).
 
@@ -152,9 +115,16 @@ def retirer_cloudflare_seul(site, keys=None):
 # de familles/ (test_publier.py vérifie que la table les suit). Une famille absente de la table prend sa clé d'index.
 WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "precipitation": "precipitations", "sun": "soleil",
            "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu"}
-# Les familles que Cloudflare est seul à servir (clés d'index) : trop lourdes pour GitHub Pages (1 Go pour tout le site, que
-# l'app installée lit encore). Une famille de plus (le satellite, plus tard) : une clé de plus ici.
+# Les familles d'un autre calcul que celui d'ICON (clés d'index), dont l'entrée en ligne est gardée quand le site ne les a
+# pas (carry_kept). Le nom vient du temps où GitHub Pages ne les recevait pas.
 CLOUDFLARE_SEUL = ("waves",)
+# Ordre d'envoi (clés d'index) : les familles les moins regardées d'abord, le vent (None) en dernier, juste avant l'index.
+# Avec les chemins versionnés, un Worker envoyé sert déjà les nouveaux dossiers alors que l'index en ligne donne encore
+# les anciens : ses tuiles pas encore sur le téléphone rendent 404 jusqu'à l'index. Le vent, couche d'ouverture de la
+# carte, n'a plus que le temps de l'envoi de l'index (une vingtaine de secondes). Une famille absente de la liste (un
+# modèle ajouté) part la première.
+ORDRE_ENVOI = ("fire", "dust", "uv", "sun", "current", "sea", "waves", "sky", "clouds", "precipitation", "air", None)
+ESSAIS_INDEX = 2  # envois de l'index après un échec, de deux essais de wrangler chacun : quatre essais en tout
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
 # Limites des fichiers statiques des Workers, offre gratuite (https://developers.cloudflare.com/workers/platform/limits/).
@@ -168,8 +138,9 @@ WRANGLER_DELAI = 900  # secondes : un envoi bloqué compte comme un échec
 AGENT = "mawsim-atelier"  # workers.dev refuse les clients sans nom (contrôle d'intégrité du navigateur)
 SOUS_DOMAINE_ESSAI = "exemple.workers.dev"
 EMPREINTE = "empreinte.json"  # dans chaque Worker de famille : ce qu'il sert, relu avant de décider d'un envoi
-# En-têtes des fichiers servis (_headers). Les tuiles gardent leur chemin d'un calcul à l'autre : dix minutes, comme
-# GitHub Pages aujourd'hui. L'index change à chaque calcul : une minute.
+DISPOSITION = "empreinte/chemin"  # tuiles rangées sous le dossier de leur empreinte (chemins versionnés)
+# En-têtes des fichiers servis (_headers). Les tuiles : dix minutes (leur chemin change avec chaque calcul, sous le dossier
+# de leur empreinte, et l'app les garde elle-même sur le téléphone). L'index change à chaque calcul : une minute.
 EN_TETES_TUILES = "/*\n  ! Cache-Control\n  Cache-Control: public, max-age=600\n"
 EN_TETES_INDEX = "/index.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
 # Ce que wrangler écrit quand Cloudflare refuse le jeton : inutile d'essayer les Workers suivants.
@@ -250,9 +221,15 @@ def write_worker(folder, worker, headers):
         json.dump(worker_config(worker), out, indent=1)
 
 
+def versioned(tiles, relative):
+    """Le chemin d'un fichier de famille dans son Worker : sous le dossier de l'empreinte de ses tuiles."""
+    return f"{tiles}/{relative}"
+
+
 def deployment_fingerprint(tiles, worker, headers):
-    """L'empreinte de ce que sert un Worker de famille : ses tuiles, ses en-têtes et sa configuration."""
-    text = json.dumps({"tiles": tiles, "headers": headers, "config": worker_config(worker)}, sort_keys=True)
+    """L'empreinte de ce que sert un Worker de famille : ses tuiles, leur disposition, ses en-têtes et sa configuration.
+    La disposition (DISPOSITION) compte : un Worker qui sert les mêmes tuiles à d'autres chemins est renvoyé."""
+    text = json.dumps({"tiles": tiles, "layout": DISPOSITION, "headers": headers, "config": worker_config(worker)}, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:32]
 
 
@@ -276,14 +253,15 @@ def bundle_family(site, envoi, key, entry, suffix):
         total += size
     target = os.path.join(envoi, worker)
     write_worker(target, worker, EN_TETES_TUILES)
-    for relative in files:
-        place_file(os.path.join(site, *relative.split("/")), os.path.join(target, "public", *relative.split("/")))
     tiles = fingerprint(site, files)
+    for relative in files:
+        place_file(os.path.join(site, *relative.split("/")), os.path.join(target, "public", *versioned(tiles, relative).split("/")))
     deployed = deployment_fingerprint(tiles, worker, EN_TETES_TUILES)
     with open(os.path.join(target, "public", EMPREINTE), "w", encoding="utf-8") as out:
         json.dump({"empreinte": deployed, "tuiles": tiles}, out)
     return {"key": key, "label": label, "worker": worker, "folder": target, "files": len(files), "bytes": total,
-            "base": base_url(worker, suffix), "fingerprint": tiles, "deployed": deployed}
+            "base": base_url(worker, suffix), "fingerprint": tiles, "deployed": deployed,
+            "path": versioned(tiles, entry["path"])}
 
 
 def get_entry(index, key):
@@ -430,18 +408,30 @@ def print_report(families, carried):
     print(f"{'total':<26}{total_files:>10}{total_bytes / 1048576:>10.1f}", flush=True)
 
 
+def send_order(families):
+    """Les familles dans l'ordre d'envoi (ORDRE_ENVOI) : inconnues d'abord, dans leur ordre, le vent en dernier."""
+    rank = {key: place for place, key in enumerate(ORDRE_ENVOI)}
+    return sorted(families, key=lambda family: rank.get(family["key"], -1))
+
+
 def publish_families(families, index, live, deploy, read):
-    """Envoie les familles et tient leur entrée à jour dans [index]. Rend les noms des familles en échec, et si l'index
-    reste publiable (faux seulement si le vent échoue sans entrée en ligne à garder). Laisse passer
-    RefusAuthentification."""
+    """Envoie les familles (dans l'ordre de send_order) et tient leur entrée à jour dans [index]. Rend les noms des
+    familles en échec, et si l'index reste publiable (faux seulement si le vent échoue sans entrée en ligne à garder).
+    Laisse passer RefusAuthentification."""
     failures, publishable = [], True
-    for family in families:
+    for family in send_order(families):
         key = family["key"]
         if served_fingerprint(family["base"], read) == family["deployed"]:
             print(f"{family['worker']} : inchangé (d'après l'empreinte qu'il sert), pas renvoyé", flush=True)
             continue
         print(f"{family['worker']} : envoi de {family['files']} fichiers ({family['bytes'] / 1048576:.0f} Mio)", flush=True)
         if deploy(family["folder"]):
+            continue
+        # wrangler a pu échouer après la mise en ligne (délai dépassé pendant l'attente de la réponse) : si le Worker sert
+        # déjà le nouvel envoi, l'ancienne entrée pointerait vers des dossiers qu'il n'a plus. La nouvelle est gardée.
+        if served_fingerprint(family["base"], read) == family["deployed"]:
+            print(f"{family['worker']} : wrangler a échoué, mais le Worker sert déjà le nouvel envoi : nouvelle entrée gardée",
+                  flush=True)
             continue
         failures.append(family["label"])
         online = get_entry(live, key)
@@ -454,6 +444,17 @@ def publish_families(families, index, live, deploy, read):
             print(f"{family['worker']} : échec, famille retirée de l'index", flush=True)
             index.get("layers", {}).pop(key, None)
     return failures, publishable
+
+
+def deploy_index(deploy, folder):
+    """Envoie l'index, jusqu'à ESSAIS_INDEX fois : les familles sont déjà en ligne, et un index en retard laisse l'app sur
+    des chemins que leurs Workers ne servent plus."""
+    for attempt in range(1, ESSAIS_INDEX + 1):
+        if deploy(folder):
+            return True
+        if attempt < ESSAIS_INDEX:
+            print(f"L'index n'est pas parti (envoi {attempt} sur {ESSAIS_INDEX}) : nouvel envoi.", flush=True)
+    return False
 
 
 def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_json, now=None):
@@ -483,7 +484,8 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
             print(f"Famille {WORKERS.get(key, key)} NON ENVOYÉE, les autres partent : {error}", flush=True)
             refused[key] = str(error)
     for family in families:
-        set_entry(index, family["key"], {**get_entry(index, family["key"]), "base": family["base"], "fingerprint": family["fingerprint"]})
+        set_entry(index, family["key"], {**get_entry(index, family["key"]), "base": family["base"], "fingerprint": family["fingerprint"],
+                                         "path": family["path"]})
 
     if live is None and not options.sans_envoi:
         live = fetch_live(suffix, read)
@@ -511,7 +513,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
             print("Le vent n'a pas pu être envoyé, et aucun index en ligne ne dit ce que sert son Worker : l'index n'est pas "
                   "renvoyé.")
             return 1
-        if not deploy(write_index(envoi, index)):
+        if not deploy_index(deploy, write_index(envoi, index)):
             print("L'index n'a pas pu être envoyé : l'app lit encore celui d'avant.")
             return 1
     except RefusAuthentification as refused:
@@ -528,8 +530,8 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
 
 
 # Les cibles de publication : nom -> fonction(dossier du site, options) qui rend 0 si tout va bien. Une cible de plus =
-# une ligne ici.
-CIBLES = {"github-pages": github_pages, "cloudflare": cloudflare}
+# une ligne ici. GitHub Pages n'en est plus une depuis décembre 2026.
+CIBLES = {"cloudflare": cloudflare}
 
 
 def main(argv=None):
@@ -542,8 +544,6 @@ def main(argv=None):
     parser.add_argument("--sans-envoi", action="store_true", help="cloudflare : ranger sans rien envoyer (essais)")
     args = parser.parse_args(argv)
 
-    if args.cible == "github-pages":
-        retirer_cloudflare_seul(args.site)  # avant la vérification : Pages ne reçoit pas ces familles
     problems = check_site(args.site)
     if problems:
         print("Le site n'est pas publiable :")

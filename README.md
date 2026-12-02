@@ -13,7 +13,8 @@ Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouv
    grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
    finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
    dans un dossier.
-2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur GitHub Pages (voir "Publication").
+2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur Cloudflare (voir "Publication"). GitHub Pages
+   n'est plus publié depuis décembre 2026.
 
 Une heure d'ICON pèse environ 130 Mo chez Open-Meteo, dont l'atelier ne lit qu'une vingtaine. L'application ne
 télécharge que les tuiles de la partie de la carte qu'elle montre : quelques dizaines de Ko par image.
@@ -105,8 +106,9 @@ Sens de `received` selon la famille :
 - mer et courants (`sea`, `current`) : l'heure où la préparation a lu leur `latest.json`, propre à chaque modèle ;
 - feu (`fire`) : l'heure de fabrication des tuiles (`built` de `fire.json`), gardée tant que le cache du jour est repris.
 
-Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
-jours et demi.
+Heures préparées : heure par heure sur 78 h après le calcul (tout ce qu'ICON calcule à l'heure), puis toutes les trois
+heures jusqu'à sept jours et demi, soit 113 heures par calcul (93 avec les 48 h d'avant décembre 2026). Un calcul suivi
+par l'app a au plus 30 heures : les 48 heures de sa frise, au pas d'une heure, tombent toujours dans la partie horaire.
 
 ## ICON sur sa grille native
 
@@ -204,7 +206,7 @@ exemples) est tenue à côté de l'application.
   épaisseur optique des aérosols (`aerosol_optical_depth`, racine jusqu'à 5) ; bleu, 0. CAMS ne calcule la poussière que
   toutes les trois heures (les fichiers des heures intermédiaires ne l'ont pas) : `d/` n'a que les heures rondes de 3 en 3.
 - `u/` (UV) : rouge, indice UV (`uv_index`) ; vert, indice UV par ciel clair (`uv_index_clear_sky`) ; au dixième
-  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 48 h à partir du calcul d'ICON, puis toutes les trois
+  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 78 h à partir du calcul d'ICON, puis toutes les trois
   heures, comme les familles d'ICON.
 
 Deux niveaux de tuiles seulement, ceux du vent à 1° (niveau 0) et à 0,5° (niveau 1) : la grille de CAMS est à 0,4°, un niveau
@@ -311,12 +313,10 @@ d'un autre calcul ou d'autres heures est refait ; une préparation coupée (heur
 terminent, l'entrée ne porte que les heures faites (le début de la liste), le journal dit combien n'ont pas été ouvertes, et le vent, le
 feu et la publication ne dépendent pas du serveur de Météo-France. Le passage suivant (ICON) refait le reste.
 
-**GitHub Pages ne reçoit pas les vagues** : `publier.CLOUDFLARE_SEUL = ("waves",)`. Le job `publier-pages` lance `publier.py site --cible
-github-pages`, qui retire du site le dossier `w/` (114 Mio) et `layers.waves` de l'index avant de le vérifier (le journal dit ce qui est
-retiré) ; l'artefact `site` et le job Cloudflare gardent tout. Une famille de plus qui ne va que sur Cloudflare (le satellite) : une clé de
-plus dans `CLOUDFLARE_SEUL`. Quand une de ces familles manque au site (calcul de Météo-France pas prêt, serveur muet, échéance sans
-aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker sert encore, tant qu'il lui
-reste une heure à venir (sinon elle est retirée).
+**Entrée gardée quand le calcul manque** : `publier.CLOUDFLARE_SEUL = ("waves",)` (le nom date du temps où GitHub Pages ne recevait pas
+les vagues ; il est gardé pour les couloirs qui le citent). Quand une de ces familles manque au site (calcul de Météo-France pas prêt,
+serveur muet, échéance sans aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker
+sert encore, tant qu'il lui reste une heure à venir (sinon elle est retirée).
 
 **Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
@@ -423,7 +423,6 @@ site abîmé ou sans le vent n'est jamais publié.
 
 ```
 python publier.py site --verifier
-python publier.py site --cible github-pages
 python publier.py site --cible cloudflare --dossier envoi --sans-envoi   (range sans rien envoyer)
 python publier.py site --cible cloudflare --dossier envoi                (envoie, voir plus bas)
 ```
@@ -432,11 +431,12 @@ Dans `.github/workflows/vent.yml` :
 
 - `preparer` : vérifie s'il y a un nouveau calcul, prépare le site (`prepare.py site ...`) et le dépose en
   artefact `site` ;
-- `publier-pages` puis `deployer-pages` : reprend l'artefact, lance `publier.py`, puis publie sur GitHub Pages
-  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet, moins les familles que Cloudflare seul sert (`CLOUDFLARE_SEUL`, voir "Les vagues") ;
-- `publier-cloudflare` : reprend le même artefact et le publie sur Cloudflare. Il ne tourne que si la variable du
-  dépôt `CLOUDFLARE_ACTIF` vaut `oui`. Les deux hébergements tournent ensemble pendant la transition, et l'échec de
-  l'un ne retient pas l'autre.
+- `publier-cloudflare` : reprend l'artefact et le publie sur Cloudflare. Il ne tourne que si la variable du dépôt
+  `CLOUDFLARE_ACTIF` vaut `oui` ; sinon, le contrôle ne prépare rien (aucun hébergement).
+
+GitHub Pages n'est plus publié depuis décembre 2026 (jobs `publier-pages` et `deployer-pages` retirés, avec les droits
+`pages` et `id-token` du workflow) : l'app ne lit que Cloudflare. Les tuiles déjà en ligne sur Pages y restent tant que
+Pages n'est pas désactivé dans les réglages du dépôt.
 
 ### Cloudflare
 
@@ -449,7 +449,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | Worker | Contenu |
 |--------|---------|
 | `mawsim-index` | `index.json` |
-| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
@@ -458,22 +458,27 @@ l'adresse `https://<worker>.<sous-domaine du compte>.workers.dev/`.
 
 L'index publié sur Cloudflare est celui de la préparation, plus deux champs par famille (à la racine pour le vent,
 dans chaque entrée de `layers` pour les autres) : `base`, l'adresse du Worker de la famille, et `fingerprint`,
-l'empreinte de ses tuiles. L'adresse d'une tuile est `base` suivi de `path` rempli. L'index de GitHub Pages ne change
-pas.
+l'empreinte de ses tuiles. Son `path` est celui du site précédé de cette empreinte (**chemins versionnés**,
+`"<empreinte>/t/{time}/{level}/{row}-{col}.png"`) : l'adresse d'une tuile est `base` suivi de `path` rempli, et l'app
+le remplit sans rien savoir de l'empreinte. Un nouveau calcul d'une famille change donc toutes ses adresses. Les
+entrées sans tuiles à elles (stations, satellite à manifeste, familles `kept` reprises de l'index en ligne) ne sont pas
+touchées.
 
 `publier.py --cible cloudflare` :
 
-1. vérifie le site comme pour Pages, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
+1. vérifie le site, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
    fichiers du site, ou copies) avec un `wrangler.json` à côté. Une famille de plus de 15 000 fichiers (la marge
    `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
    ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
    le job finit en échec. Pour le vent, qui porte l'index, cela arrête tout avant le premier envoi ;
-2. envoie par `wrangler deploy` les familles qui ont changé, puis l'index, toujours en dernier. Chaque Worker de
+2. envoie par `wrangler deploy` les familles qui ont changé, les moins regardées d'abord et le vent en dernier
+   (`ORDRE_ENVOI`), puis l'index, toujours en dernier (deux envois de deux essais au plus). Chaque Worker de
    famille sert un fichier `empreinte.json` (ses tuiles, ses en-têtes et sa configuration) : une famille dont le Worker
    sert déjà la même empreinte n'est pas renvoyée (le feu, refait une fois par jour), et une empreinte illisible fait
    envoyer. La décision croit donc ce que sert le Worker, pas l'index ;
-3. si l'envoi d'une famille échoue (deux essais), l'index garde l'entrée en ligne de cette famille, que son Worker
-   sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
+3. si l'envoi d'une famille échoue (deux essais), son `empreinte.json` est relu : s'il dit déjà le nouvel envoi
+   (wrangler a dépassé son délai après la mise en ligne), la nouvelle entrée est gardée. Sinon l'index garde l'entrée
+   en ligne de cette famille, que son Worker sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
    ligne, une couche est retirée de l'index ; pour le vent, l'index n'est pas renvoyé. Le job finit en échec. Si
    Cloudflare refuse le jeton, plus rien n'est envoyé dans ce passage, et l'index en ligne n'est pas touché.
 
@@ -489,13 +494,15 @@ on la découpera **par niveaux** : les niveaux 0 à 2 dans `mawsim-<famille>`, l
 (au besoin découpé par bandes de lignes), et l'entrée d'index gagnera un champ `level_bases` (`{"3": adresse}`) que
 l'app lira avant `base`. Une même tuile reste alors toujours dans le même Worker, d'un calcul à l'autre.
 
-Les chemins portent l'heure de validité, pas le calcul. Entre l'envoi des familles et celui de l'index (les minutes de
-l'envoi), un app qui tient l'index d'avant ne peut manquer que les heures que le nouveau calcul n'a plus : les 6
-premières heures de l'ancien calcul pour les familles d'ICON (et pour l'UV et la poussière, qui partent du même
-calcul), une heure de l'eau, deux des courants, la veille du feu au changement de jour. Toutes sont déjà passées à ce moment-là. L'index part toujours en dernier, il garde l'entrée en
-ligne d'une famille ratée, et une famille n'est sautée que si son Worker sert déjà l'empreinte voulue : l'index publié
-ne cite donc que des heures que les Workers servent, hors des minutes de l'envoi. Le trou ne persiste que si le job est
-coupé entre les deux, et seulement jusqu'au passage suivant.
+Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index, une app qui tient l'index d'avant reçoit un 404
+net pour cette famille, au lieu de tuiles d'un autre calcul au même chemin (le vent de 12 h sous les heures de l'index
+de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. Le 2 décembre 2026 à 12 h, le vent, alors envoyé le
+premier, a eu 2 min 17 s de ce trou ; envoyé en dernier, il n'a plus que le temps de l'index (4 s mesurées, une
+vingtaine au plus avec les essais). L'index part toujours en dernier, il garde
+l'entrée en ligne d'une famille ratée (son `path` compris, que son Worker sert encore), et une famille n'est sautée que
+si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION` entre dans l'empreinte d'envoi : un
+Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des
+minutes de l'envoi. Le trou ne persiste que si le job est coupé entre les deux, et seulement jusqu'au passage suivant.
 
 Familles faites une fois (par exemple un relief) : elles auront leur propre Worker, envoyé seulement quand on les
 refait. Leur entrée d'index porte `"kept": true`, et chaque passage la reprend de l'index en ligne sans toucher à leur
@@ -503,9 +510,9 @@ Worker. Leur publication elle-même reste à écrire avec leur couloir.
 
 Rien de propre au compte n'est écrit dans ce dépôt. Le job lit trois secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_SOUS_DOMAINE`, ce dernier sous la forme `exemple.workers.dev`) et la variable
-`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est le plus ancien
-des index publiés (Pages, et Cloudflare quand il est allumé ; un index absent compte comme "aucun"), si bien qu'un
-hébergement resté en retard est rattrapé au passage suivant. Pour un passage forcé dont le calcul d'ICON est déjà en
+`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est celui de
+l'index de Cloudflare (un index absent compte comme "aucun", et le calcul est refait). Sans `CLOUDFLARE_ACTIF` à `oui`,
+l'étape ne lance pas le contrôle et ne prépare rien : il n'y a plus d'autre hébergement. Pour un passage forcé dont le calcul d'ICON est déjà en
 ligne (relancé pour CAMS), `received` reprend celui de l'index en ligne. Le libellé du sous-domaine est masqué dans
 les journaux. Essais : `test_controle.py` (il lance aussi le script de l'étape avec bash ; PyYAML est nécessaire).
 
@@ -523,8 +530,7 @@ Il ne lance rien si un passage de `vent.yml` est en attente ou en cours. Il ne l
 même calcul en 12 heures, succès compris, et attend 30 minutes entre deux essais : un échec ne tourne pas en boucle.
 Le titre de chaque passage porte la clé du calcul, ce qui lui permet de compter ses essais sans rien stocker. Ses
 secrets (`GITHUB_TOKEN`, un jeton limité à ce dépôt avec le droit Actions en écriture, et `DEPOT`) sont rangés dans
-le Worker, jamais ici. Il lit l'index de Cloudflare seulement : un Pages resté en retard est rattrapé par la tâche
-planifiée, dont le contrôle prend le plus ancien des deux index.
+le Worker, jamais ici. Il lit l'index de Cloudflare, comme le contrôle de la tâche planifiée.
 
 Le minuteur est envoyé par le workflow `.github/workflows/minuteur.yml`, lancé seulement à la main (onglet Actions,
 "Minuteur", "Run workflow") : au premier envoi, après un changement du minuteur, ou pour remplacer son jeton GitHub.
