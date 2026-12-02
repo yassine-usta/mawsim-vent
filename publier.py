@@ -113,7 +113,7 @@ def github_pages(site, options=None):
 # Le Worker de chaque famille, d'après sa place dans l'index (None : la racine, le vent). Les noms sont ceux des modules
 # de familles/ (test_publier.py vérifie que la table les suit). Une famille absente de la table prend sa clé d'index.
 WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "precipitation": "precipitations", "sun": "soleil",
-           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "fire": "feu"}
+           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu"}
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
 # Limites des fichiers statiques des Workers, offre gratuite (https://developers.cloudflare.com/workers/platform/limits/).

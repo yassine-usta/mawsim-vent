@@ -11,6 +11,7 @@ en haut, trois finesses ou quatre pour la mer et le feu, voir outils.py) et rend
   ciel      pression et pluie d'ICON (s/)                    layers.sky
   eau       température de l'eau, Météo-France (m/)          layers.sea
   courants  courants de surface, Météo-France (c/)           layers.current
+  vagues    hauteur, période et direction des vagues (w/)   layers.waves
   feu       danger de feu, GWIS, une fois par jour (f/)      layers.fire
 
 La liste des familles est FAMILIES, ci-dessous : ajouter une famille, c'est écrire son module et ajouter son nom
@@ -42,9 +43,9 @@ from outils import (CELLS, LEVELS, SOURCE, VERSION, coarser, download, encode_po
                     fetch_json, format_time, full_circle, parse_time, source_url, write_tiles)
 
 # LA liste des familles, dans l'ordre où elles apparaissent dans l'index. Un nom de module de familles/.
-FAMILIES = ("vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants", "feu")
+FAMILIES = ("vent", "air", "ciel", "nuages", "precipitations", "soleil", "poussiere", "uv", "eau", "courants", "vagues", "feu")
 # Ce que suppriment les options --no-sea et --no-fire.
-SEA = ("eau", "courants")
+SEA = ("eau", "courants", "vagues")
 FIRE = ("feu",)
 
 

@@ -35,15 +35,17 @@ d'index. La liste des familles est `FAMILIES`, dans `prepare.py`, et nulle part 
 | `uv`       | `familles/uv.py`       | CAMS : indice UV, indice UV par ciel clair | `u/` | `layers.uv` |
 | `eau`      | `familles/eau.py`      | Météo-France : température de l'eau | `m/`   | `layers.sea`       |
 | `courants` | `familles/courants.py` | Météo-France : courants de surface  | `c/`   | `layers.current`   |
+| `vagues`   | `familles/vagues.py`   | Météo-France : hauteur, période et direction des vagues | `w/` | `layers.waves` |
 | `feu`      | `familles/feu.py`      | GWIS : danger de feu                | `f/`   | `layers.fire`      |
 
 Les familles `vent`, `air`, `ciel`, `nuages`, `precipitations` et `soleil` lisent le même fichier horaire d'ICON :
 `source_icon.py` le lit une fois par heure (les grandeurs de `NATIVE_FIELDS`, regrillées) et le prête à chacune. `poussiere` et `uv` lisent le fichier horaire de CAMS (`cams_global` chez Open-Meteo, son propre calcul) :
-`source_cams.py` le télécharge une fois par heure pour les deux. `eau`, `courants` et `feu` ont chacune leur
-source ; leur logique est dans `mer.py` et `feu.py`, les modules de `familles/` en sont l'entrée.
+`source_cams.py` le télécharge une fois par heure pour les deux. `eau`, `courants`, `vagues` et `feu` ont chacune leur
+source ; la logique de l'eau et des courants est dans `mer.py`, celle du feu dans `feu.py` (celle des vagues, dans son module), les
+modules de `familles/` en sont l'entrée.
 
 Options de `prepare.py` : `--limit N` (nombre d'heures, pour les essais), `--cache DOSSIER` (garde les fichiers
-téléchargés), `--no-sea`, `--no-fire`, `--published URL` (rien n'est refait si ce calcul est déjà publié),
+téléchargés), `--no-sea` (l'eau, les courants et les vagues), `--no-fire`, `--published URL` (rien n'est refait si ce calcul est déjà publié),
 `--fire-cache DOSSIER`, `--model` (le jeu de données d'Open-Meteo du modèle principal : `dwd_icon_global_native` par
 défaut ; `dwd_icon`, l'ancienne grille régulière, figée depuis le 30 novembre 2026), `--poids DOSSIER` (où garder les
 poids du regrillage ; par défaut le dossier des téléchargements), et pour les essais `--familles vent,air` (seulement ces familles : un site sans le vent
@@ -230,6 +232,76 @@ La mer a un niveau de plus que le vent, le niveau 3, au douzième de degré : tu
 le monde). `index.json` décrit ces familles sous `layers.sea` et `layers.current`, avec leurs propres
 niveaux et leurs heures. Une famille qui n'a pas pu être préparée est simplement absente de l'index.
 
+## Les vagues
+
+`familles/vagues.py` écrit la famille `w/` (`layers.waves`) pour la couche Vagues et houle de l'application : l'état total de la
+mer (vagues, houle et mer du vent réunies) en **hauteur** (rouge, au dixième de mètre jusqu'à 25,5 m), **période** moyenne (vert,
+au dixième de seconde) et **direction** d'où viennent les vagues (bleu, 6 bits forts, secteurs de 5,625 degrés), avec dans les 2
+bits faibles du bleu ce que vaut le point (0 rien, 1 bord ou prolongé vers la terre, 2 large). Tous les octets servent : un seul PNG
+par tuile. La note de format complète (décodage, direction, exemples) est tenue à côté de l'application
+(`couloirs/format-tuiles-a3.md`).
+
+**La source** (mesures du 2 décembre 2026 sur les fichiers `data_spatial` d'Open-Meteo) :
+
+| | `meteofrance_wave` | `ecmwf_wam025` | `ncep_gfswave016` |
+|---|---|---|---|
+| Maille | 1/12° (9 km), 2041 x 4320 | 0,25° (28 km), 721 x 1440 | 1/6° (18 km), 406 x 2160 |
+| Couverture | monde, de 80° S à 90° N | monde | **15° S à 52,5° N seulement** : ni océan Austral, ni Islande, ni Norvège |
+| Calculs | 0 h et 12 h UTC, publié 12 h plus tard | 0, 6, 12, 18 h, publié 8 h plus tard | 0, 6, 12, 18 h, publié 4 à 5 h plus tard |
+| Échéances | 88 : toutes les 3 h, de 21 h avant le calcul à 10 jours | 85 : 3 h puis 6 h, 15 jours | 209 : 1 h puis 3 h, 16 jours |
+| Grandeurs | 12 : hauteur, période, direction des vagues, de la houle, de la houle secondaire, de la mer du vent | 4 : hauteur, période, période du pic, direction (vagues seules) | 15 : les mêmes que Météo-France, plus la troisième houle |
+| Direction | **vers où** vont les vagues, de -180 à 180 | d'où elles viennent, 0 à 360 | d'où elles viennent, 0 à 360 |
+| Mailles de mer, golfe de Tunis et cap Bon (36 à 38° N, 9,5 à 11,5° E) | 337 | 53 | 113 |
+| Fichier d'une échéance | 26,8 Mo | 1,4 Mo | 4,4 Mo |
+
+Météo-France est retenu : la maille la plus fine (6 fois plus de mailles de mer au cap Bon qu'à 0,25°), le monde entier, toutes les
+grandeurs (la houle et la mer du vent, pour plus tard), dix jours, et les mêmes mailles que la température de l'eau et les courants
+de `mer.py` (même grille de 2041 x 4320 points : on réutilise `mer.lattice`, `mer.open_sea`, `mer.extend`, `mer.coarser`, donc le
+même découpage à la côte). Ce que ce choix coûte : un calcul qui arrive 12 heures après son heure (à sa publication, l'heure présente est déjà
+à 12 h d'échéance, et le calcul sert jusqu'à 24 h d'âge), et une côte tenue à distance (le premier point de mer du modèle est parfois à 2 mailles, 18 km, de la côte tunisienne : le prolongement de 3 mailles
+la rattrape). `ecmwf_wam025` est le repli naturel (même convention que l'API, plus rapide à arriver, mais trois fois plus grossier) ;
+`ncep_gfswave016` est écarté pour sa couverture.
+
+**La convention de direction** : le fichier de Météo-France donne la direction **vers où** vont les vagues, de -180 à 180 degrés ;
+les autres modèles, et l'API marine d'Open-Meteo, d'où elles viennent, de 0 à 360. Vérifié le 2 décembre 2026 sur 20 points du
+globe tirés au hasard parmi ceux où la mer du vent domine, et quatre directions (vagues, vagues du vent, houle, houle secondaire) :
+`API = fichier + 180 (modulo 360)` sur les 80 valeurs, sans une exception. Contrôle indépendant : les vagues du vent, là où elles
+dominent, viennent de la direction du vent de l'API d'Open-Meteo à 3,8° près en moyenne. L'atelier ajoute 180 et publie la
+convention de l'API, que l'application affiche déjà. Si Open-Meteo changeait la convention du fichier, `check_convention`
+refuserait l'heure (la direction de Météo-France a des valeurs négatives) plutôt que d'écrire des vagues renversées.
+
+**La direction**, comme les courants, est moyennée en vecteur (sinus et cosinus), jamais en angle : la moyenne de 359 et de 1 degré
+est le nord, pas le sud. Le secteur (6 bits) n'est que le codage du résultat : l'app doit décoder chaque point en vecteur avant
+d'interpoler.
+
+**La mer, découpée à la côte** comme `mer.py` : la terre sans valeur, la mer prolongée de trois mailles vers la terre, le large
+distingué du bord. Niveaux de tuiles : 1°, 0,5°, 0,25° et 1/12° (la finesse du modèle, pas plus : 288 tuiles de 15° pour le
+monde au niveau le plus fin). Toutes les tuiles du monde sont écrites, celles de la terre aussi (500 octets) : l'app ne rencontre
+jamais de tuile absente, ce que son lecteur de tuiles ne supporte pas.
+
+**Les heures** : à partir de l'heure du calcul de Météo-France, toutes les 3 heures pendant 48 h puis toutes les 6 heures jusqu'à 8
+jours et demi (43 heures). La liste ne dépend que du calcul, pas de l'heure du passage : deux passages sur le même calcul écrivent
+exactement les mêmes fichiers, et `publier.py` ne renvoie pas le Worker (son empreinte est la même). Les tuiles d'une heure sont
+`w/AAAAMMJJHH/<niveau>/<ligne>-<colonne>.png`.
+
+**Poids** (mesure du 2 décembre 2026, calcul de 0 h UTC, voir le rapport A3 pour le détail) : 2,7 Mo par heure, 330 tuiles par
+heure, soit 14 190 fichiers et environ 118 Mo pour un calcul entier. C'est sous la garde de 15 000 fichiers par Worker de
+`publier.py` (14 192 avec `_headers` et `empreinte.json`) : la famille a son Worker, `mawsim-vagues`, sans découpage par niveaux.
+Elle ne tient que parce que les heures sont de 3 h puis de 6 h : heure par heure, 330 tuiles dépasseraient la garde dès 46 heures.
+Passer à plus de 45 heures par calcul demandera le découpage par niveaux de la section "Cloudflare" ci-dessous. Une heure demande 27 Mo de téléchargement et 12 s de calcul : le passage entier quelques minutes.
+
+**Quand**, côté hébergement : le calcul de 0 h de Météo-France est publié chez Open-Meteo vers 12 h UTC, celui de 12 h vers minuit.
+L'atelier le lit au prochain passage d'ICON (le minuteur ne regarde pas `meteofrance_wave/latest.json`) : jusqu'à 6 heures de
+retard. Un passage sans changement de calcul de Météo-France refait les mêmes fichiers. Faire lancer le passage par le minuteur
+dès que le calcul de Météo-France est complet reste à faire (couloir H).
+
+**Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
+4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
+Worker de 14 190 fichiers.
+
+Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une trentaine de secondes) ; essais sans réseau :
+`python -m pytest test_vagues.py`.
+
 ## Le feu
 
 `feu.py` ajoute la famille `f/` : le danger de feu, donné par l'indice forêt-météo (FWI, "Fire Weather
@@ -354,7 +426,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | Worker | Contenu |
 |--------|---------|
 | `mawsim-index` | `index.json` |
-| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
