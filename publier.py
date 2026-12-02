@@ -384,6 +384,23 @@ def add_stations(index, live, suffix, read=read_json):
         index.setdefault("layers", {})["stations"] = entry
 
 
+SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 10 minutes par satellite.py
+
+
+def add_satellite(index, live, suffix, read=read_json):
+    """L'entrée "satellite" de l'index, sur le modèle exact de "stations" : l'adresse du Worker du satellite et de son manifeste
+    satellite.json, que `satellite.yml` renvoie toutes les 10 minutes sans toucher à l'index. Écrite quand le Worker répond,
+    reprise de l'index en ligne sinon ; tant qu'il n'existe pas, pas d'entrée."""
+    base = base_url(SATELLITE_WORKER, suffix)
+    try:
+        read(base + "satellite.json")
+        entry = {"kind": "satellite", "base": base, "latest": "satellite.json", "source": "EUMETSAT (Meteosat, H SAF)", "kept": True}
+    except Exception:
+        entry = get_entry(live, "satellite")
+    if entry:
+        index.setdefault("layers", {})["satellite"] = entry
+
+
 def wrangler_command(folder):
     name = "wrangler.cmd" if os.name == "nt" else "wrangler"
     return [os.path.join(DOSSIER_OUTILS, "node_modules", ".bin", name), "deploy", "--config", os.path.join(folder, "wrangler.json")]
@@ -498,6 +515,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     carried = carry_kept(index, live, now)
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
+        add_satellite(index, live, suffix, read)
     print_report(families, carried)
 
     if options.sans_envoi:

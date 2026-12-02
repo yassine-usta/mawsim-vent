@@ -1,0 +1,7 @@
+# Dépendances du passage du satellite (satellite.yml) : calcul, images, lecture du GeoTIFF de la pluie H40B, empreintes BLAKE3
+# des fichiers envoyés (celles de wrangler, voir satellite_envoi.py).
+numpy>=2.0
+pillow>=11.0
+scipy>=1.13
+tifffile==2025.10.16
+blake3==1.0.8

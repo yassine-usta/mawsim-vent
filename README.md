@@ -415,6 +415,69 @@ ligne sinon. Une app installée qui lit `layers` y trouve une famille sans `path
 obligerait à renvoyer à chaque fois les 800 Mo de tuiles, ou à les effacer ; et GitHub limite les mises en ligne de Pages à
 une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `mawsim-stations` ne touche à aucun autre.
 
+## Le satellite (Meteosat 12, EUMETView)
+
+Une image toutes les 10 minutes : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
+tel quel) et la pluie estimée H40B du H SAF (bleu, racine jusqu'à 60 mm/h), en tuiles de 375 mailles (376 points), RVB sans
+alpha. Le contrat (zones, niveaux, codage, manifeste) est la note `format-tuiles-satellite.md`, tenue à côté de l'application.
+Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `satellite_calcul.py` (géométrie, recette, fond),
+`satellite_envoi.py` (envoi direct sur Cloudflare). Essais : `test_satellite.py` et `minuteur.test.mjs`.
+
+**Le passage** (`.github/workflows/satellite.yml`, à part de `vent.yml`, un seul à la fois). Le minuteur le lance quand aucun
+passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`). EUMETView publie l'image de
+l'heure nominale H vers H + 17 min 30 s à H + 18 min 30 s (relevé du 2 décembre 2026) : le passage relit les capacités de
+`ir105_hrfi` toutes les 15 secondes, 9 minutes au plus, puis :
+
+1. relit la légende de l'infrarouge (rampe 0 transparent, 1 `#FEFEFE`, 255 `#010101`) : si elle change, rien n'est publié ;
+2. lit en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les points du
+   niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,02°, le visible sur les points du niveau 4 (zone fine, 0,005° ;
+   son infrarouge est interpolé de la grille de 0,01°, sa maille native), la pluie H40B de l'Europe (maille native) et du
+   disque (réduite de moitié). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée
+   n'existe pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. Le visible n'existe pas la nuit ;
+3. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris) ;
+4. compose l'opacité sur trois grilles (niveau 4, niveau 3, niveau 1 moyenné depuis le disque à 0,02°), puis fait les niveaux
+   2 et 0 par moyenne des points fins (demi-poids aux bords de la maille) ;
+5. écrit les 375 tuiles, envoie `mawsim-satellite-fin` (niveaux 3 et 4) puis `mawsim-satellite` (niveaux 0 à 2, manifeste
+   `satellite.json`, fond de ciel clair, état) ; s'il reste du temps, rattrape une image manquée des 6 dernières heures.
+
+Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour), puis
+les heures rondes jusqu'à 72 h aux niveaux 0 et 1. Une image absente, voisine ou rayée n'est pas remplacée : elle manque au
+manifeste (et `etat.json` la note pour ne pas la relire). Le manifeste est tiré des fichiers eux-mêmes : une heure n'y est
+listée à un niveau que si toutes ses tuiles y sont.
+
+**Le fond de ciel clair.** La recette compare chaque image à un fond (le sol vu sans nuage) : le visible à son fond, la
+température de brillance au fond de l'infrarouge. Le fond du contrat (deuxième plus sombre des 14 jours au même créneau de
+10 minutes) demanderait de garder 14 x 144 images aux trois grilles de calcul (45 millions de points, deux canaux) : environ
+180 Go. Il est remplacé par 24 nœuds par jour (un par heure, l'image lit le fond entre les deux nœuds qui l'encadrent et
+nourrit le plus proche), tenus à jour à chaque image par un suivi de quantile : vers une observation plus basse d'au plus 8
+gris, vers une plus haute d'au plus 1 gris (équilibre au quantile 1/9, celui du deuxième plus sombre de 14). Le fond de
+l'infrarouge porte sur l'écart D = T - T2m entre la température de brillance et la température à 2 m d'ICON (famille `air`,
+lue dans l'index de Cloudflare), suivi vers le haut : le fond du moment vaut T2m du moment + D. C'est la correction de dérive
+voulue par le contrat, sans garder le jour qui a donné le fond. Un point sans fond du visible prend l'infrarouge seul ; un point
+sans fond de l'infrarouge prend D = 0. Le fond apprend en quelques jours après le premier passage.
+
+Poids : deux octets par point et par nœud, 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré : 33 Mo).
+Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout le dépôt,
+entrées figées : une entrée de 33 Mo par passage en évincerait les poids d'ICON, le feu et les vagues), et R2 demanderait une
+action sur le compte. Chaque passage relit deux nœuds et renvoie le plus proche.
+
+**L'envoi sans wrangler.** wrangler décrit le dossier qu'on lui donne : il faudrait 1,8 Go de tuiles sur le disque à chaque
+passage pour en ajouter 375. `satellite_envoi.py` parle à l'API d'envoi direct des fichiers statiques
+(https://developers.cloudflare.com/workers/static-assets/direct-upload/) : session d'envoi avec le manifeste de tous les
+fichiers (chemin, empreinte, taille), Cloudflare ne réclame que les empreintes qu'il n'a pas, puis nouvelle version du Worker
+sans code (`excludeScript=true`). Empreinte : celle de wrangler 4.166.0, BLAKE3 du contenu en base64 suivi de l'extension,
+32 caractères. L'état des empreintes publiées (`etat.json`, servi par chaque Worker) est relu au passage suivant ; un ancien
+fichier que Cloudflare réclamerait est relu sur le Worker en ligne. Garde : pas plus de 15 000 fichiers par Worker (13 130 et
+8 251 au plus), rien n'est envoyé au-delà. Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
+
+**L'index.** `publier.py` (fonction `add_satellite`) écrit l'entrée fixe `layers.satellite` (`kind`, `base`, `latest`,
+`source`, `kept`) quand `mawsim-satellite` répond, sur le modèle des stations. Le passage du satellite ne touche jamais à
+`index.json`.
+
+**Essai sur son ordinateur.** `SATELLITE_INDEX=<adresse d'un index.json qui a la famille air> python satellite.py essai --dossier
+DOSSIER --heure 2026-12-02T12:30 [--fond DOSSIER]` lit une vraie image, écrit ses tuiles, le fond nourri et les valeurs
+(`valeurs-*.npz`), sans rien envoyer.
+
 ## Publication
 
 `prepare.py` ne publie rien : il écrit le site dans un dossier. `publier.py` le vérifie (index lisible, champs de la
