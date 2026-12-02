@@ -21,6 +21,9 @@ MODELE_CAMS = "cams_global"
 GITHUB_API = "https://api.github.com"
 BRANCHE = "main"
 WORKFLOW = "vent.yml"
+# Les relevés des stations (stations.yml) : lancé aussi par le minuteur, dans les fenêtres du DWD (:20 à :34, :50 à :04), quand
+# la planification de GitHub ne l'a pas fait ; sa propre planification reste en secours.
+WORKFLOW_STATIONS = "stations.yml"
 
 # L'index publié, lu par une liaison de service : pas d'adresse en workers.dev à connaître ni à écrire ici.
 [[services]]

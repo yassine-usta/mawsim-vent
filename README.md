@@ -546,6 +546,14 @@ minuteur lui-même, sans réseau :
 
 La tâche planifiée de `vent.yml` reste un filet de secours, si le minuteur se tait.
 
+**Les stations** : la planification de GitHub n'a jamais lancé `stations.yml` depuis son envoi (2 décembre 2026) alors qu'il était actif ; le
+minuteur le lance donc aussi (variable `WORKFLOW_STATIONS` de `wrangler.toml`), par des décisions séparées de celles de `vent.yml` (l'erreur de
+l'un ne retient pas l'autre ; le tour la relance à la fin pour qu'elle reste dans les journaux). Il le lance dans les fenêtres où le DWD a publié,
+**de :20 à :34 et de :50 à :04** (UTC : les ticks de :20, :25, :30, :50, :55 et :00), seulement si aucun passage de `stations.yml` n'est en
+attente ou en cours et qu'aucun n'a commencé depuis 25 minutes, **quel que soit son déclencheur** (la planification de GitHub, gardée telle quelle en
+secours, comprise) : les deux voies ne se doublent pas. Hors fenêtre, aucune requête n'est faite. Sans `WORKFLOW_STATIONS`, le minuteur ne touche
+pas aux stations. Le lancement n'a pas d'entrée (`{"ref": "main"}`) ; le jeton est le même que celui de `vent.yml`. Essais : `minuteur.test.mjs`.
+
 ## Essayer sur son ordinateur
 
 ```
