@@ -428,8 +428,11 @@ Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `sate
 passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`) ; si le dernier passage a été
 sauté (Cloudflare pas allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
 30 s et H + 24 min 20 s (dix images relevées le 2 décembre 2026, le plus souvent vers 19 à 20 min ; le visible paraît parfois
-avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi`, et de jour celles de `vis06_hrfi`, toutes
-les 15 secondes (avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, puis :
+avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi` et de `vis06_hrfi` toutes les 15 secondes
+(avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, et prend la plus récente des heures présentes
+dans toutes les couches attendues. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
+minutes de retard sur celle de l'infrarouge. La nuit, sa dernière image est celle du soir : il n'est ni attendu ni lu. Le
+soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se couche pas en décembre. Puis le passage :
 
 1. relit la légende de l'infrarouge (rampe 0 transparent, 1 `#FEFEFE`, 255 `#010101`) : si elle change, rien n'est publié ;
 2. lit chez EUMETView, en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les
@@ -437,9 +440,11 @@ les 15 secondes (avec un paramètre qui évite le cache de 120 s du serveur), 9 
    visible sur les points du niveau 4 (zone fine, 0,005°) quand le soleil y passe 3° (son infrarouge est interpolé de la grille
    de 0,01°, sa maille native). Fond noir demandé (`BGCOLOR=0x000000`) : hors du disque, le serveur peindrait sinon du blanc
    (gris 255, +30 °C). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée n'existe
-   pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. De jour, une voisine du visible veut dire "pas
-   encore paru" : l'image est relue plus tard. Le premier point valide au bord du disque est retiré (anneau trop froid) ;
-3. lit la pluie H40B au Data Store d'EUMETSAT (ci-dessous) ; sans elle, l'image part sans pluie, absente de `rain_times` ;
+   pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. Une voisine du visible quand il est encore produit
+   veut dire "pas encore paru" : l'image est relue plus tard. Le premier point valide au bord du disque est retiré (anneau trop
+   froid) ;
+3. lit la pluie H40B au Data Store d'EUMETSAT (ci-dessous), avant la lecture d'EUMETView, et la redemande une fois après si
+   elle n'y était pas encore ; sans elle, l'image part sans pluie, absente de `rain_times` ;
 4. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris au visible, plus froide à
    l'infrarouge, sur toutes les grilles lues) ;
 5. compose l'opacité sur trois grilles (niveau 4 ; niveau 3 ; disque à 0,04° jusqu'à 81°, moyenné depuis 0,02°), puis fait
@@ -464,20 +469,31 @@ synthétique), à côté de l'application.
 
 **Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
 minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
-sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton refusé, `etat.json` absent
-alors que le manifeste est en ligne. Ce dernier cas ne touche à rien ; repartir de zéro demande l'entrée `repartir` de
-`satellite.yml` (le fond de ciel clair est gardé).
+sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
+de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
+`repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
+le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée
+`layers.satellite` retirée de l'index jusqu'à ce qu'il soit de nouveau nourri). Les deux états présents : rien n'est vidé.
 
 **La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
 (collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la
 politique des données d'EUMETSAT ; le fichier demande la mention "Copyright EUMETSAT". Connexion version 2 avec le compte de
 l'utilisateur (secrets `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD`) : le même échange que le client officiel EUMDAC 4.0.0
 (formulaire du CAS, code PKCE pris dans le fragment de l'adresse de retour, jeton d'accès), codé avec la bibliothèque standard
-dans `satellite_eumetsat.py` ; une connexion par passage. Le fichier (manuel PUM-40B, section 4.4) : netCDF 4, `rr` en
-dixièmes de mm/h (-990 sans donnée), sur la grille native de l'imageur (5 568 x 5 568 points) en projection géostationnaire ;
-`satellite_pluie.py` projette chaque point voulu dans cette grille (formules de PROJ) et interpole en bilinéaire. Aucune réponse
-du Data Store n'est écrite dans les journaux. **Jamais essayé contre le vrai Data Store** (pas de compte sur l'ordinateur de
-développement) : le premier passage réel le dira.
+dans `satellite_eumetsat.py`. Le jeton (8 h) est gardé d'un passage à l'autre dans le cache d'Actions (`jeton-eumetsat`),
+chiffré avec une clé tirée du compte : environ 3 connexions au CAS par jour au lieu de 144 ; illisible, expiré ou refusé, le
+passage se reconnecte, chaque fois avec une boîte à témoins vide. Un mot de passe refusé finit en erreur (un courriel) et se
+note dans `etat.json` (`refus_compte`) : plus de connexion pendant 6 heures, pour ne pas faire verrouiller le compte. Le
+fichier n'est pas toujours au Data Store à la première demande (médiane de parution 17,7 min, 13 % entre 26 et 36 min,
+catalogue public) : il est redemandé une fois après la lecture d'EUMETView, 2 à 4 minutes plus tard. Le fichier (manuel PUM-40B,
+section 4.4) : netCDF 4, `rr` en dixièmes de mm/h (-990 sans donnée), sur la grille native de l'imageur (5 568 x 5 568 points)
+en projection géostationnaire ; `satellite_pluie.py` projette chaque point voulu dans cette grille (formules de PROJ) et
+interpole en bilinéaire. Garde : moins de 90 % de valeurs à moins de 60° du point sous le satellite, la pluie est illisible.
+Aucune réponse du Data Store n'est écrite dans les journaux, le jeton y est masqué, et une redirection vers un autre hôte est
+suivie sans l'en-tête `Authorization`. **Jamais essayé contre le vrai Data Store** (pas de compte sur l'ordinateur de
+développement) : au premier passage réel, `satellite_comparer_pluie.py --heure ...` compare la pluie décodée à celle du WCS
+d'EUMETView (même produit, en ligne vers H + 40 min) et dit si elle est conforme (orientation de la grille comprise).
+Dépendances figées avec leurs empreintes (`pip install --require-hashes`).
 
 **Le fond de ciel clair.** La recette compare chaque image à un fond (le sol vu sans nuage) : le visible à son fond, la
 température de brillance au fond de l'infrarouge. Le fond du contrat (deuxième plus sombre des 14 jours au même créneau de

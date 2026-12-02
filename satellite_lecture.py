@@ -4,7 +4,8 @@
     gris stocké, sans palette), EPSG:4326, une boîte centrée sur les points voulus (le centre de chaque pixel est un point),
     interpolation bilinéaire demandée au serveur, par morceaux d'au plus MORCEAU x MORCEAU points ;
   - (la pluie H40B ne se lit plus ici : chez EUMETView elle paraît 15 à 20 minutes après l'infrarouge ; voir satellite_pluie.py) ;
-  - capacités de ir105_hrfi (8 Ko) : la dernière image parue ;
+  - capacités de ir105_hrfi et de vis06_hrfi (8 Ko) : la dernière image parue de chacune (le visible n'est attendu que s'il
+    est encore produit, expected_layers) ;
   - légende JSON de ir105_hrfi (garde de la rampe, 6.4).
 
 Le serveur rend l'image la plus proche quand l'heure demandée n'existe pas, et le dit dans l'en-tête "Warning" ("99 Nearest
@@ -158,12 +159,26 @@ def latest_time(opener=_open, clock=time.time, layer=None):
     return dt.datetime.strptime(found.group(1), "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc)
 
 
+DECROCHE = dt.timedelta(minutes=20)  # une couche dont la dernière image a ce retard sur l'infrarouge n'est plus produite
+
+
+def expected_layers(latest, first=INFRAROUGE):
+    """Les couches attendues d'après leurs capacités : l'infrarouge toujours ; une autre couche (le visible) seulement si sa
+    dernière image a moins de DECROCHE de retard sur la dernière de l'infrarouge. La nuit, le visible n'est plus produit : sa
+    dernière image est celle du soir, des heures avant ; il n'est alors ni attendu ni lu. Pas d'après le soleil : la grille
+    du disque descend à 81° S, où le soleil ne se couche pas en décembre. Le visible paraît parfois quelques minutes après
+    l'infrarouge (une image de retard) : 20 minutes laissent passer ce retard et lâchent le visible au plus tard à la seconde
+    image de l'infrarouge après le dernier visible du soir."""
+    return tuple(layer for layer in latest if layer == first or latest[first] - latest[layer] < DECROCHE)
+
+
 def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=time.sleep, layers=None, report=None):
-    """Attend que l'image [moment] paraisse dans les capacités de chaque couche de [layers] (l'infrarouge seul par défaut ;
-    l'infrarouge et le visible de jour : le visible paraît parfois après), relues toutes les [pause] secondes jusqu'à
-    [deadline] (horloge [clock]). Rend l'heure de la dernière image de l'infrarouge (>= moment), ou None à l'échéance.
-    [report] (dict) reçoit "illisibles" : le nombre de relectures en échec."""
-    layers = layers or (INFRAROUGE,)
+    """Attend que l'image [moment] paraisse dans les capacités de chaque couche attendue de [layers] (l'infrarouge seul par
+    défaut ; avec le visible, celui-ci n'est attendu que s'il est encore produit, expected_layers), relues toutes les [pause]
+    secondes jusqu'à [deadline] (horloge [clock]). Rend l'heure la plus récente présente dans toutes les couches attendues
+    (la plus petite de leurs dernières heures, >= moment), ou None à l'échéance. [report] (dict) reçoit "illisibles" (relectures
+    en échec), "lectures", "attendues" (couches attendues à la dernière relecture) et "dernieres" ({couche: dernière heure})."""
+    layers = tuple(layers or (INFRAROUGE,))
     report = report if report is not None else {}
     report.setdefault("illisibles", 0)
     report.setdefault("lectures", 0)
@@ -171,8 +186,11 @@ def wait_for(moment, deadline, pause=15.0, opener=_open, clock=time.time, sleep=
         try:
             report["lectures"] += 1
             latest = {layer: latest_time(opener, clock, layer) for layer in layers}
-            if all(t >= moment for t in latest.values()):
-                return latest[layers[0]]
+            wanted = expected_layers(latest, layers[0])
+            report["attendues"], report["dernieres"] = wanted, latest
+            present = min(latest[layer] for layer in wanted)
+            if present >= moment:
+                return present
         except (OSError, urllib.error.URLError, http.client.HTTPException) as error:
             report["illisibles"] += 1
             print(f"  capacités illisibles ({type(error).__name__}), nouvel essai", flush=True)

@@ -29,6 +29,8 @@ import satellite_calcul as calc
 
 COLLECTION = "EO:EUM:DAT:1086"
 VARIABLE = "rr"
+GARDE_RAYON = 60.0  # degrés autour du point sous le satellite : pas de -99 ni de trou attendu en deçà (relevé du 2 décembre)
+GARDE_PART = 0.90  # part de valeurs finies au moins dans ce rayon, sinon la pluie est illisible
 
 
 class PluieIllisible(Exception):
@@ -81,18 +83,40 @@ class Pluie:
             steps = np.diff(axis.astype(float))
             if len(steps) < 2 or not np.allclose(steps, steps[0], rtol=1e-3):
                 raise PluieIllisible(f"H40B : grille {name} irrégulière")
+        self._prepared = calc.prepare_bilinear(rain)  # une fois par fichier, pas à chaque bloc de lignes
+
+    def positions(self, lats, lons):
+        """(lignes, colonnes) fractionnaires des points lats x lons dans la grille du fichier ; NaN hors du disque vu."""
+        x, y = geos_forward(lats, lons, self.h, self.a, self.b, self.lon0, self.sweep)
+        return (y - self.ny[0]) / (self.ny[1] - self.ny[0]), (x - self.nx[0]) / (self.nx[1] - self.nx[0])
 
     def on(self, lats, lons):
         """La pluie aux points lats x lons, en bilinéaire entre les points du fichier (6.2, point 6) ; NaN hors du disque
         vu, hors de la grille, ou au bord d'un trou."""
-        x, y = geos_forward(lats, lons, self.h, self.a, self.b, self.lon0, self.sweep)
-        cols = (x - self.nx[0]) / (self.nx[1] - self.nx[0])
-        rows = (y - self.ny[0]) / (self.ny[1] - self.ny[0])
-        return calc.bilinear(self.rain, np.nan_to_num(rows, nan=-10.0), np.nan_to_num(cols, nan=-10.0))
+        rows, cols = self.positions(lats, lons)
+        return calc.bilinear(None, np.nan_to_num(rows, nan=-10.0), np.nan_to_num(cols, nan=-10.0), prepared=self._prepared)
+
+    def finite_share(self, radius=GARDE_RAYON, step=1.0):
+        """Part des points finis (pluie ou pas de pluie, mais une valeur) à moins de [radius] degrés (grand cercle) du point
+        sous le satellite, sur une grille de [step] degrés, au point du fichier le plus proche."""
+        lats = np.arange(-radius, radius + step / 2, step)
+        lons = np.arange(self.lon0 - radius, self.lon0 + radius + step / 2, step)
+        lat_r, lon_r = np.meshgrid(np.radians(lats), np.radians(lons - self.lon0), indexing="ij")
+        inside = np.degrees(np.arccos(np.clip(np.cos(lat_r) * np.cos(lon_r), -1, 1))) < radius
+        rows, cols = self.positions(lats, lons)
+        ok = inside & np.isfinite(rows) & np.isfinite(cols)
+        r = np.rint(rows[ok]).astype(int)
+        c = np.rint(cols[ok]).astype(int)
+        within = (r >= 0) & (r < self.rain.shape[0]) & (c >= 0) & (c < self.rain.shape[1])
+        values = np.full(r.shape, np.nan)
+        values[within] = self.rain[r[within], c[within]]
+        return float(np.isfinite(values).sum()) / max(int(inside.sum()), 1)
 
 
-def decode(data):
-    """Un fichier H40B (octets du netCDF 4) -> Pluie. Lève PluieIllisible."""
+def decode(data, check=True):
+    """Un fichier H40B (octets du netCDF 4) -> Pluie. Lève PluieIllisible, aussi quand moins de GARDE_PART des points à
+    moins de GARDE_RAYON du point sous le satellite ont une valeur ([check] faux : pas cette garde, pour les petits fichiers
+    d'essai)."""
     import h5py
 
     try:
@@ -123,7 +147,13 @@ def decode(data):
         raise PluieIllisible(f"H40B illisible ({type(error).__name__} : {error})") from error
     if rain.shape != (len(ny), len(nx)):
         raise PluieIllisible(f"H40B : rr de {rain.shape}, coordonnées de {len(ny)} x {len(nx)}")
-    return Pluie(rain, nx, ny, h, a, b, lon0, sweep)
+    out = Pluie(rain, nx, ny, h, a, b, lon0, sweep)
+    if check:
+        share = out.finite_share()
+        if share < GARDE_PART:
+            raise PluieIllisible(f"H40B : {share:.0%} de valeurs à moins de {GARDE_RAYON:.0f}° du point sous le satellite "
+                                 f"(au moins {GARDE_PART:.0%} attendues)")
+    return out
 
 
 def file_name(moment):

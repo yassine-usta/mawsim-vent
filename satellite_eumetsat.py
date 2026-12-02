@@ -20,13 +20,21 @@ H40B (collection EO:EUM:DAT:1086) se lit sans recherche : le nom du produit suit
 404 : pas encore au Data Store.
 
 Rien de ce que répond le Data Store n'est affiché (une réponse peut porter l'identifiant du compte) : seulement le code HTTP et
-l'étape. **Non essayé contre le vrai Data Store** (aucun compte en local) : essais sur des réponses enregistrées d'après le code
+l'étape. Le jeton d'accès est masqué dans les journaux d'Actions dès qu'il est obtenu (::add-mask::) ; une redirection du
+téléchargement vers un autre hôte est suivie sans l'en-tête Authorization (comme requests, qu'emploie EUMDAC ; urllib le
+renverrait). Chaque connexion neuve part d'une boîte à témoins vide.
+
+Jeton gardé (JetonGarde) : le jeton vaut 8 heures ; il est gardé d'un passage à l'autre dans le cache d'Actions, chiffré avec
+une clé tirée de l'identifiant et du mot de passe (PBKDF2), soit environ 3 connexions au CAS par jour au lieu de 144. Illisible,
+d'un autre compte, expiré ou refusé (401) : connexion neuve. Mot de passe refusé par le CAS : erreur (::error::, un courriel de
+GitHub), refus noté dans etat.json par satellite.py et plus de nouvel essai pendant quelques heures (144 refus par jour
+pourraient faire verrouiller le compte). **Non essayé contre le vrai Data Store** (aucun compte en local) : essais sur des réponses enregistrées d'après le code
 d'EUMDAC. Si la connexion échoue, l'image part sans pluie ; elle ne tombe jamais pour cela.
 """
 import base64
 import hashlib
+import hmac
 import html.parser
-import http.client
 import http.cookiejar
 import json
 import os
@@ -48,7 +56,6 @@ DOWNLOAD = "https://api.eumetsat.int/data/download/2.0.0"
 AGENT_CAS = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
 AGENT = "mawsim-atelier (satellite)"
 DELAI = 60
-RESEAU = (urllib.error.URLError, TimeoutError, ConnectionError, http.client.HTTPException, OSError)
 
 
 class ErreurDataStore(Exception):
@@ -57,6 +64,74 @@ class ErreurDataStore(Exception):
 
 class RefusCompte(ErreurDataStore):
     """Le CAS refuse l'identifiant ou le mot de passe."""
+
+
+class _PasEncore:
+    def __repr__(self):
+        return "PAS_ENCORE"
+
+
+PAS_ENCORE = _PasEncore()  # read_rain : le fichier n'est pas encore au Data Store (404), à redemander plus tard
+
+
+def mask(secret):
+    """Masque une valeur dans les journaux d'Actions (rien hors d'Actions : la commande l'afficherait)."""
+    if secret and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(f"::add-mask::{secret}", flush=True)
+
+
+class JetonGarde:
+    """Le jeton d'accès gardé dans un fichier entre deux passages (cache d'Actions, que les flux du dépôt public peuvent
+    relire : il est donc chiffré). Clés tirées de l'identifiant et du mot de passe par PBKDF2-SHA256 (200 000 tours, sel de
+    16 octets neuf à chaque écriture) ; chiffrement par flux HMAC-SHA256 en mode compteur, puis authentification HMAC-SHA256
+    de l'en-tête, du sel et du chiffré (chiffrer puis authentifier) : bibliothèque standard seule, sans dépendance de plus.
+    Un fichier illisible, modifié ou d'un autre compte rend None (connexion neuve)."""
+
+    ENTETE = b"MJ1"
+    TOURS = 200_000
+
+    def __init__(self, path, user, password):
+        self.path = path
+        self.secret = f"{user}\0{password}".encode()
+
+    def _keys(self, salt):
+        key = hashlib.pbkdf2_hmac("sha256", self.secret, b"mawsim-jeton-eumetsat" + salt, self.TOURS, dklen=64)
+        return key[:32], key[32:]
+
+    @staticmethod
+    def _stream(key, size):
+        return b"".join(hmac.new(key, i.to_bytes(8, "big"), hashlib.sha256).digest() for i in range((size + 31) // 32))[:size]
+
+    def save(self, token, expires):
+        salt = secrets.token_bytes(16)
+        enc, mac = self._keys(salt)
+        plain = json.dumps({"jeton": token, "expire": expires}).encode()
+        cipher = bytes(a ^ b for a, b in zip(plain, self._stream(enc, len(plain))))
+        tag = hmac.new(mac, self.ENTETE + salt + cipher, hashlib.sha256).digest()
+        folder = os.path.dirname(self.path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(self.path, "wb") as out:
+            out.write(self.ENTETE + salt + tag + cipher)
+
+    def load(self):
+        """(jeton, expiration en secondes depuis 1970) ou None."""
+        try:
+            with open(self.path, "rb") as source:
+                data = source.read()
+        except OSError:
+            return None
+        if not data.startswith(self.ENTETE) or len(data) < 3 + 16 + 32 + 2:
+            return None
+        salt, tag, cipher = data[3:19], data[19:51], data[51:]
+        enc, mac = self._keys(salt)
+        if not hmac.compare_digest(tag, hmac.new(mac, self.ENTETE + salt + cipher, hashlib.sha256).digest()):
+            return None
+        try:
+            kept = json.loads(bytes(a ^ b for a, b in zip(cipher, self._stream(enc, len(cipher)))))
+            return str(kept["jeton"]), float(kept["expire"])
+        except (ValueError, KeyError, TypeError):
+            return None
 
 
 def pkce_s256(verifier):
@@ -127,23 +202,45 @@ class Http:
 
 
 class Connexion:
-    """Un jeton du Data Store pour le passage (gardé tant qu'il vaut). [http] remplace Http dans les essais."""
+    """Un jeton du Data Store pour le passage (gardé tant qu'il vaut, et d'un passage à l'autre par [garde], JetonGarde).
+    [http] remplace Http dans les essais ; [nouvelle_http] fabrique la Http de chaque connexion neuve (témoins vides). Après
+    un refus du mot de passe (refus vrai), plus aucun appel au CAS dans ce passage."""
 
-    def __init__(self, user, password, http=None, clock=time.time):
+    def __init__(self, user, password, http=None, clock=time.time, garde=None, nouvelle_http=None):
         self.user, self.password = user, password
-        self.http = http or Http()
+        self._new_http = nouvelle_http or ((lambda: http) if http is not None else Http)
+        self.http = None
         self.clock = clock
+        self.garde = garde
         self._token, self._expires = None, 0.0
+        self._garde_lue = False
+        self.refus = False  # le CAS a refusé l'identifiant ou le mot de passe dans ce passage
+        self.renouvele = False  # un jeton neuf a été obtenu du CAS (à garder pour le passage suivant)
+        self.connexions = 0  # connexions au CAS dans ce passage
 
     @classmethod
-    def from_env(cls, env=None):
+    def from_env(cls, env=None, jeton=None):
+        """La connexion du compte des secrets, ou None sans eux. [jeton] : fichier du jeton gardé (cache d'Actions)."""
         env = os.environ if env is None else env
         user, password = env.get("EUMETSAT_USERNAME", "").strip(), env.get("EUMETSAT_PASSWORD", "")
-        return cls(user, password) if user and password else None
+        if not (user and password):
+            return None
+        return cls(user, password, garde=JetonGarde(jeton, user, password) if jeton else None)
 
     def token(self):
         if self._token and self.clock() < self._expires - 600:
             return self._token
+        if self.garde and not self._garde_lue:
+            self._garde_lue = True
+            kept = self.garde.load()
+            if kept and self.clock() < kept[1] - 600:
+                self._token, self._expires = kept
+                mask(self._token)
+                return self._token
+        if self.refus:
+            raise RefusCompte("connexion : identifiant ou mot de passe déjà refusé dans ce passage")
+        self.connexions += 1
+        self.http = self._new_http()  # boîte à témoins vide pour chaque connexion neuve
         auth_url, state, verifier = build_auth_url()
         status, _, body, final = self.http("GET", auth_url, headers={"User-Agent": AGENT_CAS})
         if status != 200:
@@ -172,6 +269,7 @@ class Connexion:
         if code is None:
             text = (body or b"").decode("utf-8", "replace").lower()
             if "account is not recognised" in text or "invalid credentials" in text or status == 401:
+                self.refus = True
                 raise RefusCompte("connexion : identifiant ou mot de passe refusé par le CAS")
             raise ErreurDataStore(f"connexion : pas de code d'autorisation (HTTP {status})")
         exchange = urllib.parse.urlencode({"grant_type": "authorization_code", "client_id": CLIENT_ID, "redirect_uri": REDIRECT,
@@ -182,10 +280,17 @@ class Connexion:
             raise ErreurDataStore(f"connexion : échange du code, HTTP {status}")
         try:
             tokens = json.loads(body)
-            self._token = tokens["access_token"]
+            self._token = str(tokens["access_token"])
             self._expires = self.clock() + int(tokens.get("expires_in", 3600))
         except (ValueError, KeyError, TypeError) as error:
             raise ErreurDataStore("connexion : réponse du jeton illisible") from error
+        mask(self._token)
+        self.renouvele = True
+        if self.garde:
+            try:
+                self.garde.save(self._token, self._expires)
+            except OSError:
+                pass  # jeton pas gardé : connexion neuve au passage suivant
         return self._token
 
     def download(self, collection, product, entry=None):
@@ -196,8 +301,7 @@ class Connexion:
             url += "/entry?" + urllib.parse.urlencode({"name": entry})
         renewed = False
         for attempt in range(4):
-            headers = {"Authorization": f"Bearer {self.token()}", "User-Agent": AGENT, "referer": "EUMDAC.LIB"}
-            status, _, body, _ = self.http("GET", url, headers=headers)
+            status, body = self._get(url)
             if status == 200:
                 return body
             if status == 404:
@@ -211,10 +315,30 @@ class Connexion:
             raise ErreurDataStore(f"téléchargement : HTTP {status}")
         raise ErreurDataStore("téléchargement : trop d'essais")
 
+    def _get(self, url, hops=5):
+        """GET avec le jeton ; redirections suivies à la main, l'en-tête Authorization gardé seulement vers le même schéma et
+        le même hôte (comme requests)."""
+        token = self.token()
+        if self.http is None:  # jeton repris de la garde : pas encore de connexion dans ce passage
+            self.http = self._new_http()
+        origin = urllib.parse.urlparse(url)[:2]
+        for _ in range(hops + 1):
+            headers = {"User-Agent": AGENT, "referer": "EUMDAC.LIB"}
+            if urllib.parse.urlparse(url)[:2] == origin:
+                headers["Authorization"] = f"Bearer {token}"
+            status, response_headers, body, _ = self.http("GET", url, headers=headers, follow=False)
+            if status in (301, 302, 303, 307, 308) and response_headers.get("location"):
+                url = urllib.parse.urljoin(url, response_headers["location"])
+                continue
+            return status, body
+        raise ErreurDataStore("téléchargement : trop de redirections")
 
-def read_rain(moment, connexion, log=print):
-    """La pluie H40B de l'image [moment] (satellite_pluie.Pluie), ou None : pas de compte, pas encore au Data Store, connexion
-    ou fichier en échec. Jamais d'exception : l'image part alors sans pluie."""
+
+def read_rain(moment, connexion, log=print, last=True):
+    """La pluie H40B de l'image [moment] (satellite_pluie.Pluie), ou None : pas de compte, connexion ou fichier en échec,
+    pluie illisible. Pas encore au Data Store (404) : PAS_ENCORE si [last] est faux (redemandée plus tard), None sinon.
+    Jamais d'exception : l'image part alors sans pluie. D'une erreur imprévue, seul le type est journalisé (son message
+    pourrait porter une réponse du Data Store)."""
     if connexion is None:
         log("  pluie : secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents, image sans pluie")
         return None
@@ -222,16 +346,29 @@ def read_rain(moment, connexion, log=print):
     try:
         data = connexion.download(pluie.COLLECTION, name, entry=name)
     except RefusCompte as error:
+        if not getattr(connexion, "refus_annonce", False):
+            connexion.refus_annonce = True
+            print("::error::Data Store d'EUMETSAT : identifiant ou mot de passe refusé. Images sans pluie et plus de connexion "
+                  "pendant quelques heures (etat.json, refus_compte) ; vérifier EUMETSAT_USERNAME et EUMETSAT_PASSWORD.", flush=True)
         log(f"  pluie : {error} ; image sans pluie")
         return None
-    except (ErreurDataStore, *RESEAU) as error:
-        log(f"  pluie : Data Store en échec ({type(error).__name__} : {str(error)[:120]}), image sans pluie")
+    except ErreurDataStore as error:
+        log(f"  pluie : Data Store en échec ({error}), image sans pluie")  # messages écrits ici : étape et code HTTP
+        return None
+    except Exception as error:  # noqa: BLE001 (réseau ou imprévu : le type seulement)
+        log(f"  pluie : Data Store en échec ({type(error).__name__}), image sans pluie")
         return None
     if data is None:
-        log(f"  pluie : {moment:%H:%M} pas encore au Data Store, image sans pluie")
+        if not last:
+            log(f"  pluie : {moment:%H:%M} pas encore au Data Store, redemandée après la lecture d'EUMETView")
+            return PAS_ENCORE
+        log(f"  pluie : {moment:%H:%M} toujours pas au Data Store, image sans pluie")
         return None
     try:
         return pluie.decode(data)
     except pluie.PluieIllisible as error:
         log(f"  pluie : {error}, image sans pluie")
+        return None
+    except Exception as error:  # noqa: BLE001
+        log(f"  pluie : fichier illisible ({type(error).__name__}), image sans pluie")
         return None

@@ -1,15 +1,17 @@
 """Satellite composé : un passage de l'atelier (workflow satellite.yml), une image nouvelle de Meteosat toutes les 10 minutes.
 
-    python satellite.py passage --dossier DOSSIER [--sans-envoi] [--attente SECONDES]
+    python satellite.py passage --dossier DOSSIER [--jeton FICHIER] [--repartir] [--sans-envoi] [--attente SECONDES]
     python satellite.py essai --dossier DOSSIER --heure 2026-12-02T12:40 [--fond DOSSIER]   (local, rien n'est envoyé)
 
 Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. Le passage :
   1. relit ce que servent les deux Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 à 2, fond de ciel clair,
      état des empreintes etat.json ; `mawsim-satellite-fin` : niveaux 3, 4 et 5 (0,08°), son etat.json) ;
-  2. attend chez EUMETView l'image qui suit la dernière publiée (capacités de l'infrarouge, et du visible de jour, relues
-     toutes les 15 s, ATTENTE au plus) ;
+  2. attend chez EUMETView l'image qui suit la dernière publiée (capacités de l'infrarouge et du visible, relues toutes les
+     15 s, ATTENTE au plus ; le visible n'est attendu que s'il est encore produit, lecture.expected_layers) ;
   3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible et l'infrarouge chez EUMETView et la
-     pluie H40B au Data Store (satellite_eumetsat.py ; sans elle, l'image part sans pluie), écarte une image rayée, calcule
+     pluie H40B au Data Store (satellite_eumetsat.py ; redemandée une fois après la lecture d'EUMETView si elle n'y était pas
+     encore ; sans elle, l'image part sans pluie ; jeton gardé chiffré d'un passage à l'autre ; mot de passe refusé : plus de
+     connexion pendant REFUS_PAUSE), écarte une image rayée, calcule
      l'opacité (satellite_calcul.py), nourrit le fond de ciel clair, écrit les 411 tuiles ;
   4. envoie `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste dans la même version que ses tuiles) par l'API
      d'envoi direct (satellite_envoi.py) : seuls les fichiers neufs partent ;
@@ -61,6 +63,7 @@ PARUTION_MIN = dt.timedelta(minutes=17, seconds=30)  # parution la plus rapide r
 OUBLIS_MAX = 20  # fichiers oubliés par Cloudflare retirés de l'état dans un même envoi, au plus
 SEUIL_FOND = 12  # images par nœud (deux jours environ) avant d'écrire layers.satellite dans l'index
 ALERTE = dt.timedelta(minutes=80)  # sans image publiée depuis plus longtemps, le passage finit en échec (courriel de GitHub)
+REFUS_PAUSE = dt.timedelta(hours=6)  # après un refus du compte EUMETSAT par le CAS, pas de nouvelle connexion avant
 AIR_ECART_MAX = dt.timedelta(hours=3)  # température à 2 m : heure de l'air la plus proche, à 3 h au plus, en secours
 BANDE = 1000  # lignes par fichier du fond de ciel clair
 AGENT = "mawsim-atelier (satellite)"
@@ -283,6 +286,17 @@ class Rayee(Exception):
     pass
 
 
+SI_PRESENT = "si_present"  # read_inputs : une image plus récente du visible existe, une voisine veut dire "cycle sauté"
+
+
+def visible_state(moment, produced, last_visible):
+    """Ce que read_inputs fait du visible pour cette heure : SI_PRESENT si le visible a déjà une image aussi récente (elle
+    existe, ou ce cycle a été sauté), sinon True s'il est encore produit (elle peut encore paraître), False sinon (la nuit)."""
+    if last_visible is not None and last_visible >= moment:
+        return SI_PRESENT
+    return bool(produced)
+
+
 class VisibleEnRetard(Exception):
     """De jour, le serveur a rendu la voisine du visible : l'image visible n'est pas encore parue (elle paraît parfois
     après l'infrarouge, parfois avant). L'image est laissée pour un passage suivant."""
@@ -295,19 +309,23 @@ def sun_over(grid, moment, step=50):
     return bool(calc.sun_elevation(moment, lats, lons).max() > calc.VIS_SUN_MIN)
 
 
-def read_inputs(moment, read_piece=lecture.read_piece, flux=lecture.FLUX, log=print):
+def read_inputs(moment, visible=True, read_piece=lecture.read_piece, flux=lecture.FLUX, log=print):
     """Toutes les lectures d'EUMETView d'une image dans une seule file de [flux] requêtes (les gros morceaux d'abord) :
-    l'infrarouge et le visible de G3 (Europe, 0,01°) et du disque (0,02°, jusqu'à 81°), le visible de G4 (0,005°) de jour.
-    L'infrarouge de G4 n'est pas relu : G3 l'a à sa maille native (0,01°), il en est interpolé. Chaque grille perd le premier
-    point au bord d'une zone sans donnée (bord du disque, calc.erode_edge). Rend {clé: tableau, ou None si le visible manque
-    (la nuit)}. L'infrarouge absent ou voisin lève ImageAbsente ou Voisine ; le visible voisin de jour lève VisibleEnRetard ;
-    une erreur du réseau après les nouveaux essais lève lecture.Passagere."""
+    l'infrarouge et le visible de G3 (Europe, 0,01°) et du disque (0,02°, jusqu'à 81°), le visible de G4 (0,005°) quand le
+    soleil passe sur la zone fine. [visible] : True, le visible est encore produit et cette heure peut encore paraître (une
+    voisine lève VisibleEnRetard) ; SI_PRESENT, une image plus récente du visible existe déjà (une voisine veut dire "cycle
+    sauté" : pas de visible) ; False, il n'est plus produit (la nuit) et n'est pas lu du tout. L'infrarouge de G4 n'est pas
+    relu : G3 l'a à sa maille native (0,01°), il en est interpolé. Chaque grille perd le premier point au bord d'une zone sans
+    donnée (bord du disque, calc.erode_edge). Rend {clé: tableau, ou None si le visible manque}. L'infrarouge absent ou voisin
+    lève ImageAbsente ou Voisine ; une erreur du réseau après les nouveaux essais lève lecture.Passagere."""
     from concurrent.futures import ThreadPoolExecutor
 
-    grids = {"ir3": (lecture.INFRAROUGE, calc.G3), "vis3": (lecture.VISIBLE, calc.G3), "irD": (lecture.INFRAROUGE, calc.DISQUE_LU),
-             "visD": (lecture.VISIBLE, calc.DISQUE_LU)}
-    if sun_over(calc.G4, moment):
-        grids["vis4"] = (lecture.VISIBLE, calc.G4)  # le niveau 4 ne se fait que de jour (contrat, 3)
+    grids = {"ir3": (lecture.INFRAROUGE, calc.G3), "irD": (lecture.INFRAROUGE, calc.DISQUE_LU)}
+    if visible:
+        grids["vis3"] = (lecture.VISIBLE, calc.G3)
+        grids["visD"] = (lecture.VISIBLE, calc.DISQUE_LU)
+        if sun_over(calc.G4, moment):
+            grids["vis4"] = (lecture.VISIBLE, calc.G4)  # le niveau 4 ne se fait que de jour (contrat, 3)
     jobs = []
     for key, (layer, grid) in grids.items():
         for part in lecture.pieces(grid):
@@ -329,24 +347,30 @@ def read_inputs(moment, read_piece=lecture.read_piece, flux=lecture.FLUX, log=pr
         if isinstance(value, lecture.ImageAbsente):
             if key.startswith("ir"):
                 raise value
-            if isinstance(value, lecture.Voisine) and sun_over(grids[key][1], moment):
+            if isinstance(value, lecture.Voisine) and visible is True:
                 raise VisibleEnRetard(f"visible de {moment:%H:%M} : {value}")
             out[key] = None
             continue
         if out.get(key) is None:
             continue  # un autre morceau de cette grille manquait
         out[key][part[0]:part[1], part[2]:part[3]] = value
-    return {key: calc.erode_edge(value) for key, value in out.items()}
+    out = {key: calc.erode_edge(value) for key, value in out.items()}
+    for key in ("vis3", "visD"):
+        out.setdefault(key, None)
+    return out
 
 
-def compute_image(moment, t2m, read_knot, rain=None, read=read_inputs, log=print):
-    """Lit et compose une image. [rain] : la pluie H40B (satellite_pluie.Pluie) ou None. Rend (niveaux {id: (opacité, gris,
-    pluie)}, pluie connue, nœuds mis à jour {(grille, nœud): tableau}, durées). Lève lecture.ImageAbsente, Rayee,
-    VisibleEnRetard, lecture.Passagere."""
+def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inputs, log=print):
+    """Lit et compose une image. [rain] : la pluie H40B (satellite_pluie.Pluie), None, ou une fonction sans argument qui la
+    rend, appelée après la lecture d'EUMETView (seconde demande au Data Store, 2 à 4 minutes après la première). [visible] :
+    le visible est encore produit (read_inputs). Rend (niveaux {id: (opacité, gris, pluie)}, pluie connue, nœuds mis à jour
+    {(grille, nœud): tableau}, durées). Lève lecture.ImageAbsente, Rayee, VisibleEnRetard, lecture.Passagere."""
     durations = {"lecture": 0.0, "calcul": 0.0}
     k0, k1, weight, nearest = calc.knots_around(moment)
     started = time.time()
-    data = read(moment, log=log)
+    data = read(moment, visible=visible, log=log)
+    if callable(rain):
+        rain = rain()
     # Garde de l'image rayée, sur toutes les grilles lues, dans le sens qui ferait des nuages (6.4).
     for key, sens, name in (("vis3", 1, "visible"), ("visD", 1, "visible du disque"), ("vis4", 1, "visible fin"),
                             ("ir3", -1, "infrarouge"), ("irD", -1, "infrarouge du disque")):
@@ -479,19 +503,27 @@ class Passage:
                 cited = self.manifest.get("times") and any(lv.get("times", self.manifest["times"]) for lv in levels)
                 if cited and not self.served[worker]:
                     raise EtatManquant(f"{worker} : le manifeste cite des heures à ses niveaux mais etat.json manque")
-        if repartir:
-            self.manifest = None
-            for worker in ORDRE_ENVOI:
-                self.state[worker] = {"version": 1, "fichiers": {}, "fond": self.state[worker].get("fond", {})}
-        self.new = {}  # chemin -> octets des fichiers neufs (tuiles écrites sur le disque : chemin du fichier)
         self.rain_times = set(self.manifest.get("rain_times", [])) if self.manifest else set()
+        # Repartir : seul le Worker dont l'état manque est vidé (l'autre garde ses tuiles et son état). Sans l'état du
+        # principal, les fichiers du fond de ciel clair et leurs comptes sont inconnus : le fond repart de zéro (comptes à 0,
+        # fond_pret faux, nœuds plus relus chez le Worker) et l'entrée de l'index attend qu'il soit de nouveau nourri.
+        self.fond_vide = False
+        if repartir:
+            emptied = [worker for worker in ORDRE_ENVOI if not self.served[worker]]
+            if emptied:
+                self.manifest = None  # les heures se relisent dans les états ; le rattrapage refait les images manquantes
+            for worker in emptied:
+                self.state[worker] = {"version": 1, "fichiers": {}}
+            self.fond_vide = WORKER_PRINCIPAL in emptied
+        self.new = {}  # chemin -> octets des fichiers neufs (tuiles écrites sur le disque : chemin du fichier)
         main = self.state[WORKER_PRINCIPAL]
         self.absent = set(main.get("absentes", []))
         self.failures = dict(main.get("echecs", {}))
         self.counts = {name: list(main.get("fond", {}).get(name, [0] * calc.KNOTS)) for name in GRILLES}
+        self.refus = main.get("refus_compte")  # dernier refus du compte EUMETSAT par le CAS (heure), ou None
         self.knots = {}
         self.changed = False
-        self._initial = (set(self.absent), dict(self.failures))
+        self._initial = (set(self.absent), dict(self.failures), self.refus)
 
     def published_times(self):
         return [parse(t) for t in self.manifest.get("times", [])] if self.manifest else []
@@ -502,7 +534,11 @@ class Passage:
 
     def read_knot(self, name, knot):
         if (name, knot) not in self.knots:
-            self.knots[(name, knot)] = load_knot(name, knot, lambda p: self.read(self.base[WORKER_PRINCIPAL] + p.lstrip("/")))
+            if self.fond_vide:
+                read = lambda p: None  # noqa: E731 (fond vidé par repartir : un nœud servi encore n'est plus suivi)
+            else:
+                read = lambda p: self.read(self.base[WORKER_PRINCIPAL] + p.lstrip("/"))  # noqa: E731
+            self.knots[(name, knot)] = load_knot(name, knot, read)
         return self.knots[(name, knot)]
 
     def fond_ready(self):
@@ -552,7 +588,11 @@ class Passage:
             log(f"{key} : {self.failures[key]} échecs, notée absente (plus relue)")
 
     def dirty(self):
-        return self.changed or (self.absent, self.failures) != self._initial
+        return self.changed or (self.absent, self.failures, self.refus) != self._initial
+
+    def rain_paused(self, now):
+        """Vrai pendant REFUS_PAUSE après un refus du compte EUMETSAT par le CAS : pas de nouvelle connexion."""
+        return bool(self.refus) and now - parse(self.refus) < REFUS_PAUSE
 
     def bundle(self, newest, received):
         """Les deux manifestes d'envoi ({chemin: (empreinte, taille)}) et le manifeste de l'app, gardes comprises."""
@@ -582,6 +622,8 @@ class Passage:
                 body["echecs"] = {t: n for t, n in sorted(self.failures.items()) if parse(t) > recent and t not in self.absent}
                 body["fond"] = self.counts
                 body["fond_pret"] = self.fond_ready()  # lu par publier.add_satellite avant d'écrire layers.satellite
+                if self.refus:
+                    body["refus_compte"] = self.refus
             extra[f"/{ETAT}"] = json.dumps(body, separators=(",", ":")).encode()
             for path, data in extra.items():
                 self.new[path] = data
@@ -597,11 +639,23 @@ class Passage:
         return files, app
 
 
-def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None, now=None):
+def safe_rain(reader, moment, log, last):
+    """La pluie de [reader] (eumetsat.read_rain), sans jamais d'exception : une erreur imprévue ne journalise que son type (un
+    message pourrait porter une réponse du Data Store). [last] : dernière demande, "pas encore là" devient None."""
+    try:
+        value = reader(moment, last=last)
+    except Exception as error:  # noqa: BLE001 (la pluie n'arrête jamais une image)
+        log(f"  pluie : erreur imprévue ({type(error).__name__}), image sans pluie")
+        return None
+    return None if (last and value is eumetsat.PAS_ENCORE) else value
+
+
+def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None, now=None, visible=True):
     """Lit, compose et range une image dans le passage ; rend un résumé, ou None si l'image manque, est rayée ou a échoué.
     Une image vraiment absente chez EUMETView (pas de réponse à l'heure) est notée absente si elle a plus de ABSENTE_APRES ;
     une rayée tout de suite ; un échec passager (réseau, voisine, visible pas encore paru, pas de température à 2 m) est compté,
-    et l'image notée absente au ECHECS_MAX-ième. Une pluie illisible n'arrête jamais l'image (elle part sans pluie)."""
+    et l'image notée absente au ECHECS_MAX-ième. Une pluie illisible n'arrête jamais l'image (elle part sans pluie) ; une pluie
+    pas encore au Data Store est redemandée une fois, après la lecture d'EUMETView. [visible] : le visible est encore produit."""
     now = now or dt.datetime.now(dt.timezone.utc)
     compute = compute or compute_image
     t2m = air_field(t2m_url, moment) if t2m_url else None
@@ -609,9 +663,11 @@ def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None,
         log(f"{fmt(moment)} : pas de température à 2 m, image laissée pour un passage suivant")
         passage.note_failure(moment, log)
         return None
-    rain = rain_reader(moment) if rain_reader else None
     try:
-        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, rain=rain, log=log)
+        rain = safe_rain(rain_reader, moment, log, last=False) if rain_reader else None
+        if rain is eumetsat.PAS_ENCORE:
+            rain = lambda: safe_rain(rain_reader, moment, log, last=True)  # noqa: E731
+        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, rain=rain, visible=visible, log=log)
     except lecture.Voisine as error:
         log(f"{fmt(moment)} : voisine rendue à sa place ({error}), pas de voisine publiée ; image laissée pour plus tard")
         passage.note_failure(moment, log)
@@ -676,7 +732,7 @@ def send(passage, newest, received, api, log=print):
             passage.forget(error.worker, error.path)
     passage.manifest = app
     passage.changed = False
-    passage._initial = (set(passage.absent), dict(passage.failures))
+    passage._initial = (set(passage.absent), dict(passage.failures), passage.refus)
     log(f"Manifeste en ligne : {len(app['times'])} images, la dernière {app['times'][-1] if app['times'] else 'aucune'}")
     return 0
 
@@ -710,8 +766,21 @@ def stale_exit(passage, now, log=print):
     return 1
 
 
-def run_pass(args, log=print, now=None):
-    now = now or dt.datetime.now(dt.timezone.utc)
+def utc_now():
+    return dt.datetime.now(dt.timezone.utc)
+
+
+def write_output(name, value):
+    """Une sortie de l'étape d'Actions (GITHUB_OUTPUT), lue par les étapes suivantes du flux."""
+    path = os.environ.get("GITHUB_OUTPUT")
+    if path:
+        with open(path, "a", encoding="utf-8") as out:
+            out.write(f"{name}={value}\n")
+
+
+def run_pass(args, log=print, clock=utc_now):
+    """Un passage. [clock] : l'heure UTC (datetime), passée jusqu'au calcul du temps qui reste avant l'image suivante."""
+    now = clock()
     suffix = os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/")
     if not suffix:
         annonce("error", "CLOUDFLARE_SOUS_DOMAINE absent : adresses des Workers inconnues, rien n'est fait.")
@@ -721,6 +790,9 @@ def run_pass(args, log=print, now=None):
         annonce("error", "CLOUDFLARE_API_TOKEN ou CLOUDFLARE_ACCOUNT_ID absent : rien n'est fait.")
         return 1
     folder = safe_folder(args.dossier)
+    if getattr(args, "jeton", None) and os.path.realpath(args.jeton).startswith(folder + os.sep):
+        annonce("error", "--jeton dans le dossier de travail (vidé à chaque passage) : rien n'est fait.")
+        return 1
     if os.path.isdir(folder):
         shutil.rmtree(folder)
     os.makedirs(folder)
@@ -732,6 +804,10 @@ def run_pass(args, log=print, now=None):
     except (OSError, ValueError) as error:
         annonce("warning", f"Workers du satellite illisibles ({type(error).__name__}) : rien n'est fait, le passage suivant réessaiera.")
         return 0
+    if args.repartir:
+        emptied = [w for w in ORDRE_ENVOI if not passage.served[w]]
+        what = ", ".join(emptied) + " vidé(s)" if emptied else "les deux Workers ont leur état, rien n'est vidé"
+        log(f"Repartir : {what}{' ; fond de ciel clair repris de zéro' if passage.fond_vide else ''}")
     published = passage.published_times()
     last = max(published) if published else None
     try:
@@ -742,26 +818,39 @@ def run_pass(args, log=print, now=None):
         annonce("warning", f"Légende de l'infrarouge illisible ({type(error).__name__}) : rien n'est publié.")
         return stale_exit(passage, now)
     wanted = last + PAS if last else floor10(now - dt.timedelta(minutes=21))
-    layers = (lecture.INFRAROUGE, lecture.VISIBLE) if sun_over(calc.DISQUE_LU, wanted) else (lecture.INFRAROUGE,)
+    # Le visible n'est attendu que s'il est encore produit (ses capacités, lecture.expected_layers), pas d'après le soleil.
     report = {}
-    available = lecture.wait_for(wanted, passage.started + args.attente, layers=layers, report=report)
+    available = lecture.wait_for(wanted, passage.started + args.attente, layers=(lecture.INFRAROUGE, lecture.VISIBLE),
+                                 report=report)
     if available is None:
         if report.get("lectures") and report.get("illisibles") == report.get("lectures"):
             annonce("warning", f"capacités d'EUMETView illisibles pendant {args.attente / 60:.0f} minutes")
         else:
             log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire.")
-        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
-    received = dt.datetime.now(dt.timezone.utc)
+        return stale_exit(passage, clock())
+    produced = lecture.VISIBLE in report.get("attendues", (lecture.VISIBLE,))
+    last_visible = report.get("dernieres", {}).get(lecture.VISIBLE)
+
+    def visible_for(moment):
+        return visible_state(moment, produced, last_visible)
+
+    received = clock()
     api = None if args.sans_envoi else envoi.Api(jeton, compte)
-    connexion = eumetsat.Connexion.from_env()
-    rain_reader = lambda moment: eumetsat.read_rain(moment, connexion, log)  # noqa: E731
+    if passage.rain_paused(received):
+        log(f"  pluie : compte EUMETSAT refusé à {passage.refus}, pas de connexion avant {fmt(parse(passage.refus) + REFUS_PAUSE)}")
+        connexion = None
+        rain_reader = None
+    else:
+        connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
+        rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last)  # noqa: E731
     t2m_url = index_url(suffix)
     image_started = time.time()
-    done = process(passage, available, t2m_url, rain_reader, log)
+    done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available))
     image_duration = time.time() - image_started
+    note_connexion(passage, connexion, clock())
     newest_published = available if done else last
     if newest_published is None:
-        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
+        return stale_exit(passage, clock())
     if args.sans_envoi:
         files, _ = passage.bundle(newest_published, received)
         log(f"Rien n'est envoyé (--sans-envoi) : {', '.join(f'{w} {len(f)} fichiers' for w, f in files.items())}")
@@ -774,14 +863,15 @@ def run_pass(args, log=print, now=None):
         # Rattrapage : une image manquée des 6 dernières heures, si le temps qui reste avant la parution de l'image suivante
         # suffit pour une image comme celle-ci (avec une marge).
         next_image = available + PAS + PARUTION_MIN
-        remaining = (next_image - dt.datetime.now(dt.timezone.utc)).total_seconds()
+        remaining = (next_image - clock()).total_seconds()
         if remaining > image_duration * 1.2 + 60:
             listed = set(passage.published_times())
             missing = [newest_published - k * PAS for k in range(1, 36)
                        if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
             if missing:
                 log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s avant la suivante)")
-                process(passage, missing[0], t2m_url, rain_reader, log)
+                process(passage, missing[0], t2m_url, rain_reader, log, now=clock(), visible=visible_for(missing[0]))
+                note_connexion(passage, connexion, clock())
                 if passage.dirty():
                     send(passage, newest_published, passage_received(passage), api, log)
     except envoi.RefusJeton as error:
@@ -789,8 +879,24 @@ def run_pass(args, log=print, now=None):
         return 1
     except envoi.ErreurCloudflare as error:
         annonce("warning", f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
-        return stale_exit(passage, dt.datetime.now(dt.timezone.utc))
-    return stale_exit(passage, dt.datetime.now(dt.timezone.utc)) if not done else 0
+        return stale_exit(passage, clock())
+    return stale_exit(passage, clock()) if not done else 0
+
+
+def note_connexion(passage, connexion, now):
+    """Après une image : un refus du compte par le CAS est noté (etat.json, refus_compte : plus de connexion pendant
+    REFUS_PAUSE) ; une connexion réussie efface un refus ancien. Un jeton neuf est signalé à satellite.yml (sortie jeton_neuf),
+    qui garde son fichier chiffré dans le cache d'Actions."""
+    if connexion is None:
+        return
+    if connexion.renouvele and not getattr(connexion, "sortie_ecrite", False):
+        connexion.sortie_ecrite = True
+        write_output("jeton_neuf", "oui")
+    if connexion.refus:
+        if not passage.rain_paused(now):
+            passage.refus = fmt(now)
+    elif connexion.connexions and connexion.renouvele:
+        passage.refus = None
 
 
 def passage_received(passage):
@@ -847,8 +953,10 @@ def run_trial(args, log=print):
         log("Essai sans température à 2 m : SATELLITE_INDEX absente ou illisible.")
         return 1
     started = time.time()
+    latest = {layer: lecture.latest_time(layer=layer) for layer in (lecture.INFRAROUGE, lecture.VISIBLE)}
+    visible = visible_state(moment, lecture.VISIBLE in lecture.expected_layers(latest), latest[lecture.VISIBLE])
     rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log)
-    levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, rain=rain, log=log)
+    levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, rain=rain, visible=visible, log=log)
     files, writing = write_tiles(moment, levels, os.path.join(args.dossier, "tuiles"))
     for (name, knot), values in new_knots.items():
         for path, data in knot_files(name, knot, values).items():
@@ -872,6 +980,8 @@ def main(argv=None):
     parser.add_argument("--sans-envoi", action="store_true")
     parser.add_argument("--repartir", action="store_true", help="passage : repartir de zéro même si un manifeste est en ligne "
                         "sans l'état de ses Workers (entrée repartir de satellite.yml)")
+    parser.add_argument("--jeton", help="passage : fichier du jeton du Data Store gardé d'un passage à l'autre (chiffré, cache "
+                        "d'Actions) ; hors du dossier de travail, qui est vidé")
     parser.add_argument("--attente", type=float, default=ATTENTE)
     parser.add_argument("--heure", help="essai : l'heure nominale de l'image (UTC)")
     parser.add_argument("--fond", help="essai : dossier du fond de ciel clair (gardé d'un essai à l'autre)")

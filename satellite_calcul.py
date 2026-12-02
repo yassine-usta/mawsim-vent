@@ -184,14 +184,20 @@ def gray_of(temperature):
 # ---------------------------------------------------------------------------------------------------------------------
 # Interpolation et moyennes (3, 6.3)
 
-def bilinear(values, rows, cols):
-    """Valeurs d'un tableau aux positions fractionnaires (ligne, colonne), en bilinéaire ; NaN hors du tableau ou si un des
-    quatre voisins manque (pas de valeur inventée au bord d'un trou)."""
+def prepare_bilinear(values):
+    """Ce que bilinear calcule une fois par tableau (valeurs en float64, trous à 0, masque des valeurs) : à garder quand un
+    même tableau est lu bloc par bloc (la pluie H40B, 5 568 x 5 568 points)."""
     values = np.asarray(values, dtype=float)
     valid = np.isfinite(values)
-    filled = np.where(valid, values, 0.0)
+    return np.where(valid, values, 0.0), valid.astype(float)
+
+
+def bilinear(values, rows, cols, prepared=None):
+    """Valeurs d'un tableau aux positions fractionnaires (ligne, colonne), en bilinéaire ; NaN hors du tableau ou si un des
+    quatre voisins manque (pas de valeur inventée au bord d'un trou). [prepared] : prepare_bilinear(values) déjà fait."""
+    filled, valid = prepared if prepared is not None else prepare_bilinear(values)
     out = ndimage.map_coordinates(filled, [rows, cols], order=1, mode="constant", cval=np.nan)
-    ok = ndimage.map_coordinates(valid.astype(float), [rows, cols], order=1, mode="constant", cval=0.0)
+    ok = ndimage.map_coordinates(valid, [rows, cols], order=1, mode="constant", cval=0.0)
     return np.where(ok > 0.999, out, np.nan)
 
 

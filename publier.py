@@ -391,18 +391,18 @@ def add_satellite(index, live, suffix, read=read_json):
     """L'entrée "satellite" de l'index, sur le modèle exact de "stations" : l'adresse du Worker du satellite et de son manifeste
     satellite.json, que `satellite.yml` renvoie toutes les 10 minutes sans toucher à l'index. Écrite quand le Worker répond et
     que son fond de ciel clair est assez nourri (etat.json, "fond_pret" : chaque nœud a vu 12 images, deux jours environ ;
-    avant, l'opacité vient presque de l'infrarouge seul et l'app garde les images d'EUMETView) ; reprise de l'index en ligne
-    sinon ; tant qu'il n'existe pas, pas d'entrée."""
+    avant, l'opacité vient presque de l'infrarouge seul et l'app garde les images d'EUMETView). Un fond pas encore prêt, ou
+    vidé par l'entrée "repartir" de satellite.yml, retire l'entrée jusqu'à ce qu'il soit de nouveau nourri. Worker
+    injoignable : entrée de l'index en ligne reprise ; tant qu'il n'existe pas, pas d'entrée."""
     base = base_url(SATELLITE_WORKER, suffix)
-    entry = None
     try:
         read(base + "satellite.json")
-        if read(base + "etat.json").get("fond_pret") is True:
-            entry = {"kind": "satellite", "base": base, "latest": "satellite.json", "source": "EUMETSAT (Meteosat, H SAF)", "kept": True}
+        ready = read(base + "etat.json").get("fond_pret") is True
     except Exception:
-        pass
-    if entry is None:
         entry = get_entry(live, "satellite")
+    else:
+        entry = {"kind": "satellite", "base": base, "latest": "satellite.json", "source": "EUMETSAT (Meteosat, H SAF)",
+                 "kept": True} if ready else None
     if entry:
         index.setdefault("layers", {})["satellite"] = entry
 
