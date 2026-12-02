@@ -23,6 +23,11 @@ dossier SORTIE, et publier.py le publie (README.md, "Publication").
 
 Usage : python prepare.py SORTIE [--model dwd_icon] [--cache DOSSIER] [--limit N] [--published URL] [--no-sea]
         [--no-fire] [--fire-cache DOSSIER] [--vagues-cache DOSSIER] [--familles vent,air] [--received AAAA-MM-JJThh:mmZ]
+        [--modeles ifs,gfs,arpege,iconeu,icon2i|tous] [--seulement-modeles]
+
+Les modèles fins (--modeles, modeles.py et source_modeles.py) s'ajoutent sous index["models"] ; avec
+--seulement-modeles, ICON mondial et les autres familles ne sont pas préparés, et leurs entrées vont dans modeles.json
+(pas d'index.json : ce site partiel ne se publie pas seul, README.md, "Les modèles fins").
 """
 import argparse
 import datetime as dt
@@ -34,8 +39,10 @@ import sys
 import tempfile
 import time
 
+import modeles
 import outils
 import source_icon
+import source_modeles
 from contexte import Contexte
 # Les outils communs restent disponibles sous le nom `prepare.xxx` : les anciens modules (mer.py, feu.py,
 # masque_mer.py, test_feu.py) reçoivent ce module comme boîte à outils.
@@ -160,11 +167,46 @@ def parse_args(argv=None):
                                            + ", ".join(FAMILIES) + ". Un site sans le vent n'est pas publiable.")
     parser.add_argument("--received", help="heure à laquelle le calcul a été vu complet chez Open-Meteo (AAAA-MM-JJThh:mmZ), "
                                            "quand celui qui lance l'atelier la connaît mieux que lui ; par défaut, maintenant")
+    parser.add_argument("--modeles", help="les modèles fins à préparer en plus, séparés par des virgules, ou \"tous\" : "
+                                          + ", ".join(modeles.MODELS) + " (index[\"models\"])")
+    parser.add_argument("--seulement-modeles", action="store_true",
+                        help="ne préparer que les modèles fins de --modeles, dans modeles.json (ni ICON mondial ni les "
+                             "autres familles)")
     return parser.parse_args(argv)
+
+
+def prepare_models_only(args, chosen):
+    """Les modèles fins seuls : leurs tuiles et modeles.json ({"version", "created", "models"})."""
+    started = time.time()
+    if os.path.isdir(args.out):
+        shutil.rmtree(args.out)
+    os.makedirs(args.out)
+    work = args.cache or tempfile.mkdtemp(prefix="vent-")
+    os.makedirs(work, exist_ok=True)
+    ctx = Contexte(out=args.out, work=work, model=None, limit=args.limit, keep_files=bool(args.cache), weights=args.poids,
+                   received=parse_time(args.received) if args.received else None)
+    entries = source_modeles.prepare_models(ctx, chosen, log=lambda text: print(text, flush=True))
+    with open(os.path.join(args.out, "modeles.json"), "w", encoding="utf-8") as out:
+        json.dump({"version": VERSION, "created": format_time(dt.datetime.now(dt.timezone.utc)), "models": entries}, out,
+                  ensure_ascii=False, indent=1)
+    print_models(ctx, started)
+    return 0 if entries else 1
+
+
+def print_models(ctx, started):
+    for key, stats in ctx.shared.get("models_stats", {}).items():
+        print(f"Modèle {key} : {stats['tiles']} tuiles, {stats['weight'] / 1048576:.1f} Mo, {stats['downloaded'] / 1048576:.0f} Mo "
+              f"lus, {stats['seconds']} s.", flush=True)
+    print(f"Modèles fins terminés en {time.time() - started:.0f} s.", flush=True)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    chosen = modeles.choose(args.modeles)
+    if args.seulement_modeles:
+        if not chosen:
+            raise SystemExit("--seulement-modeles demande --modeles")
+        return prepare_models_only(args, chosen)
     modules = load_families(choose_families(args.familles, args.no_sea, args.no_fire))
     started = time.time()
     latest = fetch_json(f"{SOURCE}/{args.model}/latest.json")
@@ -194,6 +236,13 @@ def main(argv=None):
                    weights=args.poids, waves_cache=args.vagues_cache)
     entries = run_families(ctx, modules)
     index = build_index(ctx, modules, entries)
+    if chosen:
+        # Champ ajouté le 2 décembre 2026 (couloir A4) : les modèles fins, chacun avec son calcul et ses couches.
+        models_started = time.time()
+        sub = Contexte(out=ctx.out, work=ctx.work, model=None, limit=ctx.limit, keep_files=ctx.keep_files,
+                       weights=ctx.weights)
+        index["models"] = source_modeles.prepare_models(sub, chosen, log=lambda text: print(text, flush=True))
+        print_models(sub, models_started)
     if "vent" not in entries:
         print("Attention : ce site n'a pas le vent, il ne doit pas être publié.", flush=True)
     with open(os.path.join(args.out, "index.json"), "w", encoding="utf-8") as out:

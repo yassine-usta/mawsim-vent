@@ -156,6 +156,48 @@ figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_sp
 - Pour comparer, `python prepare.py sortie --model dwd_icon --limit 2` refait encore les tuiles depuis l'ancienne grille
   régulière (le calcul du 30 novembre 12 h, tant qu'Open-Meteo le garde).
 
+## Les modèles fins
+
+En plus d'ICON mondial, l'atelier prépare cinq modèles, chacun avec son calcul, ses heures et sa zone, pour que la carte
+suive la source de l'accueil et zoome à la finesse du modèle (`modeles.py`, `grilles.py`, `source_modeles.py`) :
+
+| Clé      | Modèle             | Jeu d'Open-Meteo             | Zone                   | Niveaux        | Calculs, horizon |
+|----------|--------------------|------------------------------|------------------------|----------------|------------------|
+| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde (niveau 3 : 45° S à 75° N, 135° O à 180°) | 0, 1, 2, 3 | 4 par jour, 180 h |
+| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 180 h |
+| `arpege` | ARPEGE Europe 0,1° | `meteofrance_arpege_europe`  | 20 à 72° N, 32° O à 42° E | 2, 3        | 4 par jour, 102 h |
+| `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | Europe (25 à 71° N)    | 2, 4, 5        | 4 principaux par jour, 120 h |
+| `icon2i` | ICON-2I 2,2 km     | `italia_meteo_arpae_icon_2i` | 33,7 à 48,9° N, 3 à 22° E | 5, 6        | 2 par jour, 72 h |
+
+```
+python prepare.py sortie --modeles tous                       ICON mondial, ses familles et les cinq modèles (index["models"])
+python prepare.py sortie --modeles icon2i,iconeu --seulement-modeles --limit 2 --cache cache
+                                                              les modèles seuls, dans modeles.json (pas d'index.json)
+```
+
+- **Mêmes tuiles que les familles d'ICON** : chaque modèle écrit vent, air, ciel, nuages, précipitations et soleil (pas de
+  soleil pour ARPEGE, qui n'a pas le rayonnement direct) par les fonctions de codage de ces familles, dans
+  `<clé>/<dossier>/` (`ifs/t/...`). Les familles d'ICON ne changent pas : `comparer.py` trouve ICON mondial identique octet
+  pour octet avec ou sans `--modeles`.
+- **Regrillage au plus proche voisin**, comme ICON mondial : les indices de chaque modèle vers sa fenêtre (la grille de son
+  niveau le plus fin, alignée sur les tuiles de son niveau le plus large) sont calculés une fois (quelques secondes) et
+  gardés dans `--poids` (ou le dossier des téléchargements), sous-dossier `modeles/`. Grilles relevées le 2 décembre 2026 et
+  ordre des points vérifié par l'altitude des modèles : voir `grilles.py`. Hors de la zone d'un modèle régional, les tuiles
+  prolongent le bord ; l'entrée d'index donne la `zone` que l'app ne dépasse pas.
+- **Lecture partielle** des fichiers horaires (`lecture_natif.py`) : seules les grandeurs utiles sont lues (49 Mo pour une
+  heure d'ECMWF sur 129 Mo).
+- **Grandeurs absentes** tirées des autres : vent d'ICON-2I (vitesse et direction), rafales et pression de GFS (`ncep_gfs025`),
+  pluie sans `rain` (total moins neige), rayonnement direct ou diffus (global moins l'autre), pression d'ECMWF publiée en
+  pascals (ramenée en hectopascals, l'unité se lit dans les valeurs).
+- **Choix du calcul** : le dernier complet ; pour ICON-EU, le dernier calcul principal (0, 6, 12, 18 h : les autres ne vont
+  qu'à 30 h) ; pour GFS, le dernier que les deux jeux ont complet. Un calcul plus ancien que `latest.json` est décrit par la
+  liste des fichiers du serveur.
+- Un modèle qui échoue est laissé, sans retenir les autres ni ICON mondial.
+- Les tuiles sont encodées par plusieurs fils (`WRITERS`, au plus 8) : Pillow lâche le verrou de Python pendant l'encodage.
+
+Le format, les niveaux et les champs d'index sont décrits dans la note du couloir A4 (`format-tuiles-a4.md`, hors du dépôt).
+Leur publication (un Worker par modèle et par famille) et leur lancement par le minuteur restent à brancher.
+
 ## Lire une tuile
 
 Le nord est en haut. Chaque tuile partage sa dernière ligne et sa dernière colonne avec ses voisines.
