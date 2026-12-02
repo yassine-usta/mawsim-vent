@@ -34,13 +34,12 @@ def rewrite_index(site, change):
 
 def test_a_prepared_site_can_be_published(site):
     assert publier.check_site(site) == []
-    assert publier.main([site, "--cible", "github-pages"]) == 0
     assert publier.main([site, "--verifier"]) == 0
 
 
 def test_publishing_changes_nothing_in_the_folder(site):
     before = sorted((os.path.relpath(os.path.join(d, f), site), os.path.getsize(os.path.join(d, f))) for d, _, files in os.walk(site) for f in files)
-    publier.main([site, "--cible", "github-pages"])
+    publier.main([site, "--verifier"])
     after = sorted((os.path.relpath(os.path.join(d, f), site), os.path.getsize(os.path.join(d, f))) for d, _, files in os.walk(site) for f in files)
     assert before == after
 
@@ -48,7 +47,7 @@ def test_publishing_changes_nothing_in_the_folder(site):
 def test_a_missing_index_is_refused(site):
     os.remove(os.path.join(site, "index.json"))
     assert "index.json illisible" in publier.check_site(site)[0]
-    assert publier.main([site, "--cible", "github-pages"]) == 1
+    assert publier.main([site, "--verifier"]) == 1
 
 
 def test_an_unreadable_index_is_refused(site):
@@ -68,7 +67,7 @@ def test_a_site_without_the_wind_is_refused(site):
         for name in ("encoding", "tile", "levels", "path", "times"):
             del index[name]
     rewrite_index(site, drop_wind)
-    assert publier.main([site, "--cible", "github-pages"]) == 1
+    assert publier.main([site, "--verifier"]) == 1
 
 
 def test_a_missing_tile_of_the_first_or_last_hour_is_refused(site):
@@ -89,7 +88,9 @@ def test_a_family_without_hours_is_refused(site):
 
 
 def test_the_targets_are_listed():
-    assert set(publier.CIBLES) == {"github-pages", "cloudflare"}
+    assert set(publier.CIBLES) == {"cloudflare"}  # GitHub Pages n'est plus publié depuis décembre 2026
+    with pytest.raises(SystemExit):
+        publier.main(["site", "--cible", "github-pages"])
 
 
 def test_a_target_must_be_chosen():
@@ -426,8 +427,8 @@ def test_a_kept_family_is_carried_from_the_online_index(site, tmp_path, suffix):
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Les vagues, famille que Cloudflare seul sert (CLOUDFLARE_SEUL) : retirée de Pages, gardée en ligne quand elle manque, et
-# seule refusée quand elle dépasse la garde.
+# Les vagues, famille d'un autre calcul (CLOUDFLARE_SEUL) : gardée en ligne quand elle manque, et seule refusée quand elle
+# dépasse la garde.
 
 WAVES_TIMES = ["2026-11-21T06:00Z", "2026-11-21T09:00Z"]
 
@@ -459,53 +460,23 @@ def test_waves_are_one_of_the_cloudflare_only_families():
     assert publier.worker_name("waves") == "mawsim-vagues"
 
 
-def test_pages_does_not_get_the_cloudflare_only_families(site, capsys):
-    count = add_waves(site, files=4)
-    before = {key: value for key, value in layers_of(site).items() if key != "waves"}
-    assert publier.main([site, "--cible", "github-pages"]) == 0
-    assert not os.path.exists(os.path.join(site, "w"))
-    layers = layers_of(site)
-    assert "waves" not in layers and layers == before  # les autres entrées sont intactes
-    assert os.path.isfile(os.path.join(site, "t", "2026112106", "0", "0-0.png"))  # et leurs tuiles
-    assert f"{count} fichiers" in capsys.readouterr().out
-    assert publier.check_site(site) == []
-
-
-def test_the_pages_site_is_checked_without_them(site):
-    """Une famille Cloudflare seul abîmée (heure d'index sans tuile) ne retient pas Pages, qui ne la porte pas."""
-    add_waves(site)
-    os.remove(os.path.join(site, "w", "2026112109", "0", "0-0.png"))
-    assert publier.main([site, "--verifier"]) == 1
-    assert publier.main([site, "--cible", "github-pages"]) == 0
-
-
-def test_the_cloudflare_only_families_are_removed_from_pages_only(site, tmp_path, suffix):
+def test_the_waves_go_to_cloudflare(site, tmp_path, suffix):
     add_waves(site)
     assert publier.main([site, "--verifier"]) == 0
     assert os.path.isdir(os.path.join(site, "w"))  # vérifier ne retire rien
     wrangler = FakeWrangler()
     assert publish(site, tmp_path, wrangler, {}) == 0
-    assert "mawsim-vagues" in wrangler.sent  # Cloudflare la reçoit
+    assert "mawsim-vagues" in wrangler.sent
     assert "waves" in published_index(options(tmp_path).dossier)["layers"]
 
 
-def test_removing_from_pages_is_repeatable_and_leaves_a_site_without_them_alone(site):
-    assert publier.retirer_cloudflare_seul(site) == []
-    add_waves(site, files=2)
-    removed = publier.retirer_cloudflare_seul(site)
-    assert [(key, count) for key, count, _ in removed] == [("waves", 3)]
-    assert removed[0][2] == 3 * len(b"png")
-    assert publier.retirer_cloudflare_seul(site) == []
-
-
-def test_a_family_path_that_leaves_the_site_is_never_removed(site, tmp_path):
-    outside = tmp_path / "ailleurs"
-    outside.mkdir()
-    (outside / "garde.txt").write_text("a garder")
-    rewrite_index(site, lambda index: index["layers"].update(waves={**waves_entry(), "path": "../ailleurs/{time}"}))
-    publier.retirer_cloudflare_seul(site)
-    assert (outside / "garde.txt").exists()
-    assert "waves" not in layers_of(site)
+def test_github_pages_is_gone():
+    """Plus de cible ni de retrait pour GitHub Pages, et plus aucun job de vent.yml ne le publie."""
+    assert not hasattr(publier, "github_pages") and not hasattr(publier, "retirer_cloudflare_seul")
+    with open(os.path.join(os.path.dirname(__file__), ".github", "workflows", "vent.yml"), encoding="utf-8") as source:
+        text = source.read()
+    for word in ("pages", "github.io", "deploy-pages", "upload-pages-artifact", "id-token"):
+        assert word not in text.replace("GitHub Pages n'est plus publié", ""), word
 
 
 def test_a_cloudflare_only_family_that_does_not_fit_is_the_only_one_left_out(site, tmp_path, suffix, monkeypatch, capsys):

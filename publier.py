@@ -1,7 +1,6 @@
 """Publie le site que prepare.py a écrit : étape distincte de la préparation, avec ses propres jobs dans vent.yml.
 
-Usage : python publier.py SITE --cible github-pages
-        python publier.py SITE --cible cloudflare [--dossier ENVOI] [--sans-envoi]
+Usage : python publier.py SITE --cible cloudflare [--dossier ENVOI] [--sans-envoi]
         python publier.py SITE --verifier        (vérifie seulement, ne publie nulle part)
 
 L'étape fait deux choses :
@@ -10,14 +9,13 @@ L'étape fait deux choses :
      tuiles de ses premières et dernières heures présentes. Un site abîmé ou incomplet n'est jamais publié ;
   2. elle l'envoie vers la CIBLE choisie (CIBLES).
 
-GitHub Pages : publié par les actions du job "publier-pages" de vent.yml (upload-pages-artifact puis deploy-pages) ;
-ce script n'ajoute rien au dossier.
+GitHub Pages n'est plus publié depuis décembre 2026 : l'app ne lit que Cloudflare.
 
 Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par famille, plus un pour l'index.
   - Pourquoi pas un seul site : un Worker garde au plus 20 000 fichiers par version et le site en compte davantage ; et
     les fichiers statiques ne répondent pas aux requêtes partielles (Range), si bien qu'une archive de tuiles ne
     pourrait être lue que par du code, compté dans les 100 000 requêtes par jour de l'offre gratuite. Les tuiles
-    restent donc des fichiers à part, servis gratuitement et sans plafond, une requête par tuile comme sur Pages.
+    restent donc des fichiers à part, servis gratuitement et sans plafond, une requête par tuile.
   - Chaque famille vit dans le Worker "mawsim-<famille>" (WORKERS), sous un dossier à son empreinte : l'adresse d'une
     tuile est le champ "base" de son entrée d'index suivi de son gabarit "path" rempli, et ce gabarit commence par
     l'empreinte ("<empreinte>/t/{time}/..."). Une app qui tient encore l'index d'avant reçoit un 404 net au lieu de
@@ -29,10 +27,10 @@ Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par fami
     seule : le message du journal la nomme, l'index garde son entrée en ligne si elle en a une (sinon la retire), le reste
     part, et le job finit en échec. Le vent, lui, arrête tout (sans lui, pas d'index). Ce jour-là, on la découpera par
     niveaux (README, "Publication").
-  - CLOUDFLARE_SEUL : les familles (clés d'index) que Cloudflare est seul à servir. GitHub Pages ne les reçoit pas (leurs
-    tuiles et leur entrée "layers.<clé>" sont retirées du site avant sa vérification, sa limite est de 1 Go), et quand
-    le site n'en a pas une (calcul pas encore prêt, serveur muet), l'index de Cloudflare garde l'entrée en ligne,
-    marquée "kept", tant que ses heures ne sont pas toutes passées.
+  - CLOUDFLARE_SEUL : les familles (clés d'index) d'un autre calcul que celui d'ICON (les vagues de Météo-France). Le nom
+    date du temps où GitHub Pages ne les recevait pas ; il est gardé pour les couloirs qui le citent. Quand le site n'en
+    a pas une (calcul pas encore prêt, serveur muet), l'index de Cloudflare garde l'entrée en ligne, marquée "kept",
+    tant que ses heures ne sont pas toutes passées.
   - Envoi par wrangler (figé par cloudflare/package-lock.json) : les familles d'abord, l'index en dernier, toujours.
     Chaque Worker de famille sert un fichier empreinte.json (ses tuiles, ses en-têtes, sa configuration) ; une famille
     dont le Worker sert déjà la même empreinte n'est pas renvoyée (le feu dans la journée), et une empreinte illisible
@@ -110,43 +108,6 @@ def check_site(site):
     return problems
 
 
-def github_pages(site, options=None):
-    """GitHub Pages est publié par les actions du workflow : rien à écrire dans le dossier (les familles de
-    CLOUDFLARE_SEUL en ont été retirées avant la vérification, par retirer_cloudflare_seul)."""
-    return 0
-
-
-def retirer_cloudflare_seul(site, keys=None):
-    """Retire du site les familles que Cloudflare seul sert : leur dossier de tuiles et leur entrée de l'index (qui est
-    réécrit). Rend [(clé, fichiers, octets)] de ce qui a été retiré, pour que le journal dise ce que Pages n'a pas à porter."""
-    keys = CLOUDFLARE_SEUL if keys is None else keys
-    index, problem = read_index(site)
-    if problem or not isinstance(index.get("layers"), dict):
-        return []  # le site abîmé sera refusé par check_site, qui dit pourquoi
-    removed, changed = [], False
-    for key in keys:
-        if key not in index["layers"]:
-            continue
-        entry = index["layers"].pop(key)
-        changed = True
-        if not isinstance(entry, dict) or not isinstance(entry.get("path"), str):
-            continue
-        folder = family_folder(entry)
-        if not re.fullmatch(r"[A-Za-z0-9_-]+", folder):
-            continue  # jamais un chemin hors du site
-        target = os.path.join(site, folder)
-        files = family_files(site, folder) if os.path.isdir(target) else []
-        octets = sum(os.path.getsize(os.path.join(site, *name.split("/"))) for name in files)
-        shutil.rmtree(target, ignore_errors=True)
-        removed.append((key, len(files), octets))
-    if changed:
-        with open(os.path.join(site, "index.json"), "w", encoding="utf-8") as out:
-            json.dump(index, out, ensure_ascii=False, indent=1)
-        for key, count, octets in removed:
-            print(f"GitHub Pages : la famille {key} n'y va pas (Cloudflare seul) : {count} fichiers, {octets / 1048576:.0f} Mio retirés du site.")
-    return removed
-
-
 # ---------------------------------------------------------------------------------------------------------------------
 # Cloudflare : un Worker à fichiers statiques par famille, plus un pour l'index (voir en tête du fichier).
 
@@ -154,8 +115,8 @@ def retirer_cloudflare_seul(site, keys=None):
 # de familles/ (test_publier.py vérifie que la table les suit). Une famille absente de la table prend sa clé d'index.
 WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "precipitation": "precipitations", "sun": "soleil",
            "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu"}
-# Les familles que Cloudflare est seul à servir (clés d'index) : trop lourdes pour GitHub Pages (1 Go pour tout le site, que
-# l'app installée lit encore). Une famille de plus (le satellite, plus tard) : une clé de plus ici.
+# Les familles d'un autre calcul que celui d'ICON (clés d'index), dont l'entrée en ligne est gardée quand le site ne les a
+# pas (carry_kept). Le nom vient du temps où GitHub Pages ne les recevait pas.
 CLOUDFLARE_SEUL = ("waves",)
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
@@ -171,8 +132,8 @@ AGENT = "mawsim-atelier"  # workers.dev refuse les clients sans nom (contrôle d
 SOUS_DOMAINE_ESSAI = "exemple.workers.dev"
 EMPREINTE = "empreinte.json"  # dans chaque Worker de famille : ce qu'il sert, relu avant de décider d'un envoi
 DISPOSITION = "empreinte/chemin"  # tuiles rangées sous le dossier de leur empreinte (chemins versionnés)
-# En-têtes des fichiers servis (_headers). Les tuiles gardent leur chemin d'un calcul à l'autre : dix minutes, comme
-# GitHub Pages aujourd'hui. L'index change à chaque calcul : une minute.
+# En-têtes des fichiers servis (_headers). Les tuiles : dix minutes (leur chemin change avec chaque calcul, sous le dossier
+# de leur empreinte, et l'app les garde elle-même sur le téléphone). L'index change à chaque calcul : une minute.
 EN_TETES_TUILES = "/*\n  ! Cache-Control\n  Cache-Control: public, max-age=600\n"
 EN_TETES_INDEX = "/index.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
 # Ce que wrangler écrit quand Cloudflare refuse le jeton : inutile d'essayer les Workers suivants.
@@ -539,8 +500,8 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
 
 
 # Les cibles de publication : nom -> fonction(dossier du site, options) qui rend 0 si tout va bien. Une cible de plus =
-# une ligne ici.
-CIBLES = {"github-pages": github_pages, "cloudflare": cloudflare}
+# une ligne ici. GitHub Pages n'en est plus une depuis décembre 2026.
+CIBLES = {"cloudflare": cloudflare}
 
 
 def main(argv=None):
@@ -553,8 +514,6 @@ def main(argv=None):
     parser.add_argument("--sans-envoi", action="store_true", help="cloudflare : ranger sans rien envoyer (essais)")
     args = parser.parse_args(argv)
 
-    if args.cible == "github-pages":
-        retirer_cloudflare_seul(args.site)  # avant la vérification : Pages ne reçoit pas ces familles
     problems = check_site(args.site)
     if problems:
         print("Le site n'est pas publiable :")

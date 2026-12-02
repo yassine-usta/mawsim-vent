@@ -13,7 +13,8 @@ Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouv
    grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
    finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
    dans un dossier.
-2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur GitHub Pages (voir "Publication").
+2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur Cloudflare (voir "Publication"). GitHub Pages
+   n'est plus publié depuis décembre 2026.
 
 Une heure d'ICON pèse environ 130 Mo chez Open-Meteo, dont l'atelier ne lit qu'une vingtaine. L'application ne
 télécharge que les tuiles de la partie de la carte qu'elle montre : quelques dizaines de Ko par image.
@@ -311,12 +312,10 @@ d'un autre calcul ou d'autres heures est refait ; une préparation coupée (heur
 terminent, l'entrée ne porte que les heures faites (le début de la liste), le journal dit combien n'ont pas été ouvertes, et le vent, le
 feu et la publication ne dépendent pas du serveur de Météo-France. Le passage suivant (ICON) refait le reste.
 
-**GitHub Pages ne reçoit pas les vagues** : `publier.CLOUDFLARE_SEUL = ("waves",)`. Le job `publier-pages` lance `publier.py site --cible
-github-pages`, qui retire du site le dossier `w/` (114 Mio) et `layers.waves` de l'index avant de le vérifier (le journal dit ce qui est
-retiré) ; l'artefact `site` et le job Cloudflare gardent tout. Une famille de plus qui ne va que sur Cloudflare (le satellite) : une clé de
-plus dans `CLOUDFLARE_SEUL`. Quand une de ces familles manque au site (calcul de Météo-France pas prêt, serveur muet, échéance sans
-aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker sert encore, tant qu'il lui
-reste une heure à venir (sinon elle est retirée).
+**Entrée gardée quand le calcul manque** : `publier.CLOUDFLARE_SEUL = ("waves",)` (le nom date du temps où GitHub Pages ne recevait pas
+les vagues ; il est gardé pour les couloirs qui le citent). Quand une de ces familles manque au site (calcul de Météo-France pas prêt,
+serveur muet, échéance sans aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker
+sert encore, tant qu'il lui reste une heure à venir (sinon elle est retirée).
 
 **Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
@@ -423,7 +422,6 @@ site abîmé ou sans le vent n'est jamais publié.
 
 ```
 python publier.py site --verifier
-python publier.py site --cible github-pages
 python publier.py site --cible cloudflare --dossier envoi --sans-envoi   (range sans rien envoyer)
 python publier.py site --cible cloudflare --dossier envoi                (envoie, voir plus bas)
 ```
@@ -432,11 +430,12 @@ Dans `.github/workflows/vent.yml` :
 
 - `preparer` : vérifie s'il y a un nouveau calcul, prépare le site (`prepare.py site ...`) et le dépose en
   artefact `site` ;
-- `publier-pages` puis `deployer-pages` : reprend l'artefact, lance `publier.py`, puis publie sur GitHub Pages
-  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet, moins les familles que Cloudflare seul sert (`CLOUDFLARE_SEUL`, voir "Les vagues") ;
-- `publier-cloudflare` : reprend le même artefact et le publie sur Cloudflare. Il ne tourne que si la variable du
-  dépôt `CLOUDFLARE_ACTIF` vaut `oui`. Les deux hébergements tournent ensemble pendant la transition, et l'échec de
-  l'un ne retient pas l'autre.
+- `publier-cloudflare` : reprend l'artefact et le publie sur Cloudflare. Il ne tourne que si la variable du dépôt
+  `CLOUDFLARE_ACTIF` vaut `oui` ; sinon, le contrôle ne prépare rien (aucun hébergement).
+
+GitHub Pages n'est plus publié depuis décembre 2026 (jobs `publier-pages` et `deployer-pages` retirés, avec les droits
+`pages` et `id-token` du workflow) : l'app ne lit que Cloudflare. Les tuiles déjà en ligne sur Pages y restent tant que
+Pages n'est pas désactivé dans les réglages du dépôt.
 
 ### Cloudflare
 
@@ -462,11 +461,11 @@ l'empreinte de ses tuiles. Son `path` est celui du site précédé de cette empr
 `"<empreinte>/t/{time}/{level}/{row}-{col}.png"`) : l'adresse d'une tuile est `base` suivi de `path` rempli, et l'app
 le remplit sans rien savoir de l'empreinte. Un nouveau calcul d'une famille change donc toutes ses adresses. Les
 entrées sans tuiles à elles (stations, satellite à manifeste, familles `kept` reprises de l'index en ligne) ne sont pas
-touchées. L'index de GitHub Pages ne change pas.
+touchées.
 
 `publier.py --cible cloudflare` :
 
-1. vérifie le site comme pour Pages, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
+1. vérifie le site, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
    fichiers du site, ou copies) avec un `wrangler.json` à côté. Une famille de plus de 15 000 fichiers (la marge
    `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
    ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
@@ -507,9 +506,9 @@ Worker. Leur publication elle-même reste à écrire avec leur couloir.
 
 Rien de propre au compte n'est écrit dans ce dépôt. Le job lit trois secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_SOUS_DOMAINE`, ce dernier sous la forme `exemple.workers.dev`) et la variable
-`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est le plus ancien
-des index publiés (Pages, et Cloudflare quand il est allumé ; un index absent compte comme "aucun"), si bien qu'un
-hébergement resté en retard est rattrapé au passage suivant. Pour un passage forcé dont le calcul d'ICON est déjà en
+`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est celui de
+l'index de Cloudflare (un index absent compte comme "aucun", et le calcul est refait). Sans `CLOUDFLARE_ACTIF` à `oui`,
+l'étape ne lance pas le contrôle et ne prépare rien : il n'y a plus d'autre hébergement. Pour un passage forcé dont le calcul d'ICON est déjà en
 ligne (relancé pour CAMS), `received` reprend celui de l'index en ligne. Le libellé du sous-domaine est masqué dans
 les journaux. Essais : `test_controle.py` (il lance aussi le script de l'étape avec bash ; PyYAML est nécessaire).
 
@@ -527,8 +526,7 @@ Il ne lance rien si un passage de `vent.yml` est en attente ou en cours. Il ne l
 même calcul en 12 heures, succès compris, et attend 30 minutes entre deux essais : un échec ne tourne pas en boucle.
 Le titre de chaque passage porte la clé du calcul, ce qui lui permet de compter ses essais sans rien stocker. Ses
 secrets (`GITHUB_TOKEN`, un jeton limité à ce dépôt avec le droit Actions en écriture, et `DEPOT`) sont rangés dans
-le Worker, jamais ici. Il lit l'index de Cloudflare seulement : un Pages resté en retard est rattrapé par la tâche
-planifiée, dont le contrôle prend le plus ancien des deux index.
+le Worker, jamais ici. Il lit l'index de Cloudflare, comme le contrôle de la tâche planifiée.
 
 Le minuteur est envoyé par le workflow `.github/workflows/minuteur.yml`, lancé seulement à la main (onglet Actions,
 "Minuteur", "Run workflow") : au premier envoi, après un changement du minuteur, ou pour remplacer son jeton GitHub.

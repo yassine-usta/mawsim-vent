@@ -680,9 +680,8 @@ class TestEtapesDuWorkflow:
         assert names.index("vagues-avant") < names.index("Préparer les tuiles") < names.index("vagues-apres") < steps.index(save)
         assert "cache-hit" in save["if"] and "cancelled()" in save["if"]
 
-    def test_the_jobs_go_through_publier_which_leaves_the_cloudflare_only_families_out_of_pages(self):
+    def test_the_jobs_go_through_publier_on_cloudflare(self):
         jobs = workflow_jobs()
-        pages = next(item for item in jobs["publier-pages"]["steps"] if item.get("name") == "Vérifier le site")
-        assert pages["run"] == "python publier.py site --cible github-pages"
+        assert "publier-pages" not in jobs  # GitHub Pages n'est plus publié depuis décembre 2026
         cloudflare = next(item for item in jobs["publier-cloudflare"]["steps"] if item.get("name") == "Publier sur Cloudflare")
         assert "--cible cloudflare" in cloudflare["run"]
