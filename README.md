@@ -427,8 +427,24 @@ même calcul en 12 heures, succès compris, et attend 30 minutes entre deux essa
 Le titre de chaque passage porte la clé du calcul, ce qui lui permet de compter ses essais sans rien stocker. Ses
 secrets (`GITHUB_TOKEN`, un jeton limité à ce dépôt avec le droit Actions en écriture, et `DEPOT`) sont rangés dans
 le Worker, jamais ici. Il lit l'index de Cloudflare seulement : un Pages resté en retard est rattrapé par la tâche
-planifiée, dont le contrôle prend le plus ancien des deux index. Envoi par l'utilisateur, depuis `cloudflare/` : `npm ci`,
-puis `npx wrangler deploy --config minuteur/wrangler.toml`. Essais sans réseau :
+planifiée, dont le contrôle prend le plus ancien des deux index.
+
+Le minuteur est envoyé par le workflow `.github/workflows/minuteur.yml`, lancé seulement à la main (onglet Actions,
+"Minuteur", "Run workflow") : au premier envoi, après un changement du minuteur, ou pour remplacer son jeton GitHub.
+Aucune connexion à Cloudflare ne reste sur un ordinateur. Le workflow :
+
+1. s'arrête avant tout envoi, avec un message "Secret absent" qui nomme le secret, si `MINUTEUR_GITHUB_TOKEN`,
+   `CLOUDFLARE_API_TOKEN`, `CLOUDFLARE_ACCOUNT_ID` ou `CLOUDFLARE_SOUS_DOMAINE` manque, et avec "Index absent" si
+   `mawsim-index` ne répond pas (la liaison de service du minuteur en a besoin) ;
+2. envoie le Worker par le wrangler figé (`npm ci --prefix cloudflare`, `WRANGLER_LOG=warn`), avec le jeton Cloudflare
+   du dépôt ;
+3. range ses secrets par l'entrée standard de `wrangler secret put` : `GITHUB_TOKEN` depuis le secret
+   `MINUTEUR_GITHUB_TOKEN` du dépôt, `DEPOT` depuis le nom du dépôt. Aucune valeur n'est écrite dans le journal.
+
+Le jeton Cloudflare n'a besoin que de "Workers Scripts Write" (Workers Scripts : Edit) : la référence de l'API l'accepte
+pour l'envoi du code et de ses liaisons, le cron, les secrets et l'adresse workers.dev. Le workflow ne demande que la
+lecture du dépôt, et sa copie ne garde aucun identifiant GitHub. Essais : `test_minuteur_workflow.py`. Essais du
+minuteur lui-même, sans réseau :
 `node --test cloudflare/minuteur/test/minuteur.test.mjs`.
 
 La tâche planifiée de `vent.yml` reste un filet de secours, si le minuteur se tait.
