@@ -42,7 +42,10 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  MODELE: dwd_icon
+  # ICON du DWD sur sa grille native, regrillé par l'atelier (regrille.py) : depuis le 30 novembre 2026, le DWD ne publie
+  # plus ICON sur grille régulière, et "dwd_icon" chez Open-Meteo est figé sur le calcul du 30 novembre 12 h UTC. L'index
+  # garde le nom "dwd_icon", que connaît l'app (source_icon.PUBLISHED).
+  MODELE: dwd_icon_global_native
   SOURCE: https://openmeteo.s3.us-west-2.amazonaws.com/data_spatial
 
 jobs:
@@ -104,11 +107,29 @@ jobs:
           key: feu-${{ steps.jour.outputs.jour }}-
           restore-keys: feu-${{ steps.jour.outputs.jour }}-
 
+      # Les poids du regrillage de la grille native d'ICON (regrille.py, environ 115 Mo, et les coordonnées des triangles,
+      # 18 Mo) : calculés une fois, en une à deux minutes, puis gardés dans le cache d'Actions. La clé suit regrille.py :
+      # une méthode changée les refait. Sans cache (expiré après sept jours sans passage), prepare.py les recalcule.
+      - uses: actions/cache/restore@v6
+        id: poids-avant
+        if: steps.nouveau.outputs.publier == 'oui'
+        with:
+          path: poids-icon
+          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}
+
       - name: Préparer les tuiles
         if: steps.nouveau.outputs.publier == 'oui'
         run: |
           pip install --quiet -r requirements.txt
-          python prepare.py site --model "$MODELE" --fire-cache feu-cache --received "${{ steps.nouveau.outputs.vu }}"
+          python prepare.py site --model "$MODELE" --poids poids-icon --fire-cache feu-cache --received "${{ steps.nouveau.outputs.vu }}"
+
+      # Des poids calculés dans ce passage sont gardés, même si la préparation a échoué plus loin (ils sont écrits en
+      # entier ou pas du tout).
+      - uses: actions/cache/save@v6
+        if: "!cancelled() && steps.nouveau.outputs.publier == 'oui' && steps.poids-avant.outputs.cache-hit != 'true' && hashFiles('poids-icon/poids-*.npz') != ''"
+        with:
+          path: poids-icon
+          key: poids-${{ env.MODELE }}-${{ hashFiles('regrille.py') }}
 
       # Une nouvelle clé seulement si les tuiles du feu ont été refaites (leur entrée a changé).
       - name: Clé du feu

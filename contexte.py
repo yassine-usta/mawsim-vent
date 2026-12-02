@@ -12,13 +12,16 @@ class Contexte:
 
     out         dossier de sortie, le site à publier (une famille y écrit son dossier de tuiles : t/, a/, s/...)
     work        dossier de travail, où se posent les fichiers téléchargés
-    model       modèle principal (ICON du DWD par défaut) : celui de l'index et du vent
+    model       modèle principal, sous le nom de l'index et du vent ("dwd_icon" : ICON du DWD, que l'app connaît)
+    source      jeu de données d'Open-Meteo lu pour ce modèle ("dwd_icon_global_native" : ICON sur sa grille native) ;
+                None : le même nom que model (la grille régulière d'avant). Voir `dataset`
     latest      latest.json du modèle principal (heures, état du calcul) ; vide dans un essai sans réseau
     run         heure du calcul du modèle principal, en UTC
     received    heure à laquelle l'atelier a vu ce calcul complet chez Open-Meteo
     limit       nombre d'heures à préparer (essais) ; 0 : toutes ; négatif : voir source_icon.plan
     keep_files  garder les fichiers téléchargés (option --cache)
     fire_cache  dossier où le feu garde ses tuiles du jour d'une publication à l'autre
+    weights     dossier où sont gardés les poids du regrillage de la grille native (regrille.py) ; None : work
     now         l'heure d'aujourd'hui, pour les essais ; None : l'heure réelle, lue au moment voulu
     tools       les outils communs (outils.py) ; les anciens modules (mer.py, feu.py) les reçoivent en paramètre
     shared      mémoire d'un passage, pour ce que plusieurs familles partagent (le plan des heures d'ICON)
@@ -26,15 +29,22 @@ class Contexte:
     out: str
     work: str
     model: str = "dwd_icon"
+    source: Optional[str] = None
     latest: dict = dataclasses.field(default_factory=dict)
     run: Optional[dt.datetime] = None
     received: Optional[dt.datetime] = None
     limit: int = 0
     keep_files: bool = False
     fire_cache: Optional[str] = None
+    weights: Optional[str] = None
     now: Optional[dt.datetime] = None
     tools: Any = outils
     shared: dict = dataclasses.field(default_factory=dict)
+
+    @property
+    def dataset(self):
+        """Le jeu de données d'Open-Meteo d'où viennent les fichiers horaires du modèle principal."""
+        return self.source or self.model
 
     def provenance(self, run=None, received=None, latest=None, model=None):
         """Les champs d'index qui datent un calcul : [run] (heure du calcul), [received] (vu complet par l'atelier) et,

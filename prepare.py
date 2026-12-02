@@ -111,6 +111,10 @@ def build_index(ctx, modules, entries, created=None):
     versions de l'app déjà installées le lisent encore."""
     plan = ctx.shared.get("icon_plan")
     index = {"version": VERSION, "model": ctx.model, **ctx.provenance()}
+    if ctx.dataset != ctx.model:
+        # Champ ajouté le 2 décembre 2026 : le jeu de données lu chez Open-Meteo quand il n'a pas le nom du modèle
+        # ("dwd_icon_global_native", ICON sur sa grille native, regrillé par l'atelier).
+        index["source_model"] = ctx.dataset
     index["completed_from"] = format_time(plan.previous) if plan and plan.older else None
     index["created"] = format_time(created or dt.datetime.now(dt.timezone.utc))
     index["source"] = "Open-Meteo (CC BY 4.0), modèle ICON du DWD" if ctx.model == "dwd_icon" else f"Open-Meteo (CC BY 4.0), {ctx.model}"
@@ -138,7 +142,11 @@ def choose_families(only=None, no_sea=False, no_fire=False):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description="Prépare les tuiles de Mawsim.")
     parser.add_argument("out", help="dossier de sortie (le site à publier)")
-    parser.add_argument("--model", default="dwd_icon")
+    parser.add_argument("--model", default="dwd_icon_global_native",
+                        help="jeu de données d'Open-Meteo du modèle principal (dwd_icon_global_native : ICON sur sa grille "
+                             "native, regrillé ; dwd_icon : l'ancienne grille régulière, figée depuis le 30 novembre 2026)")
+    parser.add_argument("--poids", help="dossier où garder les poids du regrillage de la grille native (par défaut, le "
+                                        "dossier des téléchargements)")
     parser.add_argument("--cache", help="dossier où garder les fichiers téléchargés (essais)")
     parser.add_argument("--limit", type=int, default=0, help="nombre d'heures à préparer (essais) ; 0 : toutes")
     parser.add_argument("--published", help="adresse de l'index déjà publié : rien n'est refait si le calcul est le même")
@@ -165,7 +173,8 @@ def main(argv=None):
     if args.published:
         try:
             current = fetch_json(args.published, timeout=30)
-            if current.get("version") == VERSION and current.get("model") == args.model and current.get("run") == format_time(run):
+            if (current.get("version") == VERSION and current.get("model") == source_icon.published_model(args.model)
+                    and current.get("run") == format_time(run)):
                 print(f"Le calcul du {run:%d/%m à %H h} UTC est déjà publié : rien à faire.")
                 return 2
         except Exception as error:  # premier passage, ou site injoignable : on prépare
@@ -176,8 +185,10 @@ def main(argv=None):
     os.makedirs(args.out)
     work = args.cache or tempfile.mkdtemp(prefix="vent-")
     os.makedirs(work, exist_ok=True)
-    ctx = Contexte(out=args.out, work=work, model=args.model, latest=latest, run=run, received=received, limit=args.limit,
-                   keep_files=bool(args.cache), fire_cache=args.fire_cache)
+    model = source_icon.published_model(args.model)
+    ctx = Contexte(out=args.out, work=work, model=model, source=None if model == args.model else args.model, latest=latest,
+                   run=run, received=received, limit=args.limit, keep_files=bool(args.cache), fire_cache=args.fire_cache,
+                   weights=args.poids)
     entries = run_families(ctx, modules)
     index = build_index(ctx, modules, entries)
     if "vent" not in entries:
@@ -185,7 +196,8 @@ def main(argv=None):
     with open(os.path.join(args.out, "index.json"), "w", encoding="utf-8") as out:
         json.dump(index, out, ensure_ascii=False, indent=1)
     print(f"Terminé : {ctx.shared.get('hours', 0)} heures, {ctx.shared.get('tiles', 0)} tuiles, "
-          f"{ctx.shared.get('weight', 0) / 1048576:.0f} Mo, en {time.time() - started:.0f} s.")
+          f"{ctx.shared.get('weight', 0) / 1048576:.0f} Mo, en {time.time() - started:.0f} s "
+          f"({ctx.shared.get('downloaded', 0) / 1048576:.0f} Mo lus du modèle principal).")
     return 0
 
 
