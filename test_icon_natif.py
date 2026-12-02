@@ -95,7 +95,7 @@ class TestRegrillage:
             assert int(out.reshape(-1)[point]) == int(np.argmax(source @ target))
 
     def test_the_method_of_each_field(self):
-        assert regrille.DEFAULT in (regrille.LINEAR, regrille.NEAREST)
+        assert regrille.DEFAULT == regrille.NEAREST  # choix du 2 décembre 2026 : les valeurs de l'API, les tuiles d'avant
         assert regrille.method_of("weather_code") == regrille.NEAREST  # un code ne s'interpole jamais
         for name in source_icon.NATIVE_FIELDS:  # les grandeurs des familles suivent toutes la méthode par défaut
             assert regrille.method_of(name) == regrille.DEFAULT
@@ -216,7 +216,7 @@ class TestLecturePartielle:
         reader = lecture_natif.NativeReader("https://serveur.test/heure.om", lambda n: Weights(), ("grandeur_0",),
                                             fetch=server.fetch, size=server.size)
         grid = reader.get_child_by_name("grandeur_0").read_array((slice(None), slice(None)))
-        assert grid.shape == (2, 3) and seen == [(cells, regrille.LINEAR)]
+        assert grid.shape == (2, 3) and seen == [(cells, regrille.method_of("grandeur_0"))]
         with pytest.raises(ValueError):
             reader.get_child_by_name("absente")
         frame = source_icon.Frame(reader, None, None, "dwd_icon")

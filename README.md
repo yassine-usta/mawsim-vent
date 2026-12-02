@@ -126,13 +126,14 @@ figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_sp
 - **Regrillage** (`regrille.py`) : vers la grille régulière d'avant, 0,125° (1441 lignes du pôle Sud au pôle Nord,
   2880 colonnes depuis -180°), que les familles reçoivent comme avant. Deux méthodes, choisies par grandeur
   (`regrille.METHODS`, et `regrille.DEFAULT` pour les autres) :
-  - barycentrique (linéaire) : les centres des triangles sont reliés par une triangulation de Delaunay sur la sphère
-    (l'enveloppe convexe des points de la sphère unité, par scipy), et chaque point régulier prend la moyenne pondérée
-    des trois centres du triangle qui le contient. Continue, elle ne sort jamais de l'intervalle de ses trois valeurs (une
-    nébulosité reste entre 0 et 100, une pluie jamais négative) ;
-  - plus proche voisin : la valeur de la cellule la plus proche, pour ce qui ne s'interpole pas (codes, classes). C'est
-    aussi ce qu'était l'ancienne grille régulière d'ICON chez Open-Meteo (mesure du 2 décembre 2026 : 0,0005 °C d'écart
-    moyen) et ce que rend l'API au point, donc l'accueil de l'app.
+  - plus proche voisin, par défaut : la valeur de la cellule native la plus proche. C'est ce qu'était l'ancienne grille
+    régulière d'ICON chez Open-Meteo (mesure du 2 décembre 2026 : 0,0005 °C d'écart moyen, tuiles identiques à 99,5 %
+    des octets) et ce que rend l'API au point : la carte montre le même chiffre que l'accueil de l'app ;
+  - barycentrique (linéaire), disponible : les centres des triangles sont reliés par une triangulation de Delaunay sur
+    la sphère (l'enveloppe convexe des points de la sphère unité, par scipy), et chaque point régulier prend la moyenne
+    pondérée des trois centres du triangle qui le contient. Continue et sans dépassement, elle lisse un peu et s'écarte
+    de l'API (0,12 °C d'écart moyen à l'ancienne grille, 12,96 °C à Tunis contre 12,1 °C) ; c'est pourquoi elle n'est
+    pas la méthode par défaut.
 - **Les poids** (trois centres et trois poids par point, plus le plus proche voisin : 116 Mo) se calculent en 40 s environ
   et sont gardés dans le dossier `--poids`, que `vent.yml` garde dans le cache d'Actions (clé `poids-<modèle>-<empreinte
   de regrille.py>`). Une version ou une grille qui ne correspond plus les fait recalculer. Les appliquer prend quelques

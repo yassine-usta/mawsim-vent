@@ -12,24 +12,24 @@ et 2880 colonnes depuis -180° (un tour complet ; l'ancienne grille du DWD s'arr
 Méthode, par grandeur (METHODS, et DEFAULT pour les autres). Le fichier de poids sert aux deux méthodes ci-dessous :
 passer de l'une à l'autre ne demande aucun recalcul.
 
-- "lineaire" (barycentrique), pour tout ce qui varie continûment (vent, rafales, température, pression, nuages,
-  précipitations, rayonnement) : les centres des triangles sont reliés en triangles (triangulation de Delaunay sur la
-  sphère, c'est-à-dire l'enveloppe convexe des points sur la sphère unité) ; chaque point de la grille régulière prend la
-  moyenne des trois centres du triangle qui le contient, pondérée par ses coordonnées barycentriques. C'est
-  l'interpolation linéaire exacte : continue, sans dépassement (une moyenne de trois valeurs reste entre elles, donc une
-  nébulosité reste entre 0 et 100 et une pluie jamais négative), et adaptée ici parce que la grille d'arrivée (0,125°,
-  environ 14 km à l'équateur, moins vers les pôles) a la même finesse que la grille native : il n'y a ni détail perdu à
-  moyenner (ce que ferait une méthode conservative pour une grille d'arrivée plus large) ni marche d'escalier (ce que
-  laisse le plus proche voisin). Les niveaux plus larges des tuiles sont moyennés ensuite par `outils.coarser`, comme
-  avant.
-- "proche" (plus proche voisin), toujours pour ce qui ne s'interpole pas : des codes (le code du temps), des classes.
-  C'est la méthode du script de regrillage du DWD (CDO `gennn`), et celle de l'ancienne grille régulière d'ICON chez
-  Open-Meteo : mesuré le 2 décembre 2026 sur le calcul du 30 novembre 12 h, le plus proche voisin de la grille native
-  redonne l'ancienne grille à 0,0005 °C près en moyenne (seuls diffèrent les pôles, la colonne de 179,875° que
-  l'ancienne grille n'avait pas, et quelques points à égale distance de deux centres). L'API d'Open-Meteo, qui nourrit
-  l'accueil de l'app, rend elle aussi la valeur de la cellule la plus proche.
+- "proche" (plus proche voisin), la méthode par défaut : chaque point de la grille régulière prend la valeur de la
+  cellule native la plus proche. C'est la méthode du script de regrillage du DWD (CDO `gennn`), et celle de l'ancienne
+  grille régulière d'ICON chez Open-Meteo : mesuré le 2 décembre 2026 sur le calcul du 30 novembre 12 h, le plus proche
+  voisin de la grille native redonne l'ancienne grille à 0,0005 °C près en moyenne (seuls diffèrent les pôles, la
+  colonne de 179,875° que l'ancienne grille n'avait pas, et quelques points à égale distance de deux centres), et les
+  tuiles d'avant à 99,5 % des octets près. L'API d'Open-Meteo, qui nourrit l'accueil de l'app, rend elle aussi la valeur
+  de la cellule la plus proche : la carte et l'accueil montrent donc le même chiffre au même endroit. C'est aussi la
+  seule méthode juste pour ce qui ne s'interpole pas (codes, classes). Les niveaux plus larges des tuiles sont moyennés
+  ensuite par `outils.coarser`, comme avant.
+- "lineaire" (barycentrique), disponible pour une grandeur continue (dans METHODS, ou pour toutes par DEFAULT) : les
+  centres des triangles sont reliés en triangles (triangulation de Delaunay sur la sphère, c'est-à-dire l'enveloppe
+  convexe des points sur la sphère unité) ; chaque point de la grille régulière prend la moyenne des trois centres du
+  triangle qui le contient, pondérée par ses coordonnées barycentriques. Continue et sans dépassement (une moyenne de
+  trois valeurs reste entre elles), elle efface la marche d'escalier du plus proche voisin, mais elle lisse un peu et
+  s'écarte de l'API : sur le même calcul, 0,12 °C d'écart moyen à l'ancienne grille (2,8 °C au 99e centile sur les
+  côtes), et 12,96 °C à Tunis contre 12,1 °C pour l'API. Écartée par défaut pour cela le 2 décembre 2026.
 
-Les poids (trois centres et trois poids par point, et le plus proche voisin) se calculent une fois, en une à deux minutes,
+Les poids (trois centres et trois poids par point, et le plus proche voisin) se calculent une fois, en 40 s environ,
 puis sont gardés dans un fichier (`POIDS`, environ 115 Mo) que le workflow garde dans le cache d'Actions. Les appliquer à
 une grandeur prend quelques dizaines de millisecondes.
 """
@@ -47,10 +47,10 @@ POIDS = "poids-{dataset}-{step}.npz"
 STATIC = "https://openmeteo.s3.us-west-2.amazonaws.com/data/{dataset}/static/coordinates.om"
 LINEAR, NEAREST = "lineaire", "proche"
 # Méthode des grandeurs absentes de METHODS. Mesure du 2 décembre 2026 : l'ancienne grille régulière d'ICON chez
-# Open-Meteo était un plus proche voisin de la grille native (écart moyen 0,0005 °C) ; NEAREST ici refait les tuiles
+# Open-Meteo était un plus proche voisin de la grille native (écart moyen 0,0005 °C) ; NEAREST refait les tuiles
 # d'avant à 99,5 % des octets près et rend au point les valeurs de l'API (l'accueil de l'app). LINEAR lisse un peu.
-DEFAULT = LINEAR
-# Méthode par grandeur, quand elle n'est pas DEFAULT.
+DEFAULT = NEAREST
+# Méthode par grandeur, quand elle n'est pas DEFAULT. Le code du temps reste au plus proche voisin même si DEFAULT change.
 METHODS = {"weather_code": NEAREST}
 EPS = 1e-7  # tolérance des coordonnées barycentriques (un point sur une arête appartient aux deux triangles)
 BATCH = 200_000
