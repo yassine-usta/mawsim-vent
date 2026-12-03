@@ -19,15 +19,25 @@
 // qu'aucun n'a commencé depuis ECART_STATIONS_MINUTES, quel que soit son déclencheur (la planification de GitHub, gardée en
 // secours, comprise) : les deux voies ne se doublent pas. Une erreur de l'un des deux ne retient pas l'autre.
 //
+// Il lance enfin satellite.yml (le satellite composé, une image de Meteosat toutes les 10 minutes), par ses propres décisions :
+// EUMETView publie l'image de l'heure nominale H vers H + 20 min 30 s, donc vers :x0 min 30 s ; le tour de :x0 lance un passage
+// qui attend l'image (capacités relues toutes les 15 s dans le passage, pas ici : le Worker n'a que 10 ms de calcul par tour).
+// Règle : aucun passage en attente ou en cours, et aucun commencé depuis ECART_SATELLITE_MINUTES, quel que soit son déclencheur ;
+// le tour de :x5 ne relance donc que si celui de :x0 n'a rien lancé. Une erreur de l'un des trois ne retient pas les autres.
+//
 // Secrets du Worker (rangés par l'utilisateur, jamais dans le dépôt) : GITHUB_TOKEN (jeton limité au dépôt de
 // l'atelier, droit Actions en lecture et écriture) et DEPOT ("propriétaire/nom" du dépôt).
 // Variables (wrangler.toml) : SOURCE, MODELE (celui de vent.yml), MODELE_CAMS, GITHUB_API, BRANCHE, WORKFLOW, WORKFLOW_STATIONS
-// (absente : les stations ne sont pas lancées).
+// (absente : les stations ne sont pas lancées), WORKFLOW_SATELLITE (absente : le satellite n'est pas lancé).
 
 export const MAX_ESSAIS = 2;
 export const FENETRE_HEURES = 12;
 export const ATTENTE_MINUTES = 30;
 export const ECART_STATIONS_MINUTES = 25;
+// Un passage du satellite dure de 4 à 9 minutes (attente de l'image comprise) ; 8 minutes séparent deux lancements au moins : le
+// tour de :x5 ne double pas celui de :x0, celui de :y0 suit.
+export const ECART_SATELLITE_MINUTES = 8;
+export const ATTENTE_SAUTE_MINUTES = 60;
 // Fenêtres des relevés, en minutes de l'heure UTC, bornes comprises : de :20 à :34 et de :50 à :04 (le DWD publie l'heure H de 2
 // à 40 minutes après H ; le cron de cinq minutes tombe sur :20, :25, :30 et :50, :55, :00).
 export const FENETRES_STATIONS = [[20, 34], [50, 4]];
@@ -110,6 +120,28 @@ export function deciderStations({ passages, maintenant }) {
   return { action: "lancer", raison: "fenêtre ouverte, aucun passage récent" };
 }
 
+/**
+ * Ce qu'il faut faire pour satellite.yml, sans réseau. Rend {action: "rien" | "attendre" | "lancer", raison}.
+ * passages : les derniers passages de satellite.yml, quel que soit leur déclencheur (null s'ils sont illisibles : pas de lancement).
+ */
+export function deciderSatellite({ passages, maintenant }) {
+  if (!Array.isArray(passages)) return { action: "rien", raison: "passages illisibles : pas de lancement" };
+  // Cloudflare pas allumé (variable CLOUDFLARE_ACTIF du dépôt) : le passage est sauté par GitHub sans rien coûter, mais le
+  // minuteur n'en relance qu'un par heure pour voir si c'est allumé, au lieu de 144 passages sautés par jour.
+  const dernier = [...passages].filter((p) => !Number.isNaN(Date.parse(p.created_at)))
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
+  if (dernier && dernier.conclusion === "skipped" && maintenant.getTime() - Date.parse(dernier.created_at) < ATTENTE_SAUTE_MINUTES * 60e3) {
+    return { action: "rien", raison: `dernier passage sauté (Cloudflare pas allumé) : un essai par ${ATTENTE_SAUTE_MINUTES} min` };
+  }
+  const enCours = passages.find((p) => EN_COURS.has(p.status));
+  if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };
+  const limite = maintenant.getTime() - ECART_SATELLITE_MINUTES * 60e3;
+  if (passages.some((p) => Date.parse(p.created_at) > limite)) {
+    return { action: "attendre", raison: `un passage a commencé il y a moins de ${ECART_SATELLITE_MINUTES} min` };
+  }
+  return { action: "lancer", raison: "aucun passage en cours ni récent" };
+}
+
 async function lireJson(reponse, quoi) {
   if (!reponse.ok) throw new Error(`${quoi} : ${reponse.status}`);
   return reponse.json();
@@ -178,18 +210,34 @@ async function tourStations(env, maintenant) {
   return decision;
 }
 
+async function tourSatellite(env, maintenant) {
+  // Cinq passages suffisent (un toutes les 10 minutes) : la réponse reste petite, et le calcul du tour aussi.
+  const liste = await fetch(`${env.GITHUB_API}/repos/${env.DEPOT}/actions/workflows/${env.WORKFLOW_SATELLITE}/runs?per_page=5`, { headers: enTetesGithub(env) })
+    .then((r) => lireJson(r, "liste des passages du satellite"));
+  const decision = deciderSatellite({ passages: liste.workflow_runs || [], maintenant });
+  console.log(`satellite : ${decision.action} : ${decision.raison}`);
+  if (decision.action !== "lancer") return decision;
+
+  await lancer(env, env.WORKFLOW_SATELLITE, null);
+  console.log(`${env.WORKFLOW_SATELLITE} lancé`);
+  return decision;
+}
+
 /**
- * Un tour du minuteur : lit, décide, lance au besoin, pour vent.yml puis pour stations.yml (si WORKFLOW_STATIONS est donnée), chacun
- * de son côté : l'erreur de l'un ne retient pas l'autre, et le tour la relance à la fin pour qu'elle reste visible dans les journaux.
- * Rend la décision de vent.yml, avec celle des stations sous "stations".
+ * Un tour du minuteur : lit, décide, lance au besoin, pour vent.yml, stations.yml (si WORKFLOW_STATIONS est donnée) et
+ * satellite.yml (si WORKFLOW_SATELLITE est donnée), chacun de son côté : l'erreur de l'un ne retient pas les autres, et le tour relance
+ * la première à la fin pour qu'elle reste visible dans les journaux (dans l'ordre vent, stations, satellite).
+ * Rend la décision de vent.yml, avec celle des stations sous "stations" et celle du satellite sous "satellite".
  */
 export async function tour(env, maintenant = new Date()) {
   if (!env.GITHUB_TOKEN || !env.DEPOT) throw new Error("secrets GITHUB_TOKEN et DEPOT absents");
-  const [vent, stations] = await Promise.allSettled([tourVent(env, maintenant), env.WORKFLOW_STATIONS ? tourStations(env, maintenant) : Promise.resolve(null)]);
-  if (vent.status === "rejected") {
-    if (stations.status === "rejected") console.log(`stations : erreur aussi (${stations.reason.message})`);
-    throw vent.reason;
-  }
-  if (stations.status === "rejected") throw stations.reason;
-  return { ...vent.value, stations: stations.value };
+  const [vent, stations, satellite] = await Promise.allSettled([
+    tourVent(env, maintenant),
+    env.WORKFLOW_STATIONS ? tourStations(env, maintenant) : Promise.resolve(null),
+    env.WORKFLOW_SATELLITE ? tourSatellite(env, maintenant) : Promise.resolve(null),
+  ]);
+  const erreurs = [vent, stations, satellite].filter((r) => r.status === "rejected").map((r) => r.reason);
+  if (erreurs.length > 1) for (const erreur of erreurs.slice(1)) console.log(`erreur aussi : ${erreur.message}`);
+  if (erreurs.length) throw erreurs[0];
+  return { ...vent.value, stations: stations.value, satellite: satellite.value };
 }
