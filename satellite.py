@@ -20,7 +20,8 @@ Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. 
   5. s'il reste le temps d'une image avant la parution de la suivante, rattrape une image manquée des 6 dernières heures
      (jamais remplacée par une voisine) et renvoie.
 Rien n'est envoyé quand rien n'a changé. Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable) finit en succès
-avec un avertissement, et en échec seulement sans image publiée depuis ALERTE (80 minutes).
+avec un avertissement, et en échec seulement quand il faut agir : plus de 80 minutes sans image publiée alors qu'EUMETView a
+une image d'une heure plus récente (panne ici), ou plus de 3 heures sans image quelle qu'en soit la cause (stale_exit).
 
 Rien sur GitHub Pages ; index.json n'est jamais réécrit ici (son entrée layers.satellite est écrite par publier.py).
 Variables : CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID, CLOUDFLARE_SOUS_DOMAINE (adresses des Workers et de l'index où
@@ -68,7 +69,9 @@ OUBLIS_MAX = 20  # fichiers oubliés par Cloudflare retirés de l'état dans un 
 SEUIL_FOND = 12  # images par nœud avant d'écrire layers.satellite dans l'index : 3 images par nœud et par jour à 20 minutes
 # (H - 20 min, H, H + 20 min nourrissent le nœud H), quatre jours environ (deux à 10 minutes) ; seuil gardé en images, la
 # qualité du fond ne dépend que du nombre d'images vues
-ALERTE = dt.timedelta(minutes=80)  # sans image publiée depuis plus longtemps, le passage finit en échec (courriel de GitHub)
+ALERTE = dt.timedelta(minutes=80)  # sans image publiée depuis plus longtemps : avertissement, ou échec si la panne est ici
+AVANCE_EUMETVIEW = dt.timedelta(minutes=60)  # EUMETView a une image d'au moins cela plus récente que la nôtre : panne ici
+ALERTE_MAX = dt.timedelta(hours=3)  # sans image publiée depuis plus longtemps, échec (courriel de GitHub) quelle qu'en soit la cause
 REFUS_PAUSE = dt.timedelta(hours=6)  # après un refus du compte EUMETSAT par le CAS, pas de nouvelle connexion avant
 AIR_ECART_MAX = dt.timedelta(hours=3)  # température à 2 m : heure de l'air la plus proche, à 3 h au plus, en secours
 BANDE = 1000  # lignes par fichier du fond de ciel clair
@@ -340,7 +343,7 @@ def sun_over(grid, moment, step=50):
 
 def read_inputs(moment, visible=True, read_piece=lecture.read_piece, flux=lecture.FLUX, log=print):
     """Toutes les lectures d'EUMETView d'une image dans une seule file de [flux] requêtes (les gros morceaux d'abord) :
-    l'infrarouge et le visible de G3 (Europe, 0,01°) et du disque (0,02°, jusqu'à 81°), le visible de G4 (0,005°) quand le
+    l'infrarouge et le visible de G3 (Europe, 0,01°) et du disque (0,04°, jusqu'à 81°), le visible de G4 (0,005°) quand le
     soleil passe sur la zone fine. [visible] : True, le visible est encore produit et cette heure peut encore paraître (une
     voisine lève VisibleEnRetard) ; SI_PRESENT, une image plus récente du visible existe déjà (une voisine veut dire "cycle
     sauté" : pas de visible) ; False, il n'est plus produit (la nuit) et n'est pas lu du tout. L'infrarouge de G4 n'est pas
@@ -907,14 +910,35 @@ def safe_folder(path):
     return target
 
 
-def stale_exit(passage, now, log=print):
-    """Code de sortie après une panne extérieure : 0 (avertissement) tant que la dernière image publiée a moins de ALERTE ;
-    1 (erreur, un courriel de GitHub) au-delà, ou s'il n'y a encore rien de publié depuis ALERTE après le démarrage."""
+def stale_exit(passage, now, seen=None, log=print):
+    """Code de sortie après une panne : le courriel de GitHub (1, erreur) seulement pour ce qui demande une action.
+    - Dernière image publiée de moins de ALERTE (80 min) : 0.
+    - Plus de ALERTE_MAX (3 h), ou rien de publié : 1, quelle qu'en soit la cause.
+    - Entre les deux : 1 si la panne est ici, c'est-à-dire si EUMETView ([seen] : {couche: dernière heure} de ses capacités)
+      a une image d'au moins AVANCE_EUMETVIEW (60 min) plus récente que notre dernière. Ses images paraissent dans l'ordre,
+      toutes les 10 minutes : la suivante de la nôtre y est alors depuis 40 minutes au moins, quel que soit son propre
+      retard (le 3 décembre 2026, EUMETView listait ses images 60 à 70 min après leur heure). Sinon (EUMETView en retard,
+      ou ses capacités inconnues) : 0 avec un avertissement."""
     times = passage.published_times() if passage else []
     if times and now - max(times) <= ALERTE:
         return 0
-    annonce("error", f"aucune image publiée depuis plus de {int(ALERTE.total_seconds() // 60)} minutes")
-    return 1
+    if not times:
+        annonce("error", "aucune image publiée")
+        return 1
+    last = max(times)
+    age = int((now - last).total_seconds() // 60)
+    if now - last > ALERTE_MAX:
+        annonce("error", f"aucune image publiée depuis {age} minutes (plus de {int(ALERTE_MAX.total_seconds() // 3600)} h)")
+        return 1
+    newest = (seen or {}).get(lecture.INFRAROUGE)
+    if newest is not None and newest - last >= AVANCE_EUMETVIEW:
+        annonce("error", f"aucune image publiée depuis {age} minutes alors qu'EUMETView a celle de {fmt(newest)} : la panne "
+                f"est de notre côté (l'image qui suit la nôtre y est depuis 40 minutes au moins)")
+        return 1
+    where = (f"EUMETView n'a rien de plus récent que {fmt(newest)}" if newest is not None
+             else "dernières images d'EUMETView inconnues")
+    annonce("warning", f"aucune image publiée depuis {age} minutes ; {where} : pas d'échec avant {int(ALERTE_MAX.total_seconds() // 3600)} h")
+    return 0
 
 
 def utc_now():
@@ -1074,10 +1098,11 @@ def run_pass(args, log=print, clock=utc_now):
             note_connexion(passage, connexion, clock())
             if code:
                 return code
-        return refusal_exit(passage, stale_exit(passage, clock()))
+        return refusal_exit(passage, stale_exit(passage, clock(), report.get("dernieres")))
     # EUMETView publie toutes les 10 minutes : sa dernière image (:10, :30, :50) compte pour le créneau de la cadence qui la
     # précède, toujours paru lui aussi (>= wanted, qui est un créneau).
     available = slot(available)
+    seen = report.get("dernieres") or {}
     produced = lecture.VISIBLE in report.get("attendues", (lecture.VISIBLE,))
     last_visible = report.get("dernieres", {}).get(lecture.VISIBLE)
 
@@ -1101,7 +1126,7 @@ def run_pass(args, log=print, clock=utc_now):
     note_connexion(passage, connexion, clock())
     newest_published = available if done else last
     if newest_published is None:
-        return refusal_exit(passage, stale_exit(passage, clock()))
+        return refusal_exit(passage, stale_exit(passage, clock(), seen))
     if args.sans_envoi:
         files, _ = passage.bundle(newest_published, received)
         log(f"Rien n'est envoyé (--sans-envoi) : {', '.join(f'{w} {len(f)} fichiers' for w, f in files.items())}")
@@ -1137,8 +1162,8 @@ def run_pass(args, log=print, clock=utc_now):
         return 1
     except envoi.ErreurCloudflare as error:
         annonce("warning", f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
-        return refusal_exit(passage, stale_exit(passage, clock()))
-    return refusal_exit(passage, stale_exit(passage, clock()) if not done else 0)
+        return refusal_exit(passage, stale_exit(passage, clock(), seen))
+    return refusal_exit(passage, stale_exit(passage, clock(), seen) if not done else 0)
 
 
 

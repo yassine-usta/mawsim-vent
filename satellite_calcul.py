@@ -7,7 +7,7 @@ envoie sur Cloudflare.
 Grilles de calcul (tableaux "nord en haut" : ligne 0 au nord, colonne 0 à l'ouest) :
   - G4 : les points du niveau 4 (0,005°, zone fine), lus tels quels chez EUMETView ;
   - G3 : les points du niveau 3 (0,01°, Europe et Méditerranée), lus tels quels ; le niveau 2 en est la moyenne ;
-  - G1 : les points du niveau 1 (0,04°, disque), moyenne des points lus à 0,02° (6.3) ; le niveau 0 en est la moyenne.
+  - G1 : les points du niveau 1 (0,04°, disque), lus à 0,04° (6.3, depuis le 3 décembre 2026) ; le niveau 0 en est la moyenne.
 L'opacité se calcule sur ces trois grilles, avec un fond de ciel clair à leur maille ; les niveaux 2 et 0 sont des moyennes
 des trois canaux de sortie (opacité, gris de l'infrarouge, pluie).
 """
@@ -79,10 +79,11 @@ def level_grid(identifier):
                   -180 + lv["col_min"] * side, -180 + (lv["col_max"] + 1) * side, lv["step"])
 
 
-# Les grilles de calcul (voir en tête) et la grille de lecture du disque : 0,02° (contrat, 6.3), un point de plus de chaque
-# côté pour la moyenne des bords. SATELLITE_PAS_DISQUE=0.04 lit le disque directement aux points du niveau 1 (sans moyenne :
-# le serveur interpole, ce que le contrat n'admet qu'après vérification ; voir le rapport A7). Quatre fois moins de points,
-# mais 13 à 28 s gagnées seulement sur 250 de lecture (mesuré le 2 décembre 2026) : le serveur paie l'aire lue.
+# Les grilles de calcul (voir en tête) et la grille de lecture du disque : directement aux points du niveau 1 (0,04°), le
+# serveur interpolant en bilinéaire (contrat, 6.3, après la vérification du 3 décembre 2026, rapport A7 section R11 : même
+# image lue des deux façons, écart d'opacité moyen 0,009 et de température 0,43 °C au niveau 1, sans biais ; disque lu en
+# 55 s au lieu de 236). SATELLITE_PAS_DISQUE=0.02 rend l'ancienne lecture : 0,02°, un point de plus de chaque côté, puis
+# moyenne de quatre points par maille.
 G4 = level_grid(4)
 G3 = level_grid(3)
 G1 = level_grid(1)
@@ -93,7 +94,7 @@ G4.nom, G3.nom, G1.nom = "g4", "g3", "g1"
 DISQUE_BORD = 81.0
 G1E = Grille("g1", -DISQUE_BORD, DISQUE_BORD, -DISQUE_BORD, DISQUE_BORD, G1.step)
 G1_DANS_G1E = int(round((G1E.lat_n - G1.lat_n) / G1.step))  # 150 points de G1E au nord et à l'ouest de G1
-PAS_DISQUE = float(os.environ.get("SATELLITE_PAS_DISQUE", "0.02"))
+PAS_DISQUE = float(os.environ.get("SATELLITE_PAS_DISQUE", "0.04"))
 FACTEUR_DISQUE = int(round(G1.step / PAS_DISQUE))
 _MARGE_DISQUE = PAS_DISQUE if FACTEUR_DISQUE > 1 else 0.0
 DISQUE_LU = Grille("disque", G1E.lat_s - _MARGE_DISQUE, G1E.lat_n + _MARGE_DISQUE, G1E.lon_o - _MARGE_DISQUE,
@@ -214,7 +215,7 @@ def average_down(values, factor, offset_rows=0, offset_cols=0, count_rows=None, 
     """Moyenne des points fins autour de chaque point grossier. Le point grossier (i, j) est sur le point fin
     (offset_rows + i x factor, offset_cols + j x factor) ; un point grossier dont le point fin du centre est sans donnée
     reste sans donnée, sinon la moyenne porte sur les points fins valides. Hors du tableau fin : sans donnée."""
-    values = np.asarray(values, dtype=np.float32)  # le disque lu à 0,02° compte 56 millions de points
+    values = np.asarray(values, dtype=np.float32)  # le disque lu à 0,02° (ancienne lecture) comptait 66 millions de points
     valid = np.isfinite(values)
     weights = _kernel(factor)
     num = np.where(valid, values, np.float32(0))
