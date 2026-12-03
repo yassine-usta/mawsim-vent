@@ -76,11 +76,25 @@ jobs:
         env:
           REPARTIR: ${{ inputs.repartir }}
           DIAGNOSTIC: ${{ inputs.diagnostic }}
+          # B' (éclairs sur mawsim-satellite-eclairs, masque de nuages) : éteint tant que le contrôle du passage diagnostic
+          # n'a pas été jugé ; "1" l'allume. Éteint, le passage est celui d'avant B' ; le diagnostic fait le contrôle sans
+          # rien publier de B'.
+          SATELLITE_B_PRIME: "0"
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
           EUMETSAT_USERNAME: ${{ secrets.EUMETSAT_USERNAME }}
           EUMETSAT_PASSWORD: ${{ secrets.EUMETSAT_PASSWORD }}
+
+      # Passage diagnostic : planches du contrôle du masque de nuages (avec et sans masque, Méditerranée et zone fine) et
+      # tuile des éclairs décodée, à télécharger depuis la page du passage. Rien d'autre n'y est mis.
+      - uses: actions/upload-artifact@v7
+        if: ${{ !cancelled() && inputs.diagnostic }}
+        with:
+          name: satellite-diagnostic-${{ github.run_id }}
+          path: satellite-envoi/diagnostic/
+          retention-days: 3
+          if-no-files-found: ignore
 
       # Seulement quand le passage a obtenu un jeton neuf (sortie jeton_neuf), même s'il a fini en échec ensuite.
       - uses: actions/cache/save@v6

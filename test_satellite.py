@@ -320,7 +320,7 @@ def make_passage(tmp_path, live):
 VUS = []  # ce que fake_compute a reçu : (heure, visible, pluie résolue)
 
 
-def fake_compute(moment, t2m, read_knot, rain=None, visible=True, log=print, mask=None):
+def fake_compute(moment, t2m, read_knot, rain=None, visible=True, log=print, mask=None, mask_check=None):
     if callable(mask):
         mask()  # comme compute_image : le masque se lit après EUMETView
     if callable(rain):
@@ -345,15 +345,15 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     sat.send(first, newest, newest, api, log=lambda *_: None)
     sessions = [c for c in api.calls if c[1].endswith("assets-upload-session")]
     puts = [c[1] for c in api.calls if c[0] == "PUT"]
-    assert [p.split("/")[-1] for p in puts] == list(sat.ORDRE_ENVOI)  # le manifeste en dernier
-    assert len(sessions) == 3
-    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == 3  # premier envoi : adresse workers.dev
+    assert [p.split("/")[-1] for p in puts] == list(sat.ordre_envoi())  # le manifeste en dernier
+    assert len(sessions) == len(sat.ordre_envoi())
+    assert sum(1 for c in api.calls if c[1].endswith("/subdomain")) == len(sat.ordre_envoi())  # premier envoi : adresse workers.dev
     app = first.manifest
     assert app["times"] == [sat.fmt(newest)]
     # Ce que le second passage relira : le manifeste et les deux états, tels qu'envoyés.
     live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): first.new[sat.WORKER_PRINCIPAL]["/" + sat.MANIFESTE],
             (sat.WORKER_PRINCIPAL, sat.ETAT): first.new[sat.WORKER_PRINCIPAL]["/" + sat.ETAT]}  # le principal part en dernier : son état
-    for worker in (sat.WORKER_FIN, sat.WORKER_ECLAIRS):  # le corps vraiment envoyé à chacun
+    for worker in [w for w in sat.ordre_envoi() if w != sat.WORKER_PRINCIPAL]:  # le corps vraiment envoyé à chacun
         live[(worker, sat.ETAT)] = first.new[worker]["/" + sat.ETAT]
     assert len(json.loads(live[(sat.WORKER_FIN, sat.ETAT)])["fichiers"]) == 160 + 63 + 36
     for path in sat.fond_paths("g3", 12):
@@ -366,7 +366,7 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     api.calls.clear()
     files, app = second.bundle(following, following)
     assert app["times"] == [sat.fmt(newest), sat.fmt(following)]
-    total_new = sum(1 for w in sat.ORDRE_ENVOI for p in second.new[w] if p.startswith("/s/"))
+    total_new = sum(1 for w in sat.ordre_envoi() for p in second.new[w] if p.startswith("/s/"))
     assert total_new == 411
     sat.send(second, following, following, api, log=lambda *_: None)
     assert not any(c[1].endswith("/subdomain") for c in api.calls)
@@ -742,7 +742,7 @@ def test_empreinte_de_reference_du_vrai_wrangler(data, path, expected):
 def live_after(passage, extra=None):
     """Ce que serviraient les Workers après l'envoi de [passage] (manifeste, états, fond), plus [extra]."""
     live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): passage.new[sat.WORKER_PRINCIPAL]["/" + sat.MANIFESTE]}
-    for worker in sat.ORDRE_ENVOI:
+    for worker in sat.ordre_envoi():
         live[(worker, sat.ETAT)] = passage.new[worker]["/" + sat.ETAT]  # le corps vraiment envoyé à ce Worker
     live.update(extra or {})
     return live
@@ -803,7 +803,7 @@ def test_fichier_oublie_par_cloudflare_retire_et_envoi_qui_continue(tmp_path, mo
     sat.send(second, following, following, api, log=lambda *_: None)
     assert warnings and all("introuvable" in w for w in warnings)
     assert second.manifest["times"] == [sat.fmt(following)]  # la première image sort du manifeste, l'envoi a abouti
-    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"][-3:] == list(sat.ORDRE_ENVOI)
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"][-len(sat.ordre_envoi()):] == list(sat.ordre_envoi())
 
 
 def test_rien_a_envoyer_quand_rien_n_a_change(tmp_path, monkeypatch):
@@ -1443,7 +1443,7 @@ def end_to_end(tmp_path, monkeypatch, newest, attendues=None):
     def send_and_serve(passage, *a, **kw):
         result = real_send(passage, *a, **kw)
         store.update(live_after(passage))  # ce que les Workers servent après l'envoi
-        for worker in sat.ORDRE_ENVOI:  # et les tuiles envoyées (s/, r/)
+        for worker in sat.ordre_envoi():  # et les tuiles envoyées (s/, r/)
             for path, value in passage.new[worker].items():
                 if path.startswith(("/s/", "/r/")):
                     if not isinstance(value, bytes):
@@ -1484,7 +1484,7 @@ def test_passage_de_nuit_sans_visible(tmp_path, monkeypatch):
         VUS.clear()
         assert sat.run_pass(args, log=lambda *_: None, clock=lambda m=moment: m + dt.timedelta(minutes=21)) == 0
         assert VUS and all(visible is False for _, visible, _ in VUS)
-        assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"][:3] == list(sat.ORDRE_ENVOI)
+        assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"][:len(sat.ordre_envoi())] == list(sat.ordre_envoi())
 
 
 def test_passage_de_bout_en_bout(tmp_path, monkeypatch):
@@ -1496,7 +1496,7 @@ def test_passage_de_bout_en_bout(tmp_path, monkeypatch):
     assert VUS and all(visible is True for _, visible, _ in VUS)  # de jour, le visible est attendu et lu
     puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
     # L'image nouvelle, puis (le calcul d'essai étant instantané) le rattrapage d'une image manquée : fin puis principal.
-    assert puts == list(sat.ORDRE_ENVOI) * 2
+    assert puts == list(sat.ordre_envoi()) * 2
     # Pas d'image nouvelle : rien n'est envoyé, sortie 0 (la dernière image est récente).
     api.calls.clear()
     monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
@@ -1538,7 +1538,7 @@ def test_manifeste_de_72_heures_liste_les_heures_des_niveaux_fins():
     hourly = [m for m in (t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)) if sat.kept(m, newest)[0]]
     main = full_state(fine + hourly, levels=(0, 1)) | full_state(fine, levels=(2,))
     fin = full_state(fine + hourly, levels=(5,)) | full_state(fine, levels=(3, 4))
-    app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ORDRE_ENVOI})
+    app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ordre_envoi()})
     assert len(app["times"]) == 84  # 18 + 66 heures rondes
     by_level = {lv["id"]: lv for lv in app["levels"]}
     for level in (0, 5, 1):
@@ -1963,7 +1963,7 @@ def test_chaque_worker_recoit_son_propre_etat(tmp_path, monkeypatch):
     api = RecordingApi()
     sat.send(passage, moment, moment, api, log=lambda *_: None)
     files, _ = passage.bundle(moment, moment)
-    for worker in sat.ORDRE_ENVOI:
+    for worker in sat.ordre_envoi():
         h = files[worker]["/" + sat.ETAT][0]
         body = json.loads(api.sent[worker][h])
         assert body == json.loads(passage.new[worker]["/" + sat.ETAT])
@@ -2003,7 +2003,7 @@ def test_etat_du_fin_ecrase_repare_au_chargement_et_renvoye(tmp_path, monkeypatc
         return store.get((url.split("//")[1].split(".")[0], url.split(".exemple.workers.dev/")[1]))
 
     passage = sat.Passage(str(tmp_path / "p"), "exemple.workers.dev", read=reader)
-    assert passage.repaired == {sat.WORKER_FIN: len(main_files), sat.WORKER_ECLAIRS: 0, sat.WORKER_PRINCIPAL: 0}
+    assert passage.repaired == {**{w: 0 for w in sat.ordre_envoi()}, sat.WORKER_FIN: len(main_files)}
     assert passage.state[sat.WORKER_FIN]["fichiers"] == {} and passage.state[sat.WORKER_PRINCIPAL]["fichiers"] == main_files
     assert passage.dirty()
     # Le passage suivant, sans image nouvelle : avertissement, envoi de l'état réparé, le fin sert un état à lui.
@@ -2013,13 +2013,13 @@ def test_etat_du_fin_ecrase_repare_au_chargement_et_renvoye(tmp_path, monkeypatc
     assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:41")) == 0
     out = capsys.readouterr().out
     assert f"::warning::{sat.WORKER_FIN} : {len(main_files)} chemins d'un autre Worker retirés de son état" in out
-    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == list(sat.ORDRE_ENVOI)
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == list(sat.ordre_envoi())
     repaired = json.loads(store[(sat.WORKER_FIN, sat.ETAT)])
     assert set(repaired) == {"version", "fichiers"} and all(sat.owner(p) == sat.WORKER_FIN for p in repaired["fichiers"])
     assert good_fin["fichiers"] and repaired["fichiers"] == {}  # ses tuiles d'avant ne sont plus suivies : elles repartent
     # Le passage d'après ne répare plus rien.
     again = sat.Passage(str(tmp_path / "q"), "exemple.workers.dev", read=reader)
-    assert again.repaired == {sat.WORKER_FIN: 0, sat.WORKER_ECLAIRS: 0, sat.WORKER_PRINCIPAL: 0} and not again.dirty()
+    assert again.repaired == {w: 0 for w in sat.ordre_envoi()} and not again.dirty()
 
 
 # --- Rattrapage de la pluie (H40B paru après le passage) -----------------------------------------------------------------------
@@ -2083,7 +2083,7 @@ def test_rattrapage_de_la_pluie_pas_encore_parue_et_gardes():
     state |= full_state([old], levels=(0, 1)) | {p.replace("/s/", "/r/"): v for p, v in full_state([old], levels=(0, 1)).items()}
     pruned = sat.prune(state, newest)
     assert any(p.startswith("/s/202612030500/") for p in pruned) and not any(p.startswith("/r/202612030500/") for p in pruned)
-    bases = {w: w for w in sat.ORDRE_ENVOI}
+    bases = {w: w for w in sat.ordre_envoi()}
     app = sat.manifest({sat.WORKER_PRINCIPAL: pruned, sat.WORKER_FIN: {}}, set(), newest, newest, bases)
     assert app["rain_fill"]["times"] == ["2026-12-03T12:00Z"]
     partial = dict(pruned)
@@ -2112,7 +2112,7 @@ def test_rattrapage_de_la_pluie_dans_un_passage_sans_image(tmp_path, monkeypatch
     api.calls.clear()
     assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T10:21")) == 0
     assert any("Pluie de 2026-12-03T09:40Z rattrapée" in line for line in logs)
-    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == list(sat.ORDRE_ENVOI)
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == list(sat.ordre_envoi())
     app = json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])
     assert app["rain_fill"]["times"] == ["2026-12-03T09:20Z", "2026-12-03T09:40Z"]
     assert (sat.WORKER_FIN, "r/202612030940/3/" + "-".join(map(str, calc.tiles_of(3)[0])) + ".png") in store
@@ -2286,6 +2286,7 @@ def test_passage_avec_eclairs_et_masque(tmp_path, monkeypatch):
     """Une image avec ses éclairs (tuiles e/ au Worker des éclairs, niveaux 0 et 1, manifeste "lightning") et son masque
     (heure dans cloud_mask_times) ; une image dont les fichiers de LI AFA sont en retard est complétée au passage suivant ;
     les tuiles e/ ne restent que 6 heures."""
+    monkeypatch.setattr(sat, "B_PRIME", True)  # allumé pour cet essai (éteint par défaut)
     monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
     monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
     passage = make_passage(tmp_path / "a", {})
@@ -2366,3 +2367,73 @@ def test_pluie_rattrapee_quand_eumetview_a_une_heure_de_retard(tmp_path, monkeyp
     assert sat.run_pass(args, log=logs.append, clock=lambda: next(times)) == 0
     assert any("Pluie de 2026-12-03T11:00Z pas rattrapée : plus le temps dans ce passage" in line for line in logs), logs
     assert sat.RATTRAPAGE_PLUIE == dt.timedelta(hours=3) and sat.DUREE_PASSAGE == dt.timedelta(minutes=15)
+
+
+def test_b_prime_eteint_par_defaut_rien_ne_change(tmp_path, monkeypatch):
+    """Sans SATELLITE_B_PRIME=1 : deux Workers comme avant, ni masque ni éclairs lus (même avec une connexion), ni champ
+    lightning ou cloud_mask_times au manifeste. Allumé : le Worker des éclairs entre entre le fin et le principal."""
+    assert sat.B_PRIME is (os.environ.get("SATELLITE_B_PRIME", "0").strip() == "1")
+    monkeypatch.setattr(sat, "B_PRIME", False)
+    assert sat.ordre_envoi() == (sat.WORKER_FIN, sat.WORKER_PRINCIPAL)
+    assert sat.b_readers(object(), print) == (None, None)
+    first, moment = published(tmp_path / "eteint", monkeypatch)
+    assert "lightning" not in first.manifest and "cloud_mask_times" not in first.manifest
+    assert set(first.state) == {sat.WORKER_FIN, sat.WORKER_PRINCIPAL}
+    assert sat.fill_lightning(first, lambda m: {0: None}, moment, print) == 0
+    monkeypatch.setattr(sat, "B_PRIME", True)
+    assert sat.ordre_envoi() == (sat.WORKER_FIN, sat.WORKER_ECLAIRS, sat.WORKER_PRINCIPAL)
+    assert all(r is not None for r in sat.b_readers(object(), print))
+    lit, _ = published(tmp_path / "allume", monkeypatch)
+    assert lit.manifest["lightning"]["times"] == [] and lit.manifest["cloud_mask_times"] == []
+
+
+def test_controle_du_masque_avec_et_sans_sans_rien_changer(tmp_path):
+    """Passage diagnostic, B' éteint : le masque est appliqué à côté pour le contrôle (part des points dont l'opacité baisse,
+    baisse moyenne, planches Méditerranée et zone fine) ; l'image publiée garde son opacité sans masque."""
+    check = {"appliquer": False}
+    grid = calc.Grille("g3", 25.0, 50.0, -10.0, 40.0, 0.25)
+    op = np.full(grid.shape, 0.6, np.float32)
+    op[0, 0] = np.nan
+    codes = np.full(grid.shape, ecl.NUAGE, np.uint8)
+    codes[:, : grid.nlon // 4] = ecl.CLAIR  # un quart de la grille dit "clair"
+    masked = ecl.apply_mask(op, codes)
+    sat.record_mask_check(check, "g3", grid, op, masked)
+    z = check["zones"]["Europe"]
+    assert z["points"] == op.size - 1 and z["baisse"] == pytest.approx((codes == ecl.CLAIR).sum() / (op.size - 1), abs=1e-3)
+    assert z["baisse_moyenne"] == pytest.approx(0.6) and z["opacite_moyenne"] == pytest.approx(0.6)
+    sat.record_mask_check(check, "g4", calc.Grille("g4", 30.0, 31.0, 3.0, 4.0, 0.25), np.zeros((5, 5), np.float32),
+                          np.zeros((5, 5), np.float32))
+    assert check["zones"]["zone fine"]["baisse"] == 0 and set(check["planches"]) == {"mediterranee", "zone-fine"}
+    logs = []
+    sat.log_mask_check(check, logs.append)
+    assert "contrôle du masque, Europe : opacité en baisse sur" in logs[0] and "baisse moyenne 0.600" in logs[0]
+    paths = sat.write_mask_boards(check, str(tmp_path / "diag"), t("2026-12-03T12:40"), logs.append)
+    assert sorted(os.path.basename(p) for p in paths) == ["masque-mediterranee-202612031240.png", "masque-zone-fine-202612031240.png"]
+    from PIL import Image
+    assert Image.open(paths[0]).size[0] > 30
+
+
+def test_controle_dans_le_passage_n_ajoute_pas_cloud_mask_times(tmp_path, monkeypatch):
+    """Le masque lu pour le contrôle (B' éteint) ne marque pas l'image : rien ne change au manifeste."""
+    monkeypatch.setattr(sat, "B_PRIME", False)
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+    monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
+    passage = make_passage(tmp_path / "a", {})
+    check = {"appliquer": False}
+    assert sat.process(passage, t("2026-12-03T12:40"), "index", log=lambda *_: None, compute=fake_compute,
+                       mask_reader=lambda m: "masque", mask_check=check)
+    assert passage.mask_times == set()
+    sat.send(passage, t("2026-12-03T12:40"), t("2026-12-03T12:40"), FakeApi(), log=lambda *_: None)
+    assert "cloud_mask_times" not in passage.manifest and "lightning" not in passage.manifest
+
+
+def test_controle_des_eclairs_tuile_decodee(tmp_path):
+    levels = {lv: np.zeros(calc.level_grid(lv).shape, np.float32) for lv in (0, 1)}
+    grid = calc.level_grid(1)
+    r, c = int(round((grid.lat_n - 36.8) / grid.step)), int(round((10.2 - grid.lon_o) / grid.step))
+    levels[1][r - 2:r + 3, c - 2:c + 3] = 30.0
+    logs = []
+    path = sat.write_lightning_tile(levels, str(tmp_path / "diag"), t("2026-12-03T12:40"), logs.append)
+    assert os.path.basename(path) == "eclairs-202612031240.png" and "25 points" in logs[-1]
+    ys, xs = calc.tile_slice(1, *[int(v) for v in logs[-1].split("tuile 1/")[1].split(",")[0].split("-")])
+    assert levels[1][ys, xs].max() == 30.0  # la tuile qui a le plus d'éclairs

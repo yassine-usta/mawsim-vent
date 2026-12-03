@@ -674,7 +674,12 @@ variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` le
 et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
 Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.
 
-**Éclairs et masque de nuages (B').** Choix de l'utilisateur du 3 décembre 2026. Les deux produits du Data Store (sur la
+**Éclairs et masque de nuages (B').** Choix de l'utilisateur du 3 décembre 2026. **Éteint par défaut** (`SATELLITE_B_PRIME: "0"` dans
+`satellite.yml`) tant que son contrôle n'a pas été jugé : éteint, le passage est celui d'avant B' (deux Workers, ni masque,
+ni champ du manifeste). L'entrée `diagnostic` fait le contrôle sans rien publier de B' : structure et décodage du dernier
+LI AFA et du dernier CLM, image composée aussi avec le masque (au journal, par zone, la part des points dont l'opacité
+baisse et la baisse moyenne ; en artefact du passage, trois jours, les planches avec et sans masque sur la Méditerranée et
+la zone fine, et la tuile d'éclairs du niveau 1 la plus fournie, décodée). Les deux produits du Data Store (sur la
 grille de 2 km de FCI) se trouvent par la recherche publique, à la fenêtre exacte (leur nom porte l'heure de création), puis
 se téléchargent avec le compte (`satellite_eclairs.py`). Éclairs LI AFA (`EO:EUM:DAT:0687`, environ 0,5 Mo par 10 minutes,
 en ligne vers H + 10 min 45 s) : somme des deux fichiers de H - 10 à H + 10 (éclairs en 20 min), chaque pixel au point le
