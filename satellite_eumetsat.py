@@ -342,12 +342,13 @@ class Connexion:
         raise ErreurDataStore("téléchargement : trop de redirections")
 
 
-def read_rain(moment, connexion, log=print, last=True, describe=None):
+def read_rain(moment, connexion, log=print, last=True, describe=None, quiet_missing=False):
     """La pluie H40B de l'image [moment] (satellite_pluie.Pluie), ou None : pas de compte, connexion ou fichier en échec,
     pluie illisible. Pas encore au Data Store (404) : PAS_ENCORE si [last] est faux (redemandée plus tard), None sinon.
     Jamais d'exception : l'image part alors sans pluie. D'une erreur imprévue, seul le type est journalisé (son message
     pourrait porter une réponse du Data Store). [describe] : appelé avec les octets du fichier téléchargé, avant le
-    décodage (diagnostic de structure, satellite_pluie.describe)."""
+    décodage (diagnostic de structure, satellite_pluie.describe). [quiet_missing] : un 404 rend None sans ligne au journal
+    (rattrapage de la pluie, qui dit lui-même ce qu'il fait)."""
     if connexion is None:
         log("  pluie : secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents, image sans pluie")
         return None
@@ -364,6 +365,8 @@ def read_rain(moment, connexion, log=print, last=True, describe=None):
         log(f"  pluie : Data Store en échec ({type(error).__name__}), image sans pluie")
         return None
     if data is None:
+        if quiet_missing:
+            return None
         if not last:
             log(f"  pluie : {moment:%H:%M} pas encore au Data Store, redemandée après la lecture d'EUMETView")
             return PAS_ENCORE
