@@ -239,10 +239,10 @@ def test_heures_gardees():
     assert sat.kept(t("2026-12-02T06:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T13:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T12:00"), newest) == (False, False)  # 72 h 40 min
-    window = [newest - k * sat.PAS for k in range(36)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
+    window = [newest - k * sat.PAS for k in range(18)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
     coarse = [m for m in window if sat.kept(m, newest)[0]]
-    assert len([m for m in window if sat.kept(m, newest)[1]]) == 36
-    assert len(coarse) == 36 + 66
+    assert len([m for m in window if sat.kept(m, newest)[1]]) == 18  # 18 images à 20 minutes sur 6 h
+    assert len(coarse) == 18 + 66
 
 
 def test_manifeste_coherent_avec_les_fichiers():
@@ -1428,13 +1428,13 @@ def test_rattrapage_selon_l_horloge_passee_au_passage(tmp_path, monkeypatch):
     """Le temps qui reste avant l'image suivante se lit sur l'horloge du passage (avant : dt.datetime.now, l'essai de bout en
     bout échouait aux minutes x6 à x9)."""
     newest = t("2026-12-02T12:40")
-    for late, catch_up in ((21, True), (28, False), (26, True)):
+    for late, catch_up in ((21, True), (38, False), (35, True)):
         api, _, args = end_to_end(tmp_path / f"r{late}", monkeypatch, newest)
         clock = lambda late=late: newest + dt.timedelta(minutes=late)  # noqa: E731
         assert sat.run_pass(args, log=lambda *_: None, clock=clock) == 0
         puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
-        # 12:40 paraît vers 12:57 ; la suivante, 12:50, au plus tôt à 13:07 min 30 s : à 13:01 ou 13:06, il reste le temps
-        # d'un rattrapage ; à 13:08, non.
+        # 12:40 paraît vers 13:00 ; la suivante, 13:00, au plus tôt à 13:17 min 30 s : à 13:01 ou 13:15, il reste le temps
+        # d'un rattrapage ; à 13:18, non.
         assert puts == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL] * (2 if catch_up else 1), late
 
 
@@ -1481,12 +1481,12 @@ def test_panne_exterieure_echec_seulement_apres_80_minutes(tmp_path, monkeypatch
 
 def test_manifeste_de_72_heures_liste_les_heures_des_niveaux_fins():
     newest = t("2026-12-02T12:40")
-    fine = [newest - k * sat.PAS for k in range(36)]
+    fine = [newest - k * sat.PAS for k in range(18)]  # 18 images à 20 minutes
     hourly = [m for m in (t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)) if sat.kept(m, newest)[0]]
     main = full_state(fine + hourly, levels=(0, 1)) | full_state(fine, levels=(2,))
     fin = full_state(fine + hourly, levels=(5,)) | full_state(fine, levels=(3, 4))
     app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ORDRE_ENVOI})
-    assert len(app["times"]) == 102
+    assert len(app["times"]) == 84  # 18 + 66 heures rondes
     by_level = {lv["id"]: lv for lv in app["levels"]}
     for level in (0, 5, 1):
         assert "times" not in by_level[level]
@@ -1704,20 +1704,38 @@ def test_eumetview_en_retard_annonce_et_capacites_au_journal(capsys):
 
 
 def test_reprise_apres_une_panne_d_eumetview_l_image_la_plus_recente_d_abord(tmp_path, monkeypatch):
-    """Après une heure d'arrêt d'EUMETView, ses capacités listent 8 h 50 : le passage traite 8 h 50 (pas 7 h 50, la suivante
-    de la dernière publiée), puis, s'il reste du temps, rattrape la plus récente des manquées (8 h 40), jamais la plus vieille."""
+    """Après une heure d'arrêt d'EUMETView, ses capacités listent 8 h 50 : le passage traite le créneau de 20 minutes le plus
+    récent, 8 h 40 (pas 8 h 00, le suivant de la dernière publiée, ni 8 h 50, hors de la cadence), puis, s'il reste du temps,
+    rattrape la plus récente des manquées (8 h 20), jamais la plus vieille."""
     api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T07:40"))
     assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:01")) == 0
     seen_now = [t("2026-12-03T08:50")]
-    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: seen_now[0] if seen_now[0] >= moment else None)
+    asked = []
+
+    def wait_for(moment, deadline, **kw):
+        asked.append(moment)
+        return seen_now[0] if seen_now[0] >= moment else None
+
+    monkeypatch.setattr(lecture, "wait_for", wait_for)
     VUS.clear()
     assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:08")) == 0
-    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T08:50"), t("2026-12-03T08:40")]
-    # Plus de temps pour un rattrapage (la suivante paraît bientôt) : l'image la plus récente seule.
-    seen_now[0] = t("2026-12-03T09:20")
+    assert asked == [t("2026-12-03T08:00")]
+    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T08:40"), t("2026-12-03T08:20")]
+    # Plus de temps pour un rattrapage (la suivante, 9 h 40, paraît au plus tôt à 9 h 57 min 30 s) : l'image seule.
+    seen_now[0] = t("2026-12-03T09:30")
     VUS.clear()
-    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:47")) == 0
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:57")) == 0
     assert [moment for moment, _, _ in VUS] == [t("2026-12-03T09:20")]
+
+
+def test_cadence_de_20_minutes_et_attente_courte():
+    """Une image toutes les 20 minutes (:00, :20, :40) ; le passage n'attend que 4 minutes (le minuteur le lance quand l'image
+    doit être là). Une image à :10, :30 ou :50 publiée avant le passage à 20 minutes compte pour son créneau : la suivante
+    demandée est le créneau d'après, jamais une heure hors de la cadence."""
+    assert sat.PAS == dt.timedelta(minutes=20) and sat.ATTENTE == 240
+    assert [sat.slot(t(f"2026-12-03T08:{m:02d}")).minute for m in (0, 10, 19, 20, 39, 40, 50, 59)] == [0, 0, 0, 20, 20, 40, 40, 40]
+    assert sat.slot(t("2026-12-03T07:50")) + sat.PAS == t("2026-12-03T08:00")
+    assert sat.H40B_PAS == dt.timedelta(minutes=10)  # H40B reste aux 10 minutes pour le diagnostic
 
 
 class DiagConnexion:
@@ -1793,3 +1811,14 @@ def test_diagnostic_tourne_meme_sans_image_nouvelle(tmp_path, monkeypatch):
     monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
     assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:48")) == 0
     assert connexion.asked == []
+
+
+def test_fond_nourri_trois_fois_par_jour_a_20_minutes():
+    """À 20 minutes, chaque nœud du fond (heure de la journée) est nourri par 3 images par jour (H - 20, H, H + 20), contre 6
+    à 10 minutes : SEUIL_FOND (12 images, gardé en images) demande quatre jours au lieu de deux."""
+    day = [t("2026-12-03T00:00") + k * sat.PAS for k in range(72)]
+    fed = [0] * calc.KNOTS
+    for moment in day:
+        fed[calc.knots_around(moment)[3]] += 1
+    assert fed == [3] * calc.KNOTS
+    assert sat.SEUIL_FOND / 3 == 4

@@ -19,11 +19,14 @@
 // qu'aucun n'a commencé depuis ECART_STATIONS_MINUTES, quel que soit son déclencheur (la planification de GitHub, gardée en
 // secours, comprise) : les deux voies ne se doublent pas. Une erreur de l'un des deux ne retient pas l'autre.
 //
-// Il lance enfin satellite.yml (le satellite composé, une image de Meteosat toutes les 10 minutes), par ses propres décisions :
-// EUMETView publie l'image de l'heure nominale H vers H + 20 min 30 s, donc vers :x0 min 30 s ; le tour de :x0 lance un passage
-// qui attend l'image (capacités relues toutes les 15 s dans le passage, pas ici : le Worker n'a que 10 ms de calcul par tour).
-// Règle : aucun passage en attente ou en cours, et aucun commencé depuis ECART_SATELLITE_MINUTES, quel que soit son déclencheur ;
-// le tour de :x5 ne relance donc que si celui de :x0 n'a rien lancé. Une erreur de l'un des trois ne retient pas les autres.
+// Il lance enfin satellite.yml (le satellite composé, une image de Meteosat toutes les 20 minutes, heures nominales :00, :20 et
+// :40 ; décision du 3 décembre 2026 pour alléger la charge de GitHub Actions), par ses propres décisions : EUMETView publie
+// l'image de l'heure nominale H entre H + 17 min 30 s et H + 24 min (le plus souvent vers H + 20) ; le minuteur ne lance un
+// passage que quand elle doit être là, aux tours de H + 20 et H + 25 (minutes :00, :05, :20, :25, :40, :45 de l'heure UTC,
+// FENETRE_SATELLITE), et le passage l'attend 4 minutes au plus (capacités relues toutes les 15 s dans le passage, pas ici : le
+// Worker n'a que 10 ms de calcul par tour). Règle : dans la fenêtre, aucun passage en attente ou en cours, et aucun commencé
+// depuis ECART_SATELLITE_MINUTES, quel que soit son déclencheur ; le tour de H + 25 ne relance donc que si celui de H + 20 n'a
+// rien lancé. Une erreur de l'un des trois ne retient pas les autres.
 //
 // Secrets du Worker (rangés par l'utilisateur, jamais dans le dépôt) : GITHUB_TOKEN (jeton limité au dépôt de
 // l'atelier, droit Actions en lecture et écriture) et DEPOT ("propriétaire/nom" du dépôt).
@@ -34,9 +37,13 @@ export const MAX_ESSAIS = 2;
 export const FENETRE_HEURES = 12;
 export const ATTENTE_MINUTES = 30;
 export const ECART_STATIONS_MINUTES = 25;
-// Un passage du satellite dure de 4 à 9 minutes (attente de l'image comprise) ; 8 minutes séparent deux lancements au moins : le
-// tour de :x5 ne double pas celui de :x0, celui de :y0 suit.
+// Un passage du satellite dure de 1 à 8 minutes (attente de l'image, 4 minutes au plus, comprise) ; 8 minutes séparent deux
+// lancements au moins : le tour de H + 25 ne double pas celui de H + 20.
 export const ECART_SATELLITE_MINUTES = 8;
+// Cadence du satellite et fenêtre de lancement, en minutes après l'heure nominale (bornes comprises) : les tours de H + 20 et
+// H + 25 (le cron de cinq minutes tombe sur :00, :05, :20, :25, :40 et :45 pour H = :40, :00 et :20).
+export const CADENCE_SATELLITE_MINUTES = 20;
+export const FENETRE_SATELLITE = [20, 29];
 export const ATTENTE_SAUTE_MINUTES = 60;
 // Fenêtres des relevés, en minutes de l'heure UTC, bornes comprises : de :20 à :34 et de :50 à :04 (le DWD publie l'heure H de 2
 // à 40 minutes après H ; le cron de cinq minutes tombe sur :20, :25, :30 et :50, :55, :00).
@@ -132,6 +139,11 @@ export function deciderSatellite({ passages, maintenant }) {
     .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at))[0];
   if (dernier && dernier.conclusion === "skipped" && maintenant.getTime() - Date.parse(dernier.created_at) < ATTENTE_SAUTE_MINUTES * 60e3) {
     return { action: "rien", raison: `dernier passage sauté (Cloudflare pas allumé) : un essai par ${ATTENTE_SAUTE_MINUTES} min` };
+  }
+  // Minutes depuis la dernière heure nominale de la cadence, comptées depuis l'heure ronde : H + 20 tombe sur :00, :20 ou :40.
+  const apres = CADENCE_SATELLITE_MINUTES + (maintenant.getUTCMinutes() % CADENCE_SATELLITE_MINUTES);
+  if (apres < FENETRE_SATELLITE[0] || apres > FENETRE_SATELLITE[1]) {
+    return { action: "rien", raison: `hors de la fenêtre de parution (H + ${FENETRE_SATELLITE[0]} à H + ${FENETRE_SATELLITE[1]} min)` };
   }
   const enCours = passages.find((p) => EN_COURS.has(p.status));
   if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };

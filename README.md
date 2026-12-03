@@ -417,7 +417,8 @@ une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `
 
 ## Le satellite (Meteosat 12, EUMETView et Data Store)
 
-Une image toutes les 10 minutes : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
+Une image toutes les 20 minutes (heures nominales :00, :20 et :40 ; EUMETView en publie toutes les 10 minutes, une sur deux est
+prise pour alléger la charge de GitHub Actions, décision du 3 décembre 2026) : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
 tel quel) et la pluie estimée H40B du H SAF (bleu, racine jusqu'à 60 mm/h), en tuiles de 375 mailles (376 points), RVB sans
 alpha. Le contrat (zones, niveaux, codage, manifeste) est la note `format-tuiles-satellite.md`, tenue à côté de l'application.
 Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `satellite_calcul.py` (géométrie, recette, fond),
@@ -425,12 +426,14 @@ Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `sate
 `satellite_envoi.py` (envoi direct sur Cloudflare). Essais : `test_satellite.py` et `minuteur.test.mjs`.
 
 **Le passage** (`.github/workflows/satellite.yml`, à part de `vent.yml`, un seul à la fois). Le minuteur le lance quand aucun
-passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`) ; si le dernier passage a été
-sauté (Cloudflare pas allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
+passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`), et seulement quand l'image
+doit être là : aux tours de H + 20 et H + 25 min pour les heures nominales :00, :20 et :40 (tours de :00, :05, :20, :25, :40 et
+:45) ; celui de H + 25 ne relance que si celui de H + 20 n'a rien lancé. Si le dernier passage a été sauté (Cloudflare pas
+allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
 30 s et H + 24 min 20 s (dix images relevées le 2 décembre 2026, le plus souvent vers 19 à 20 min ; le visible paraît parfois
 avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi` et de `vis06_hrfi` toutes les 15 secondes
-(avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, et prend la plus récente des heures présentes
-dans toutes les couches attendues. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
+(avec un paramètre qui évite le cache de 120 s du serveur), 4 minutes au plus, et prend la plus récente des heures présentes
+dans toutes les couches attendues, ramenée à son créneau de 20 minutes ; sans image, il sort en succès avec une ligne au journal. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
 minutes de retard sur celle de l'infrarouge. La nuit, sa dernière image est celle du soir : il n'est ni attendu ni lu. Le
 soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se couche pas en décembre. Puis le passage :
 
@@ -456,7 +459,7 @@ soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se co
 7. rattrape une image manquée des 6 dernières heures si le temps qui reste avant la parution de l'image suivante suffit pour une
    image comme celle qui vient d'être faite (avec une marge).
 
-Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
+Heures publiées : les 18 images à 20 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
 liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 0,08° et 1 (ces trois niveaux omettent
 `times` : toutes les images). Le manifeste range les niveaux du plus grossier au plus fin et donne la zone de la grille de
 H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image vraiment absente chez
@@ -467,7 +470,7 @@ fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tui
 `format-tuiles-satellite-exemple.json` (deux vraies images de nuit) et `format-tuiles-satellite-exemple-72h.json` (102 images,
 synthétique), à côté de l'application.
 
-**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
+**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 4
 minutes, EUMETView lui-même en retard de plus de 45 minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
 sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
 de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
@@ -511,8 +514,8 @@ température à 2 m d'ICON (famille `air`, lue dans l'index de Cloudflare ; en s
 plus), suivi vers le haut : le fond du moment vaut T2m + D. C'est la correction de dérive voulue par le contrat. Au départ, un
 point inconnu prend D = 0 (le fond vaut T2m) et son visible ne prend une première valeur que là où l'infrarouge dit "clair" :
 un nuage présent aux premières images n'est pas appris comme du sol. Chaque nœud compte ses images (`etat.json`, `fond`) ;
-l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (deux jours environ,
-`fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
+l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (quatre jours environ à une image
+toutes les 20 minutes, trois images par nœud et par jour ; deux jours à 10 minutes ; `fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
 
 Poids : deux octets par point et par nœud, environ 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré :
 32 Mo). Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout
