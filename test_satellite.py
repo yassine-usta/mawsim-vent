@@ -2055,8 +2055,7 @@ def test_rattrapage_de_la_pluie_pas_encore_parue_et_gardes():
     assert app["rain_fill"]["times"] == []
     assert sat.owner("/r/202612031200/3/1-2.png") == sat.WORKER_FIN and sat.owner("/r/202612031200/0/1-2.png") == sat.WORKER_PRINCIPAL
     for worker in sat.ORDRE_ENVOI:  # r/ servi immuable, comme s/
-        assert "/r/*
-" + sat.IMMUABLE in sat.EN_TETES[worker]
+        assert "/r/*\n" + sat.IMMUABLE in sat.EN_TETES[worker]
 
 
 def test_rattrapage_de_la_pluie_dans_un_passage_sans_image(tmp_path, monkeypatch):
