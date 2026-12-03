@@ -362,6 +362,26 @@ def add_stations(index, live, suffix, read=read_json):
         index.setdefault("layers", {})["stations"] = entry
 
 
+RELIEF_WORKER = PREFIXE + "relief"  # la première partie du relief (relief.py) : elle sert aussi relief.json, qui nomme les autres
+
+
+def add_relief(index, live, suffix, read=read_json):
+    """L'entrée "relief" de l'index : l'adresse du Worker qui sert le manifeste du relief de la terre seule (relief.py, relief.yml,
+    fait une fois et lancé à la main). Comme les stations, elle est écrite quand le manifeste répond et reprise de l'index en ligne
+    quand il ne répond pas ce soir-là ; tant qu'il n'existe pas, il n'y a pas d'entrée (l'app garde alors les tuiles d'AWS). Le
+    manifeste dit les parties (Worker, zooms, bornes) ; l'index n'en porte que l'adresse et la mention de la source."""
+    base = base_url(RELIEF_WORKER, suffix)
+    try:
+        manifest = read(base + "relief.json")
+        if manifest.get("kind") != "relief" or not manifest.get("parts"):
+            raise ValueError("manifeste du relief illisible")
+        entry = {"kind": "relief", "base": base, "latest": "relief.json", "source": manifest.get("source", ""), "kept": True}
+    except Exception:
+        entry = get_entry(live, "relief")
+    if entry:
+        index.setdefault("layers", {})["relief"] = entry
+
+
 SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 10 minutes par satellite.py
 
 
@@ -527,6 +547,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
         add_satellite(index, live, suffix, read)
+        add_relief(index, live, suffix, read)
     print_report(families, carried)
 
     if options.sans_envoi:

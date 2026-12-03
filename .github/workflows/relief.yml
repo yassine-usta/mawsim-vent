@@ -1,0 +1,166 @@
+# Le relief de la terre seule : des tuiles d'altitude (codage Terrarium) faites une fois depuis celles d'AWS et les côtes
+# d'OpenStreetMap, sans la mer, et publiées sur Cloudflare (relief.py, relief_publier.py ; README, "Le relief").
+#
+# Lancé à la main seulement (onglet Actions, "Relief", "Run workflow") : le relief ne change pas d'un calcul d'ICON à l'autre, et
+# un lancement refait tout. Pas de calendrier.
+#
+# Trois temps :
+#   - plan : lit les polygones de terre, compte les tuiles de terre de chaque zoom et de chaque couche (LAYERS de relief.py), les
+#     découpe en parties d'au plus 14 500 fichiers (un Worker de Cloudflare par partie) et écrit plan.json ;
+#   - fabriquer : une partie par tâche de la matrice (toutes sauf la première), en parallèle ; chaque tâche fabrique ses tuiles et envoie
+#     son Worker (mawsim-relief-2, -3...). Les parties de zoom 10 lisent les polygones complets (un téléchargement de 950 Mo) ;
+#   - premiere : la première partie, qui sert aussi le manifeste relief.json, EN DERNIER : l'app ne le voit qu'une fois toutes les autres
+#     en ligne. Puis la prochaine publication de l'index (vent.yml, publier.py add_relief) écrit l'entrée fixe `layers.relief`.
+#
+# Rien de propre au compte dans ce dépôt : les secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID et CLOUDFLARE_SOUS_DOMAINE, comme
+# vent.yml. Avec "essai" coché, les tuiles sont faites et rangées, rien n'est envoyé.
+name: Relief
+
+on:
+  workflow_dispatch:
+    inputs:
+      essai:
+        description: Fabriquer et ranger sans rien envoyer à Cloudflare
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: relief
+  cancel-in-progress: false
+
+env:
+  DONNEES: donnees-osm
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    outputs:
+      matrice: ${{ steps.matrice.outputs.matrice }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-relief.txt
+
+      - run: pip install --quiet -r requirements-relief.txt
+
+      # Les polygones de terre d'OpenStreetMap (ODbL) : les simplifiés (24 Mo, zooms 0 à 9) et les complets (950 Mo, zoom 10).
+      - name: Télécharger les polygones de terre
+        run: python relief.py telecharger --dossier "$DONNEES" --complets
+
+      - name: Planifier les parties
+        run: python relief.py plan --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --sortie plan.json
+
+      - name: Matrice des parties
+        id: matrice
+        run: echo "matrice=$(python relief.py matrice plan.json)" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: plan
+          path: plan.json
+          retention-days: 7
+          if-no-files-found: error
+
+  fabriquer:
+    needs: plan
+    if: fromJSON(needs.plan.outputs.matrice).include[0] != null
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrice) }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-relief.txt
+
+      - run: pip install --quiet -r requirements-relief.txt
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - run: npm ci --prefix cloudflare --no-audit --no-fund
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+
+      - name: Télécharger les polygones de terre
+        run: python relief.py telecharger --dossier "$DONNEES" ${{ matrix.polygones == 'complets' && '--complets' || '' }}
+
+      - name: Fabriquer la partie ${{ matrix.numero }}
+        run: python relief.py fabriquer plan.json ${{ matrix.numero }} --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --sortie tuiles
+
+      - name: Publier ${{ matrix.worker }}
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+          ESSAI: ${{ inputs.essai }}
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          if [ "$ESSAI" = "true" ]; then SANS="--sans-envoi"; else SANS=""; fi
+          python relief_publier.py plan.json ${{ matrix.numero }} tuiles --dossier envoi $SANS
+
+  premiere:
+    needs: [plan, fabriquer]
+    # Après toutes les autres parties (réussies, ou aucune à faire) : le manifeste ne cite que des Workers en ligne.
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.fabriquer.result == 'success' || needs.fabriquer.result == 'skipped') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-relief.txt
+
+      - run: pip install --quiet -r requirements-relief.txt
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - run: npm ci --prefix cloudflare --no-audit --no-fund
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: plan
+
+      - name: Télécharger les polygones de terre
+        run: python relief.py telecharger --dossier "$DONNEES"
+
+      - name: Fabriquer la partie 1
+        run: python relief.py fabriquer plan.json 1 --simplifies "$DONNEES/simplifies" --sortie tuiles
+
+      - name: Publier mawsim-relief et le manifeste
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+          ESSAI: ${{ inputs.essai }}
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          if [ "$ESSAI" = "true" ]; then SANS="--sans-envoi"; else SANS=""; fi
+          python relief_publier.py plan.json 1 tuiles --dossier envoi $SANS
