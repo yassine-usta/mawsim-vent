@@ -12,10 +12,12 @@ le nord en haut, à trois finesses :
 
 La mer et le feu ajoutent un niveau 3 au douzième de degré (voir mer.py et feu.py).
 """
+import concurrent.futures
 import datetime as dt
 import json
 import os
 import shutil
+import threading
 import time
 import urllib.error
 import urllib.request
@@ -123,10 +125,37 @@ def coarser(field, factor, peak=False):
     return np.max(windows, axis=0) if peak else np.mean(windows, axis=0)
 
 
+# L'encodage des PNG (zlib au niveau 9, optimize=True) fait l'essentiel du temps de calcul de l'atelier : 19 ms par tuile
+# sur un fil, mesuré le 3 décembre 2026, contre moins d'une milliseconde pour tout le reste d'une tuile. Il se fait donc sur
+# WRITERS fils partagés par tout le passage (Pillow lâche le verrou de Python pendant l'encodage) : les mêmes octets qu'un
+# seul fil. (Une mémoire des tuiles uniformes, le soleil la nuit ou les précipitations à sec, a été essayée et laissée :
+# zlib les encode en 0,5 ms.)
+WRITERS = max(1, min(8, os.cpu_count() or 2))
+_pool = None
+_pool_lock = threading.Lock()
+
+
+def writer_pool():
+    """Les fils d'encodage du passage, créés à la première tuile."""
+    global _pool
+    with _pool_lock:
+        if _pool is None:
+            _pool = concurrent.futures.ThreadPoolExecutor(WRITERS, thread_name_prefix="png")
+        return _pool
+
+
+def save_png(rgb, path):
+    """Écrit la tuile ([rgb] : lignes du sud au nord ; dans l'image, le nord est en haut) ; rend son poids."""
+    Image.fromarray(rgb[::-1], "RGB").save(path, optimize=True)
+    return os.path.getsize(path)
+
+
 def write_tiles(channels_of, native, folder, levels=LEVELS):
     """Écrit les tuiles de chaque niveau d'une heure pour une famille de grandeurs ([channels_of] rend ses trois
-    octets par point pour une maille donnée) ; rend le nombre de tuiles et leur poids."""
-    count = size = 0
+    octets par point pour une maille donnée) ; rend le nombre de tuiles et leur poids. Les PNG sont encodés par les fils
+    partagés (writer_pool) : les mêmes octets qu'un seul fil."""
+    jobs = []
+    pool = writer_pool()
     for level, step in enumerate(levels):
         factor = int(round(step / native))
         if factor < 1:
@@ -141,8 +170,6 @@ def write_tiles(channels_of, native, folder, levels=LEVELS):
                 part = (slice(row * CELLS, (row + 1) * CELLS + 1), slice(col * CELLS, (col + 1) * CELLS + 1))
                 rgb = np.dstack([layer[part] for layer in layers])
                 # Ligne 0 du fichier : le sud. Dans l'image, le nord est en haut.
-                path = os.path.join(folder, str(level), f"{row}-{col}.png")
-                Image.fromarray(rgb[::-1], "RGB").save(path, optimize=True)
-                count += 1
-                size += os.path.getsize(path)
-    return count, size
+                jobs.append(pool.submit(save_png, rgb, os.path.join(folder, str(level), f"{row}-{col}.png")))
+    sizes = [job.result() for job in jobs]
+    return len(sizes), sum(sizes)

@@ -25,7 +25,9 @@ Une famille horaire est un module de familles/ qui expose, en plus de NAME et LA
 et la famille lit dans [frame] les grandeurs qu'elle veut : frame.raw("temperature_2m") rend la grille, ou None si
 cette heure ne l'a pas.
 """
+import concurrent.futures
 import datetime as dt
+import itertools
 import os
 import time
 
@@ -205,6 +207,10 @@ def open_hour(ctx, valid, origin):
         raise
 
 
+# Heures en cours à la fois (voir run_hours ; même règle que source_modeles.HOURS_IN_FLIGHT).
+HOURS_IN_FLIGHT = 2
+
+
 def run_hours(ctx, families):
     """Prépare les heures du plan pour toutes les [families] horaires, une seule lecture du modèle par heure. Rend
     {nom de la famille: heures préparées}."""
@@ -213,7 +219,10 @@ def run_hours(ctx, families):
     print(f"Modèle {ctx.model} ({ctx.dataset}), calcul du {ctx.run:%d/%m/%Y à %H h} UTC, {len(schedule.times)} heures"
           f" à préparer (dont {len(schedule.older)} du calcul précédent).", flush=True)
     done = {family.NAME: [] for family in families}
-    for valid, origin in schedule.times:
+
+    def one_hour(valid, origin):
+        """Une heure : (familles écrites, tuiles, octets, octets lus, secondes), ou None si le calcul précédent ne l'a
+        plus."""
         hour_started = time.time()
         try:
             reader, downloaded, local = open_hour(ctx, valid, origin)
@@ -222,15 +231,16 @@ def run_hours(ctx, families):
                 raise
             # Le calcul précédent n'est plus en ligne pour cette heure : la semaine s'arrête plus tôt, sans échec.
             print(f"  {valid:%d/%m %H h} : introuvable dans le calcul précédent ({error}), heure laissée", flush=True)
-            continue
+            return None
         count = size = 0
+        written = []
         try:
             try:
                 frame = Frame(reader, valid, origin, ctx.model)
                 for family in families:
                     result = family.write_hour(ctx, frame)
                     if result is not None:
-                        done[family.NAME].append(valid)
+                        written.append(family.NAME)
                         count, size = count + result[0], size + result[1]
             finally:
                 reader.close()
@@ -239,12 +249,27 @@ def run_hours(ctx, families):
                 os.remove(local)
         # Une grandeur hors de NATIVE_FIELDS est lue après l'ouverture : on compte tout ce qui est arrivé.
         downloaded = max(downloaded, getattr(reader, "downloaded", 0))
-        ctx.shared["tiles"] = ctx.shared.get("tiles", 0) + count
-        ctx.shared["weight"] = ctx.shared.get("weight", 0) + size
-        ctx.shared["downloaded"] = ctx.shared.get("downloaded", 0) + downloaded
-        if count:
-            print(f"  {valid:%d/%m %H h} : {count} tuiles, {size / 1024:.0f} Ko, {downloaded / 1048576:.1f} Mo lus,"
-                  f" {time.time() - hour_started:.0f} s ({time.time() - started:.0f} s en tout)", flush=True)
+        return written, count, size, downloaded, time.time() - hour_started
+
+    # La première heure seule (elle remplit les caches : poids du regrillage, CAMS), puis HOURS_IN_FLIGHT heures à la fois :
+    # pendant qu'une heure encode ses tuiles (outils.writer_pool), la suivante se télécharge et se regrille. Mêmes tuiles,
+    # mêmes octets ; les résultats et le journal arrivent dans l'ordre des heures.
+    times = list(schedule.times)
+    first = [one_hour(*times[0])] if times else []
+    with concurrent.futures.ThreadPoolExecutor(max(1, HOURS_IN_FLIGHT), thread_name_prefix="heure") as pool:
+        results = itertools.chain(first, pool.map(lambda item: one_hour(*item), times[1:]))
+        for (valid, origin), result in zip(times, results):
+            if result is None:
+                continue
+            written, count, size, downloaded, seconds = result
+            for name in written:
+                done[name].append(valid)
+            ctx.shared["tiles"] = ctx.shared.get("tiles", 0) + count
+            ctx.shared["weight"] = ctx.shared.get("weight", 0) + size
+            ctx.shared["downloaded"] = ctx.shared.get("downloaded", 0) + downloaded
+            if count:
+                print(f"  {valid:%d/%m %H h} : {count} tuiles, {size / 1024:.0f} Ko, {downloaded / 1048576:.1f} Mo lus,"
+                      f" {seconds:.0f} s ({time.time() - started:.0f} s en tout)", flush=True)
     for family in families:
         if getattr(family, "ESSENTIAL", False) and len(done[family.NAME]) < max(1, schedule.from_run // 2):
             raise SystemExit("Moins de la moitié des heures a pu être préparée : rien n'est publié.")
