@@ -1386,6 +1386,45 @@ def test_visible_attendu_d_apres_ses_capacites_et_non_le_soleil():
     assert found is None
 
 
+def test_capacites_du_visible_illisibles_veulent_dire_visible_non_attendu():
+    """Une panne des capacités du seul visible ne bloque rien : jamais lues pendant cette attente, le visible n'est pas
+    attendu et l'heure de l'infrarouge est rendue à la première relecture ; lues une fois puis illisibles, la dernière
+    heure lue est reprise. Aucune n'est comptée comme relecture illisible (réservé à l'infrarouge)."""
+    IR, VIS = lecture.INFRAROUGE, lecture.VISIBLE
+
+    def opener_with(visible_times):
+        calls = {"vis": 0}
+
+        def opener(url, timeout=60):
+            if "/vis06_hrfi/" in url:
+                calls["vis"] += 1
+                if calls["vis"] > len(visible_times):
+                    raise OSError("capacités du visible en panne")
+                return Reponse(f'<Dimension name="time" default="{visible_times[calls["vis"] - 1]}:00Z" units="ISO8601">'.encode())
+            return Reponse(b'<Dimension name="time" default="2026-12-02T12:40:00Z" units="ISO8601">')
+
+        return opener
+
+    def wait(opener, moment="2026-12-02T12:40", deadline=2000):
+        now, report = [1000.0], {}
+        found = lecture.wait_for(t(moment), deadline=deadline, pause=15, opener=opener, clock=lambda: now[0],
+                                 sleep=lambda s: now.__setitem__(0, now[0] + s), layers=(IR, VIS), report=report)
+        return found, report
+
+    # De jour, visible jamais lisible : l'infrarouge seul est attendu, son heure rendue tout de suite.
+    found, report = wait(opener_with([]))
+    assert found == t("2026-12-02T12:40") and report["attendues"] == (IR,) and report["lectures"] == 1
+    assert report["illisibles"] == 0 and VIS not in report["dernieres"]
+    # Visible lu une fois en retard d'une image (attendu), puis illisible : sa dernière heure lue est reprise, donc il
+    # reste attendu et l'échéance passe sans image plutôt que de rendre une heure sans le visible.
+    found, report = wait(opener_with(["2026-12-02T12:30"]), deadline=1040)
+    assert found is None and report["attendues"] == (IR, VIS) and report["dernieres"][VIS] == t("2026-12-02T12:30")
+    assert report["illisibles"] == 0 and report["lectures"] > 1
+    # Visible lu à l'heure puis illisible aux relectures suivantes : rien ne bloque, l'heure est rendue.
+    found, report = wait(opener_with(["2026-12-02T12:40"]))
+    assert found == t("2026-12-02T12:40") and report["attendues"] == (IR, VIS)
+
+
 def test_lecture_sans_visible_et_visible_voisin_quand_il_est_produit():
     piece, _, calls = fake_reads()
     night = sat.read_inputs(t("2026-12-02T22:30"), visible=False, read_piece=piece, log=lambda *_: None)

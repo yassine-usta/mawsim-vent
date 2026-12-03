@@ -335,6 +335,29 @@ def test_a_kept_family_is_carried_from_the_online_index(site, tmp_path, suffix):
     assert "mawsim-relief" not in wrangler.sent
 
 
+def test_satellite_entry_follows_fond_pret_through_cloudflare_even_after_carry_kept(site, tmp_path, suffix):
+    """L'entrée "satellite" en ligne porte "kept" : carry_kept la remet dans l'index. Un fond pas prêt (etat.json lisible,
+    "fond_pret" faux) doit quand même l'en retirer, en passant par cloudflare() entier ; prêt, elle est écrite ; Worker
+    muet, l'entrée en ligne est reprise telle quelle."""
+    base = publier.base_url(publier.SATELLITE_WORKER, SUFFIX)
+    online = {"kind": "satellite", "base": base, "manifest": "satellite.json", "kept": True, "ancienne": True}
+    live = {"run": "2026-11-21T00:00Z", "layers": {"satellite": online}}
+
+    def run(served, folder):
+        wrangler = FakeWrangler(served=dict(served))
+        opts = argparse.Namespace(dossier=str(tmp_path / folder), sans_envoi=False)
+        assert publier.cloudflare(site, opts, deploy=wrangler, live=live, read=wrangler.read) == 0
+        assert publier.SATELLITE_WORKER not in wrangler.sent  # jamais envoyé par ce passage
+        return published_index(opts.dossier)["layers"]
+
+    young = {base + "satellite.json": {"version": 1}, base + "etat.json": {"version": 1, "fond_pret": False}}
+    assert "satellite" not in run(young, "jeune")
+    ready = {base + "satellite.json": {"version": 1}, base + "etat.json": {"version": 1, "fond_pret": True}}
+    entry = run(ready, "pret")["satellite"]
+    assert entry["base"] == base and entry["kept"] is True and "ancienne" not in entry
+    assert run({}, "muet")["satellite"] == online
+
+
 # ---------------------------------------------------------------------------------------------------------------------
 # Les vagues, famille que Cloudflare seul sert (CLOUDFLARE_SEUL) : retirée de Pages, gardée en ligne quand elle manque, et
 # seule refusée quand elle dépasse la garde.
