@@ -147,11 +147,11 @@ class TestResample:
 
 
 class TestHeures:
-    def test_hourly_for_two_days_then_every_three_hours_from_the_vent_run(self):
+    def test_hourly_for_78_hours_then_every_three_hours_from_the_vent_run(self):
         times = source_cams.wanted_times(cams_latest()["valid_times"], at("2026-11-21T06:00"), outils.parse_time)
         assert times[0] == at("2026-11-21T06:00")  # les heures d'avant le vent sont passées
-        assert len([t for t in times if t <= at("2026-11-23T06:00")]) == 49
-        assert all(t.hour % 3 == 0 for t in times if t > at("2026-11-23T06:00"))
+        assert len([t for t in times if t <= at("2026-11-24T12:00")]) == 79  # 78 h après le calcul du vent, comme ICON
+        assert all(t.hour % 3 == 0 for t in times if t > at("2026-11-24T12:00"))
         assert times[-1] == at("2026-11-26T00:00")  # la dernière échéance de CAMS (120 h)
 
     def test_the_dust_is_three_hourly_whatever_the_horizon_and_the_uv_follows_the_plan(self, tmp_path, monkeypatch):

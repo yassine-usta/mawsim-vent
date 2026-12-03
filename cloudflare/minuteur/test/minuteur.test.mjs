@@ -467,3 +467,188 @@ test(`satellite : Cloudflare pas allumé (dernier passage sauté), un essai par 
   // Un passage réussi plus récent que le sauté : on relance normalement.
   assert.equal(deciderSatellite({ passages: [saute(30), passageSatellite(15, S(0))], maintenant: S(0) }).action, "lancer");
 });
+
+// --- modeles.yml : les modèles fins, une décision par modèle ----------------------------------------------------------------------------
+
+import { FENETRE_MODELES_HEURES, MODELES, PAGE_MODELES, calculCible, deciderModele, titreModele } from "../src/minuteur.js";
+
+const M = new Date("2026-12-03T10:00:00Z");
+const latest = (ref, completed = true) => ({ completed, reference_time: ref });
+const passageModele = (titre, minutes, status = "completed", conclusion = "success") => ({
+  display_title: `Modèles, ${titre}`, status, conclusion, created_at: new Date(M.getTime() - minutes * 60e3).toISOString(),
+});
+const decide = (cle, extra) => deciderModele({ cle, modele: MODELES[cle], passages: [], maintenant: M, ...extra });
+
+test("modèles : le titre d'un passage se lit, avec ou sans calcul", () => {
+  assert.deepEqual(titreModele("Modèles, ifs 2026-12-03T00:00Z"), { cle: "ifs", calcul: "2026-12-03T00:00Z", reste: "" });
+  assert.deepEqual(titreModele("Modèles, gfs 2026-12-03T00:00Z sans complément"), { cle: "gfs", calcul: "2026-12-03T00:00Z", reste: "sans complément" });
+  assert.deepEqual(titreModele("Modèles, icon2i"), { cle: "icon2i", calcul: null, reste: "" });
+  assert.equal(titreModele("Vent, icon 2026-12-03T00:00Z"), null);
+  assert.equal(titreModele(undefined), null);
+});
+
+test("modèles : le calcul visé suit les calculs pris de chaque modèle", () => {
+  assert.equal(calculCible(MODELES.ifs, latest("2026-12-03T00:00:00Z")), "2026-12-03T00:00Z");
+  // Calcul en cours : celui d'avant.
+  assert.equal(calculCible(MODELES.ifs, latest("2026-12-03T06:00:00Z", false)), "2026-12-03T00:00Z");
+  // ICON-EU toutes les 3 h : un calcul de 3 h ramène au principal de 0 h, complet ou non.
+  assert.equal(calculCible(MODELES.iconeu, latest("2026-12-03T03:00:00Z")), "2026-12-03T00:00Z");
+  assert.equal(calculCible(MODELES.iconeu, latest("2026-12-03T06:00:00Z", false)), "2026-12-03T00:00Z");
+  // ICON-2I : 0 et 12 h ; un calcul de 12 h en cours ramène à celui de 0 h.
+  assert.equal(calculCible(MODELES.icon2i, latest("2026-12-03T12:00:00Z", false)), "2026-12-03T00:00Z");
+  assert.equal(calculCible(MODELES.ifs, null), null);
+  assert.equal(calculCible(MODELES.ifs, { completed: true, reference_time: "illisible" }), null);
+});
+
+test("modèles : un calcul complet jamais publié est lancé avec sa clé", () => {
+  const d = decide("ifs", { latest: latest("2026-12-03T00:00:00Z") });
+  assert.equal(d.action, "lancer");
+  assert.equal(d.cle, "ifs 2026-12-03T00:00Z");
+});
+
+test("modèles : un passage réussi du même calcul (ou d'un plus récent) suffit", () => {
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("ifs 2026-12-03T00:00Z", 60)] }).action, "rien");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("ifs 2026-12-03T06:00Z", 60)] }).action, "rien");
+  // Le passage réussi d'un autre modèle ne compte pas.
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("gfs 2026-12-03T00:00Z", 60)] }).action, "lancer");
+  // Un passage réussi d'un calcul plus ancien : le nouveau part.
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T06:00:00Z"), passages: [passageModele("ifs 2026-12-03T00:00Z", 60)] }).action, "lancer");
+});
+
+test("modèles : un passage en cours du modèle fait attendre, celui d'un autre modèle non", () => {
+  for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
+    assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("ifs 2026-12-02T18:00Z", 3, status, null)] }).action, "attendre");
+  }
+  // Lancé à la main, sans calcul dans le titre : compté aussi.
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("ifs", 3, "in_progress", null)] }).action, "attendre");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [passageModele("gfs 2026-12-03T00:00Z", 3, "in_progress", null)] }).action, "lancer");
+});
+
+test(`modèles : pas plus de ${MAX_ESSAIS} essais pour un même calcul, ${ATTENTE_MINUTES} minutes entre deux`, () => {
+  const echec = (minutes) => passageModele("ifs 2026-12-03T00:00Z", minutes, "completed", "failure");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [echec(10)] }).action, "attendre");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [echec(ATTENTE_MINUTES + 1)] }).action, "lancer");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [echec(40), echec(100)] }).action, "abandon");
+});
+
+test("modèles : un calcul figé n'est pas lancé", () => {
+  const d = decide("arpege", { latest: latest("2026-12-02T12:00:00Z") });
+  assert.equal(d.action, "rien");
+  assert.match(d.raison, /figé/);
+  // ICON-2I : 27 heures.
+  assert.equal(decide("icon2i", { latest: latest("2026-12-02T12:00:00Z") }).action, "lancer");
+});
+
+test("modèles : GFS sans complément au même calcul part sans lui, puis repart quand le complément est prêt", () => {
+  let d = decide("gfs", { latest: latest("2026-12-03T00:00:00Z"), complement: latest("2026-12-02T18:00:00Z") });
+  assert.equal(d.action, "lancer");
+  assert.equal(d.cle, "gfs 2026-12-03T00:00Z sans complément");
+  // Publié sans complément, complément toujours en retard : rien.
+  const sans = passageModele("gfs 2026-12-03T00:00Z sans complément", 60);
+  d = decide("gfs", { latest: latest("2026-12-03T00:00:00Z"), complement: latest("2026-12-03T00:00:00Z", false), passages: [sans] });
+  assert.equal(d.action, "rien");
+  // Le complément est prêt : le même calcul repart, en entier.
+  d = decide("gfs", { latest: latest("2026-12-03T00:00:00Z"), complement: latest("2026-12-03T00:00:00Z"), passages: [sans] });
+  assert.equal(d.action, "lancer");
+  assert.equal(d.cle, "gfs 2026-12-03T00:00Z");
+  // Publié en entier : rien, même si le complément est illisible.
+  d = decide("gfs", { latest: latest("2026-12-03T00:00:00Z"), complement: null, passages: [passageModele("gfs 2026-12-03T00:00Z", 30)] });
+  assert.equal(d.action, "rien");
+});
+
+test("modèles : Cloudflare pas allumé, un essai par heure ; passages illisibles, rien", () => {
+  const saute = { ...passageModele("ifs 2026-12-03T00:00Z", 10), conclusion: "skipped" };
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [saute] }).action, "rien");
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: null }).action, "rien");
+  assert.equal(decide("ifs", { latest: null }).action, "rien");
+  // Passages mal datés : ignorés, pas de plantage.
+  assert.equal(decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [{ display_title: "Modèles, ifs 2026-12-03T00:00Z", status: "completed" }] }).action, "lancer");
+});
+
+function fauxServeursModeles({ passages = [], liste = 200, refus = [], latests = {}, autres = false }) {
+  const appels = [];
+  const repondre = (corps, status = 200) => new Response(JSON.stringify(corps), { status, headers: { "Content-Type": "application/json" } });
+  const indexVent = { run: "2026-12-03T00:00Z", layers: { dust: { run: "2026-12-03T00:00Z" }, uv: { run: "2026-12-03T00:00Z" } } };
+  globalThis.fetch = async (url, options = {}) => {
+    url = String(url);
+    appels.push({ url, options });
+    if (url.endsWith("/modele_essai/latest.json")) return repondre(icon("2026-12-03T06:00:00Z"));
+    if (url.endsWith("/cams_essai/latest.json")) return repondre(icon("2026-12-03T00:00:00Z"));
+    if (url.includes("/modeles.yml/runs?")) return liste !== 200 ? new Response("refus", { status: liste }) : repondre({ workflow_runs: passages });
+    if (url.includes("/runs?")) return repondre({ workflow_runs: [] });
+    if (url.endsWith("/modeles.yml/dispatches")) {
+      const cle = JSON.parse(options.body).inputs.modele;
+      return new Response(null, { status: refus.includes(cle) ? 403 : 204 });
+    }
+    if (url.endsWith("/dispatches")) return new Response(null, { status: 204 });
+    const jeu = url.match(/data_spatial\/([^/]+)\/latest\.json$/);
+    if (jeu) return latests[jeu[1]] ? repondre(latests[jeu[1]]) : new Response("absent", { status: 404 });
+    throw new Error(`adresse inattendue : ${url}`);
+  };
+  const env = {
+    SOURCE: "https://source.test/data_spatial", MODELE: "modele_essai", MODELE_CAMS: "cams_essai", GITHUB_API: "https://github.test", BRANCHE: "main", WORKFLOW: "vent.yml",
+    WORKFLOW_MODELES: "modeles.yml", GITHUB_TOKEN: "jeton-de-test", DEPOT: "proprietaire/depot", INDEX: { fetch: async () => repondre(indexVent) },
+  };
+  if (autres) Object.assign(env, { WORKFLOW_STATIONS: "stations.yml", WORKFLOW_SATELLITE: "satellite.yml" });
+  const lances = () => appels.filter((a) => a.url.endsWith("/modeles.yml/dispatches")).map((a) => JSON.parse(a.options.body).inputs);
+  return { appels, env, lances };
+}
+
+const TOUS = { ecmwf_ifs: latest("2026-12-03T00:00:00Z"), ncep_gfs013: latest("2026-12-03T00:00:00Z"), ncep_gfs025: latest("2026-12-03T00:00:00Z"),
+  meteofrance_arpege_europe: latest("2026-12-03T06:00:00Z"), dwd_icon_eu_native: latest("2026-12-03T03:00:00Z"), italia_meteo_arpae_icon_2i: latest("2026-12-03T00:00:00Z") };
+
+test("modèles : un tour lance chaque modèle en retard avec son entrée, et lit 6 latest.json et une liste bornée", async () => {
+  const { appels, env, lances } = fauxServeursModeles({ latests: TOUS, passages: [passageModele("arpege 2026-12-03T06:00Z", 20)] });
+  const d = await tour(env, M);
+  assert.equal(d.modeles.arpege.action, "rien");
+  assert.deepEqual(lances().map((e) => `${e.modele} | ${e.calcul}`).sort(), [
+    "gfs | gfs 2026-12-03T00:00Z", "icon2i | icon2i 2026-12-03T00:00Z", "iconeu | iconeu 2026-12-03T00:00Z", "ifs | ifs 2026-12-03T00:00Z"]);
+  const liste = appels.find((a) => a.url.includes("/modeles.yml/runs?")).url;
+  assert.ok(liste.includes(`per_page=${PAGE_MODELES}`));
+  const depuis = new Date(M.getTime() - FENETRE_MODELES_HEURES * 3600e3).toISOString().slice(0, 19) + "Z";
+  assert.ok(liste.endsWith(`created=${encodeURIComponent(`>=${depuis}`)}`), liste);
+  assert.equal(appels.filter((a) => a.url.endsWith("/latest.json") && !/modele_essai|cams_essai/.test(a.url)).length, 6);
+  const lancement = appels.find((a) => a.url.endsWith("/modeles.yml/dispatches"));
+  assert.equal(lancement.options.headers.Authorization, "Bearer jeton-de-test");
+  assert.equal(JSON.parse(lancement.options.body).ref, "main");
+});
+
+test("modèles : un refus de GitHub pour un modèle ne retient ni les autres modèles ni vent.yml, et reste visible", async () => {
+  const { env, lances, appels } = fauxServeursModeles({ latests: TOUS, refus: ["ifs"] });
+  await assert.rejects(tour(env, M), /lancement de modeles.yml refusé par GitHub : 403/);
+  assert.equal(lances().length, 5);
+  assert.ok(appels.some((a) => a.url.endsWith("/vent.yml/dispatches")));
+});
+
+test("modèles : la liste des passages en erreur n'empêche pas vent.yml, aucun modèle n'est lancé", async () => {
+  const { env, lances, appels } = fauxServeursModeles({ latests: TOUS, liste: 500 });
+  await assert.rejects(tour(env, M), /liste des passages des modèles : 500/);
+  assert.deepEqual(lances(), []);
+  assert.ok(appels.some((a) => a.url.endsWith("/vent.yml/dispatches")));
+});
+
+test("modèles : un latest.json illisible ne retient que son modèle", async () => {
+  const { lances, env } = fauxServeursModeles({ latests: { ...TOUS, ecmwf_ifs: null } });
+  const d = await tour(env, M);
+  assert.equal(d.modeles.ifs.action, "rien");
+  assert.ok(lances().some((e) => e.modele === "gfs"));
+  assert.ok(!lances().some((e) => e.modele === "ifs"));
+});
+
+test("modèles : sans WORKFLOW_MODELES, aucune requête ne les concerne", async () => {
+  const { appels, env } = fauxServeursModeles({ latests: TOUS });
+  delete env.WORKFLOW_MODELES;
+  assert.equal((await tour(env, M)).modeles, null);
+  assert.ok(!appels.some((a) => a.url.includes("modeles.yml") || a.url.includes("ecmwf_ifs")));
+});
+
+test("un tour reste sous 50 sous-requêtes, avec vent, stations, satellite et les cinq modèles lancés ensemble", async () => {
+  const { appels, env, lances } = fauxServeursModeles({ latests: TOUS, autres: true });
+  const d = await tour(env, new Date("2026-12-03T10:20:00Z"));
+  assert.equal(d.stations.action, "lancer");
+  assert.equal(d.satellite.action, "lancer");
+  assert.equal(lances().length, 5);
+  // + 1 lecture de l'index par la liaison de service (pas un fetch global).
+  assert.ok(appels.length + 1 <= 50, `${appels.length + 1} sous-requêtes`);
+  console.log(`sous-requêtes d'un tour chargé : ${appels.length + 1}`);
+});

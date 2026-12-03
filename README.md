@@ -13,7 +13,8 @@ Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouv
    grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
    finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
    dans un dossier.
-2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur GitHub Pages (voir "Publication").
+2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur Cloudflare (voir "Publication"). GitHub Pages
+   n'est plus publié depuis décembre 2026.
 
 Une heure d'ICON pèse environ 130 Mo chez Open-Meteo, dont l'atelier ne lit qu'une vingtaine. L'application ne
 télécharge que les tuiles de la partie de la carte qu'elle montre : quelques dizaines de Ko par image.
@@ -85,7 +86,11 @@ change jamais le nom, le sens ni le format, ni les chemins des tuiles) :
 
 - `version`, `model`, `source`, `encoding`, `tile`, `levels`, `path`, `times` : le vent et son codage ;
 - `completed_from` : le calcul précédent qui complète la fin de la semaine, ou `null` ;
-- `layers` : une entrée par famille autre que le vent (`air`, `sky`, `sea`, `current`, `fire`) ;
+- `layers` : une entrée par famille autre que le vent (`air`, `sky`, `sea`, `current`, `fire`...) ; `layers.height` :
+  l'altitude d'ICON mondial et sa part d'eau, famille sans heure faite une fois (`"kind": "height"`, `"kept": true`) ;
+- `models` (ajouté le 2 décembre 2026) : l'entrée fixe de chaque modèle fin (`kind` `"model"`, nom, jeu, finesse, `zone`,
+  `margin`, `source`, `latest` : le nom de son manifeste ; `base`, l'adresse de son Worker, ajoutée à la publication). Son
+  calcul, ses heures et ses couches sont dans le manifeste, pas dans l'index ("Les modèles fins") ;
 - trois dates, au format `2026-11-21T06:00Z`, pour l'ensemble **et pour chaque famille** :
   - `run` : l'heure du calcul du modèle ;
   - `received` (nouveau) : l'heure à laquelle l'atelier a vu ce calcul complet chez Open-Meteo. C'est l'heure du
@@ -105,8 +110,10 @@ Sens de `received` selon la famille :
 - mer et courants (`sea`, `current`) : l'heure où la préparation a lu leur `latest.json`, propre à chaque modèle ;
 - feu (`fire`) : l'heure de fabrication des tuiles (`built` de `fire.json`), gardée tant que le cache du jour est repris.
 
-Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
-jours et demi.
+Heures préparées : heure par heure sur 78 h après le calcul (`source_icon.HOURLY_HOURS`, tout ce qu'ICON calcule à
+l'heure), puis toutes les trois heures jusqu'à sept jours et demi, soit 113 heures par calcul (93 avec les 48 h d'avant
+décembre 2026). Un calcul suivi par l'app a au plus 30 heures : les 48 heures de sa frise, au pas d'une heure, tombent
+toujours dans la partie horaire. Les modèles fins suivent ce même pas.
 
 ## ICON sur sa grille native
 
@@ -156,6 +163,109 @@ figé sur le calcul du 30 novembre 12 h UTC ; l'atelier lit à la place `data_sp
 - Pour comparer, `python prepare.py sortie --model dwd_icon --limit 2` refait encore les tuiles depuis l'ancienne grille
   régulière (le calcul du 30 novembre 12 h, tant qu'Open-Meteo le garde).
 
+## Les modèles fins
+
+En plus d'ICON mondial, l'atelier prépare cinq modèles, chacun avec son calcul, ses heures, sa zone et son manifeste, pour
+que la carte suive la source de l'accueil et zoome à la finesse du modèle (`modeles.py`, `grilles.py`, `source_modeles.py`) :
+
+| Clé      | Modèle             | Jeu d'Open-Meteo             | Zone                   | Niveaux        | Calculs, horizon |
+|----------|--------------------|------------------------------|------------------------|----------------|------------------|
+| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde ; niveau 3 sur l'Europe, l'Afrique et le Moyen-Orient (45° S à 75° N, 30° O à 75° E) | 0, 1, 2, 3 | 4 par jour ; 360 h à 0 et 12 h, 144 h à 6 et 18 h |
+| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 384 h |
+| `arpege` | ARPEGE Europe 0,1° | `meteofrance_arpege_europe`  | 20 à 72° N, 32° O à 42° E | 2, 3        | 4 par jour, 102 h |
+| `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | 25 à 71,5° N, 25,125° O à 63,625° E | 2, 4, 5 | 4 principaux par jour, 120 h |
+| `icon2i` | ICON-2I 2,2 km     | `italia_meteo_arpae_icon_2i` | 33,7 à 48,9° N, 3 à 22° E | 5, 6        | 2 par jour, 72 h |
+
+L'atelier en garde 180 h au plus, au pas d'ICON mondial (heure par heure jusqu'à `source_icon.HOURLY_HOURS`, puis de 3 en 3).
+
+```
+python prepare.py sortie --modeles icon2i --seulement-modeles --limit 2 --cache cache
+        un passage de modèle : ses tuiles, son altitude et icon2i/manifeste.json (pas d'index.json) ;
+        sortie 0 : fait, 1 : un modèle a échoué (le minuteur relance), 2 : aucun calcul complet
+python prepare.py sortie --entrees-modeles tous --altitude-icon
+        le passage d'ICON mondial, avec les entrées fixes des modèles dans l'index et l'altitude d'ICON (layers.height)
+```
+
+- **Un manifeste par modèle**, comme le satellite et les stations : chaque passage d'un modèle écrit `<clé>/manifeste.json`
+  (son calcul, ses couches, ses niveaux, son altitude) et rien d'autre ; l'index ne porte que l'entrée fixe de chaque modèle
+  (`models.<clé>`, `modeles.index_entry`), qui dit où lire ce manifeste. Aucun passage de modèle ne réécrit `index.json`.
+- **Mêmes tuiles que les familles d'ICON** : chaque modèle écrit vent, air, ciel, nuages, précipitations et soleil (pas de
+  soleil pour ARPEGE, qui n'a pas le rayonnement direct) par les fonctions de codage de ces familles, dans
+  `<clé>/<dossier>/` (`ifs/t/...`). Les familles d'ICON ne changent pas : `comparer.py` trouve les tuiles d'ICON mondial
+  identiques octet pour octet avec ou sans les options des modèles, une fois retirés du nouveau site les dossiers que ces
+  options ajoutent (`<clé>/` et `h/`), et ne relève dans l'index que les champs ajoutés (`models`, `layers.height`).
+- **Regrillage au plus proche voisin**, comme ICON mondial : les indices de chaque modèle vers sa fenêtre (la grille de son
+  niveau le plus fin, alignée sur les tuiles de son niveau le plus large) sont calculés une fois (quelques secondes) et
+  gardés dans `--poids` (ou le dossier des téléchargements), sous-dossier `modeles/`. Pour ICON-EU (grille native), l'ETag
+  du fichier des coordonnées est relu à chaque passage, comme pour ICON mondial : coordonnées changées, indices et altitude
+  refaits. Hors de la zone d'un modèle régional, les tuiles prolongent le bord ; le manifeste donne la `zone` que l'app ne
+  dépasse pas, et `margin`, la bande du bord qu'elle évite (ICON-2I).
+- **Deux fenêtres pour ECMWF** (`modeles.Modele.windows`, `split`, décision du 3 décembre 2026 : alléger GitHub Actions) :
+  son niveau 3 ne couvre qu'une zone, si bien que regriller toute la Terre au 1/12° (9,3 millions de points) ne servait qu'à
+  en tirer les niveaux 0 à 2 par moyennes. Les niveaux 0 à 2 viennent maintenant d'une fenêtre mondiale au 0,25° (1 million de
+  points) où chaque maille prend la **moyenne des points natifs qui y tombent** (`grilles.Block`, le maximum pour les rafales,
+  le plus proche voisin pour une maille vide près des pôles), et le niveau 3 d'une fenêtre au 1/12° sur sa seule zone
+  (1,8 million de points), au plus proche voisin comme avant. Chaque heure n'est lue qu'une fois (`source_modeles.View`).
+  Mesuré sur 3 heures réelles depuis le cache : calcul des tuiles 6,1 s au lieu de 11,2 s, soleil 0,36 s au lieu
+  de 1,2 ; niveau 3 identique octet pour octet ; niveaux 0 à 2 proches (au niveau 2 : 0,06 °C, 0,07 m/s, 1,2 % de nuages
+  bas d'écart moyen). Les autres modèles gardent une seule fenêtre.
+- **Lecture partielle** des fichiers horaires (`lecture_natif.py`) : seules les grandeurs utiles sont lues (49 Mo pour une
+  heure d'ECMWF sur 129 Mo).
+- **Grandeurs absentes** tirées des autres : vent d'ICON-2I (vitesse et direction), rafales et pression de GFS (`ncep_gfs025`),
+  pluie sans `rain` (total moins neige), rayonnement direct ou diffus (global moins l'autre), pression d'ECMWF publiée en
+  pascals (ramenée en hectopascals, l'unité se lit dans les valeurs). Les rafales ne descendent jamais sous le vent moyen.
+- **Choix du calcul** : le dernier complet, décrit par `latest.json`, ou par le `meta.json` du calcul visé
+  (`data_spatial/<jeu>/AAAA/MM/JJ/HHMMZ/meta.json`, même forme) ; quand `latest.json` est en cours, le calcul précédent. Pour
+  ICON-EU, le dernier calcul principal (0, 6, 12, 18 h : les autres ne vont qu'à 30 h). Pour GFS, le complément à 0,25° du
+  même calcul ; s'il est en retard, GFS part sans la couche du ciel et avec `wind.gusts: false`. Les calculs de 6 et 18 h
+  d'ECMWF (144 h) finissent la semaine avec le calcul d'avant (`completed_from`).
+- **Échecs nets** (pas de manifeste, sortie 1, celui en ligne reste) : calcul plus vieux que deux cycles plus son délai de
+  parution ("source figée") ; grandeur attendue absente (`Modele.variables`) ou grille changée (`crs_wkt` comparé au
+  catalogue, ou zone d'ICON-EU plus couverte) ; trop peu d'heures (toutes jusqu'à 48 h, 90 % des suivantes, couche par
+  couche). Les familles laissées sont écrites au journal, heure par heure.
+- **L'altitude et la part d'eau** de chaque modèle (fichier fixe `HSURF.om`, où l'eau, mer et lacs, vaut -999), en tuiles
+  sans heure : `<clé>/h/` (champ `height` du manifeste) et, pour ICON mondial, `h/` (`layers.height`, famille faite une fois,
+  `"kept": true`, avec `--altitude-icon`). Rouge et vert : altitude moyenne de la terre en demi-mètres depuis -500 m ;
+  bleu : part d'eau. L'app s'en sert pour refaire le choix de cellule et la correction d'altitude de l'API d'Open-Meteo, et
+  séparer la terre de l'eau comme le modèle les voit.
+- Un modèle qui échoue est laissé (son dossier effacé), sans retenir les autres ni ICON mondial.
+- Les tuiles sont encodées par plusieurs fils (`WRITERS`, au plus 8) : Pillow lâche le verrou de Python pendant l'encodage.
+
+Le format, les niveaux, le manifeste et la règle de l'API sont décrits dans la note du couloir A4 (`format-tuiles-a4.md`,
+hors du dépôt).
+
+**Publication** (`publier_modeles.py`, lancé par `.github/workflows/modeles.yml`, un passage par modèle qui prépare et
+publie dans le même job ; jamais par `vent.yml`) :
+
+- `mawsim-<clé>-index` sert le manifeste (une minute de cache) et l'altitude du modèle ; `mawsim-<clé>-<famille>` chaque
+  famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ; un niveau
+  peut aussi être découpé par lignes de tuiles (`"parts"`), ce qu'aucun modèle ne fait depuis que le niveau 3 d'ECMWF se
+  limite à l'Europe, l'Afrique et le Moyen-Orient (décision du 3 décembre 2026). 40 Workers pour les modèles (41 avec
+  `mawsim-altitude`, celle d'ICON), chacun sous la garde de
+  15 000 fichiers au pas horaire de 78 h (essai `test_every_worker_stays_under_the_guard_at_78_hours`).
+- Chemins versionnés : une empreinte par famille, sur les fichiers de tous ses Workers ; ses tuiles sont rangées sous
+  `<empreinte>/` dans chacun, et la `base` de chaque niveau ou part se termine par l'empreinte. Adresse d'une tuile :
+  `base` (de la part qui contient sa ligne, sinon du niveau) suivie du `path` rempli, qui ne change pas.
+- Envoi en deux temps par l'API de Cloudflare (`satellite_envoi.py`, `envoyer_fichiers` puis `mettre_en_ligne`), famille
+  par famille, le soleil d'abord, le vent en dernier : les octets de tous les Workers de la famille, puis ceux du manifeste
+  qui la décrit, rien ne changeant en ligne ; puis leurs mises en ligne à la suite (un PUT sans fichier par Worker) et celle
+  du manifeste. L'empreinte précédente n'est pas gardée (elle doublerait les fichiers de chaque Worker) : seules ces mises
+  en ligne, quelques secondes, plus la minute de cache du manifeste, ouvrent une fenêtre de 404 sur les anciennes tuiles de
+  la famille ; l'app relit alors le manifeste sans son cache. Les familles pas encore envoyées gardent leur entrée en ligne
+  (si elle a une heure à venir). wrangler, qui envoie et met en ligne Worker par Worker, ouvrirait une fenêtre de la durée
+  de tout l'envoi de la famille (une minute ou plus pour les niveaux fins d'ECMWF et de GFS) ; il reste pour le vent.
+- Échecs : une famille au-delà de la garde n'est pas envoyée, elle seule ; une famille dont les octets ne partent pas n'a
+  rien changé en ligne et garde son entrée ; une famille dont une mise en ligne échoue après une autre réussie sort du
+  manifeste ; un manifeste qui ne part pas arrête le passage ; un manifeste en ligne illisible autrement que par un 404
+  (deux lectures) arrête le passage avant tout envoi. Toute famille en échec fait finir le passage en échec.
+- Une famille dont tous les Workers servent déjà l'empreinte (`empreinte.json`) n'est pas renvoyée.
+- `index.json` n'est jamais écrit par ces passages : son entrée fixe `models.<clé>` reçoit sa `base` (l'adresse de
+  `mawsim-<clé>-index`) au passage du vent, par `publier.add_models`, si le manifeste répond avec une heure à venir ; un 404
+  ou un manifeste sans heure à venir la retire, une autre erreur reprend l'entrée de l'index en ligne (règle des stations).
+
+Essai à blanc : `python publier_modeles.py SITE --modele ifs --sans-envoi` range les Workers dans `cloudflare-envoi/` et
+écrit le nombre de fichiers de chacun face à la garde. Essais : `test_publier_modeles.py`.
+
 ## Lire une tuile
 
 Le nord est en haut. Chaque tuile partage sa dernière ligne et sa dernière colonne avec ses voisines.
@@ -204,7 +314,7 @@ exemples) est tenue à côté de l'application.
   épaisseur optique des aérosols (`aerosol_optical_depth`, racine jusqu'à 5) ; bleu, 0. CAMS ne calcule la poussière que
   toutes les trois heures (les fichiers des heures intermédiaires ne l'ont pas) : `d/` n'a que les heures rondes de 3 en 3.
 - `u/` (UV) : rouge, indice UV (`uv_index`) ; vert, indice UV par ciel clair (`uv_index_clear_sky`) ; au dixième
-  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 48 h à partir du calcul d'ICON, puis toutes les trois
+  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 78 h à partir du calcul d'ICON, puis toutes les trois
   heures, comme les familles d'ICON.
 
 Deux niveaux de tuiles seulement, ceux du vent à 1° (niveau 0) et à 0,5° (niveau 1) : la grille de CAMS est à 0,4°, un niveau
@@ -311,12 +421,10 @@ d'un autre calcul ou d'autres heures est refait ; une préparation coupée (heur
 terminent, l'entrée ne porte que les heures faites (le début de la liste), le journal dit combien n'ont pas été ouvertes, et le vent, le
 feu et la publication ne dépendent pas du serveur de Météo-France. Le passage suivant (ICON) refait le reste.
 
-**GitHub Pages ne reçoit pas les vagues** : `publier.CLOUDFLARE_SEUL = ("waves",)`. Le job `publier-pages` lance `publier.py site --cible
-github-pages`, qui retire du site le dossier `w/` (114 Mio) et `layers.waves` de l'index avant de le vérifier (le journal dit ce qui est
-retiré) ; l'artefact `site` et le job Cloudflare gardent tout. Une famille de plus qui ne va que sur Cloudflare (le satellite) : une clé de
-plus dans `CLOUDFLARE_SEUL`. Quand une de ces familles manque au site (calcul de Météo-France pas prêt, serveur muet, échéance sans
-aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker sert encore, tant qu'il lui
-reste une heure à venir (sinon elle est retirée).
+**Entrée gardée quand le calcul manque** : `publier.CLOUDFLARE_SEUL = ("waves",)` (le nom date du temps où GitHub Pages ne recevait pas
+les vagues ; il est gardé pour les couloirs qui le citent). Quand une de ces familles manque au site (calcul de Météo-France pas prêt,
+serveur muet, échéance sans aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker
+sert encore, tant qu'il lui reste une heure à venir (sinon elle est retirée).
 
 **Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
@@ -324,6 +432,86 @@ Worker de 14 190 fichiers.
 
 Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une demi-minute plus le téléchargement) ; essais sans réseau :
 `python -m pytest test_vagues.py`.
+
+## Le relief
+
+`relief.py` fabrique **une fois** les tuiles d'altitude de la **terre seule** que l'application ombre (couche "hillshade" de MapLibre) :
+les Terrain Tiles d'AWS qu'elle lisait jusqu'ici contiennent aussi les fonds marins (ETOPO1 et d'autres), ombrés comme des montagnes, et la
+mer paraissait en relief. Ce n'est pas une famille de tuiles du calcul d'ICON : elle ne change pas d'un passage à l'autre, se fait par le
+workflow `relief.yml` (lancé à la main, sans calendrier) et vit dans ses propres Workers.
+
+**Comment, tuile par tuile** (même grille qu'AWS : `z/x/y`, 256 pixels, Mercator, codage Terrarium `altitude = R x 256 + G + B / 256 - 32768`) :
+
+1. la tuile d'AWS ;
+2. la part de terre de chaque pixel, dans les polygones de terre d'OpenStreetMap (osmdata.openstreetmap.de, licence ODbL, mention
+   "(c) contributeurs OpenStreetMap"), les mêmes côtes que le fond de carte (OpenFreeMap) : dessinés à 4 x 4 fois la taille puis moyennés, le
+   bord de côte est fondu au pixel près ;
+3. altitude publiée = part de terre x altitude d'AWS : la **mer à 0 m** (plate : l'ombrage n'y trace rien), la terre telle quelle, **y compris
+   sous le niveau de la mer** (une dépression intérieure vers -17 m, la mer Morte vers -430 m). Une terre plus basse que `LOWEST_LAND` (-450 m,
+   sous la rive de la mer Morte) est un fond marin qui a débordé sur un pixel côtier : elle passe à 0 m.
+
+Une tuile qui n'a que de la mer **n'est pas publiée**. Pourquoi 0 m plutôt qu'un trou : MapLibre ne sait pas ombrer un pixel "absent" ; 0 m est
+plat, sans ombre. Planches (couloirs/planches/a8-relief/) : AWS tel quel contre mer à 0 m avec masque dur, puis avec bord fondu (retenu), sur une
+côte basse et une île montagneuse ; une dépression intérieure reste telle quelle.
+
+**Le trait de côte** (mesuré le 2 décembre 2026, 10 côtes du monde, aux zooms 8, 9 et 10 ; écart moyen de la côte à celle des polygones complets
+d'OpenStreetMap, en pixels de tuile, médiane et pire cas) :
+
+| Source | Zoom 8 | Zoom 9 | Zoom 10 |
+|---|---|---|---|
+| OpenStreetMap simplifié (24 Mo, pour les zooms 0 à 9) | 0,16 px (74 m), pire 0,27 | 0,26 px (62 m), pire 0,33 | 0,43 px (53 m), pire 0,52 |
+| Natural Earth 10 m | 0,84 px (401 m), pire 2,2 | 1,6 px (386 m), pire 6,8 | 2,8 px (315 m), pire 7,6 |
+| masque au douzième de degré (`masque-mer.png`) | 3,2 px (1,6 km), pire 12 | 5,4 px (1,2 km), pire 60 | 6,0 px (0,7 km), pire 41 |
+
+Natural Earth et le masque de `masque_mer.py` sont trop grossiers dès le zoom 8. Les polygones **simplifiés** d'OpenStreetMap suffisent aux zooms 0 à 9
+(moins d'un tiers de pixel d'écart) ; le zoom 10 lit les polygones **complets** (950 Mo, 850 000 polygones, lus en 15 s).
+**Les lacs** : pour OpenStreetMap un lac est de la terre (seule la côte compte) et AWS les donne plats, à leur altitude (vérifié sur les dix plus grands :
+Supérieur 179 m, Michigan et Huron 175 m, Baïkal 449 m, Victoria 1134 m...), sans fonds : ils restent tels quels. La mer Noire, la mer d'Azov, la mer
+Baltique et la **mer Caspienne** sont des côtes pour OpenStreetMap : de la mer, à 0 m (la Caspienne est à -28 m, la côte y fait une marche de 28 m).
+
+**La couverture** (`LAYERS`, de la plus grossière à la plus fine ; une tuile n'est publiée que si elle touche de la terre) :
+
+| Couche | Zooms | Zone | Tuiles de terre | Workers |
+|---|---|---|---|---|
+| monde | 0 à 7 | monde | 11 664 | 1 |
+| monde sauf l'Antarctique | 8 | de 60 S à 85 N | 16 688 (30 574 avec la glace) | 2 |
+| europe, Afrique du Nord, Moyen-Orient | 9 | de 25 O à 65 E, de 10 à 72 N | 11 466 | 1 |
+| Méditerranée, Maghreb, Proche-Orient | 10 | de 18 O à 62 E, de 14 à 48 N | 20 316 | 2 |
+
+Soit **60 134 fichiers dans 6 Workers**, au plus 14 500 chacun (garde de 15 000, `MAX_FILES`) : `mawsim-relief` (zooms 0 à 7, et le manifeste),
+`mawsim-relief-2` et `-3` (zoom 8, deux bandes de latitude), `-4` (zoom 9), `-5` et `-6` (zoom 10, deux bandes). Une vingtaine de Workers sont déjà pris sur
+les 100 du compte. Tailles mesurées sur des tuiles prises au hasard : 42 Ko au zoom 2, 22 au 5, 35 au 7, 50 au 8, 69 au 9, 53 au 10 ; soit environ
+**3,2 Go** en tout. Une tuile prend 0,75 s à lire chez AWS (douze fils en parallèle) et 13 à 22 ms de calcul : une partie de 10 000 tuiles, environ un quart d'heure.
+Le monde entier au zoom 9 coûterait 116 150 tuiles (8 Workers de plus), au zoom 10 des centaines de milliers : ces zooms ne sont publiés que pour des zones
+(une ligne de `LAYERS` de plus). **Au-delà de ce qui est publié**, l'app agrandit : hors de toute partie (zoom plus fin, région non couverte), elle lit la tuile
+du zoom plus grossier qui la couvre et en agrandit un morceau en interpolant les altitudes ; dans la zone d'une partie, une tuile absente est de la mer, plate.
+
+**Les parties** : `python relief.py plan` compte les tuiles de terre de chaque couche et les range en parties d'au plus `MAX_FILES` fichiers, par zooms puis
+par bandes de latitude aux bords de tuiles. Une tuile est de la partie dont les zooms contiennent le sien et dont les bornes contiennent **son centre**
+(ouest et sud inclus, est et nord exclus) : la même règle côté atelier (`in_part`) et côté application, essayée sur 7 101 tuiles qui lui sont données
+(`python relief.py partage`, `app/src/test/resources/relief/partage.json`).
+
+**Le manifeste** `relief.json`, servi par `mawsim-relief` : le codage, la taille des tuiles, les zooms, et pour chaque partie son adresse, ses zooms et ses bornes.
+L'index n'en porte qu'une **entrée fixe**, `layers.relief` (`kind`, `base`, `latest`, `source`, `kept`), que `publier.py` (`add_relief`) écrit quand le manifeste répond et
+reprend de l'index en ligne sinon, comme `layers.stations` : aucun calcul d'ICON ne refait le relief, et l'app garde les tuiles d'AWS tant que l'entrée manque.
+Contrat pour l'app : `couloirs/format-relief-a8.md`.
+
+**Le workflow** `relief.yml` (à la main) : `plan` lit les polygones et écrit `plan.json` ; `fabriquer` fabrique et publie chaque partie sauf la première, en parallèle ;
+`premiere` fabrique et publie `mawsim-relief` et son manifeste **en dernier** : l'app ne voit le manifeste qu'une fois toutes les autres parties en ligne.
+`relief_publier.py` range une partie comme les autres familles (liens durs, `_headers`, `empreinte.json` : une partie déjà servie à l'identique n'est pas renvoyée),
+vérifie son compte de fichiers contre le plan et la règle de partage, refuse une partie hors de la garde de fichiers ou de taille.
+Un passage d'essai sur une petite zone, sans rien envoyer : `python relief.py essai --sortie S --bornes OUEST SUD EST NORD --zooms 0 10 --simplifies DOSSIER`.
+Dépendances : `requirements-relief.txt` (shapely, pyshp). Essais sans réseau : `python -m pytest test_relief.py`.
+
+**Reprendre quelques parties** : l'entrée `parties` de `relief.yml` ("3,1" : la partie 3 puis la première ; vide : toutes) ne refait que celles-là, les autres Workers restent
+tels quels ; "1" seule refait la première et le manifeste, sans matrice. Un numéro hors du plan arrête le plan. **Le plan et la fabrication suivent la même règle** : les polygones sont lus
+avec une marge d'une tuile (`coast_for`), car une tuile dont le centre est dans la bande déborde d'une demi-tuile et sa terre peut n'être que dans ce débord (lancement du 3 décembre 2026 : la partie 3
+a produit 8 283 tuiles pour 8 284 annoncées, la fabrication ne lisant que les polygones de sa bande). Une partie qui a **moins** de tuiles que le plan (sans terre à la fabrication) est publiée avec
+un avertissement dans le journal et `"ecart"` dans son `empreinte.json` : une tuile absente est de la mer ; une partie qui en a **plus** est refusée.
+
+**À savoir** : un trou d'AWS (des zéros là où la côte dit de la terre) est signalé dans le journal ("suspectes") sans arrêter la partie ; une tuile
+qu'AWS n'a pas (404) n'est pas publiée et est comptée ; les polygones d'OpenStreetMap sont ceux du jour du lancement (la côte bouge peu, un nouveau lancement refait tout).
+Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évités par un verrou autour des opérations de géométrie.
 
 ## Le feu
 
@@ -569,7 +757,6 @@ site abîmé ou sans le vent n'est jamais publié.
 
 ```
 python publier.py site --verifier
-python publier.py site --cible github-pages
 python publier.py site --cible cloudflare --dossier envoi --sans-envoi   (range sans rien envoyer)
 python publier.py site --cible cloudflare --dossier envoi                (envoie, voir plus bas)
 ```
@@ -578,11 +765,12 @@ Dans `.github/workflows/vent.yml` :
 
 - `preparer` : vérifie s'il y a un nouveau calcul, prépare le site (`prepare.py site ...`) et le dépose en
   artefact `site` ;
-- `publier-pages` puis `deployer-pages` : reprend l'artefact, lance `publier.py`, puis publie sur GitHub Pages
-  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet, moins les familles que Cloudflare seul sert (`CLOUDFLARE_SEUL`, voir "Les vagues") ;
-- `publier-cloudflare` : reprend le même artefact et le publie sur Cloudflare. Il ne tourne que si la variable du
-  dépôt `CLOUDFLARE_ACTIF` vaut `oui`. Les deux hébergements tournent ensemble pendant la transition, et l'échec de
-  l'un ne retient pas l'autre.
+- `publier-cloudflare` : reprend l'artefact et le publie sur Cloudflare. Il ne tourne que si la variable du dépôt
+  `CLOUDFLARE_ACTIF` vaut `oui` ; sinon, le contrôle ne prépare rien (aucun hébergement).
+
+GitHub Pages n'est plus publié depuis décembre 2026 (jobs `publier-pages` et `deployer-pages` retirés, avec les droits
+`pages` et `id-token` du workflow) : l'app ne lit que Cloudflare. Les tuiles déjà en ligne sur Pages y restent tant que
+Pages n'est pas désactivé dans les réglages du dépôt.
 
 ### Cloudflare
 
@@ -595,7 +783,8 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | Worker | Contenu |
 |--------|---------|
 | `mawsim-index` | `index.json` |
-| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
+| `mawsim-relief`, `mawsim-relief-2` à `-6` | le relief de la terre seule (`relief.py`, `relief.yml`), fait une fois : tuiles `z/x/y.png` et manifeste `relief.json` |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
@@ -604,22 +793,27 @@ l'adresse `https://<worker>.<sous-domaine du compte>.workers.dev/`.
 
 L'index publié sur Cloudflare est celui de la préparation, plus deux champs par famille (à la racine pour le vent,
 dans chaque entrée de `layers` pour les autres) : `base`, l'adresse du Worker de la famille, et `fingerprint`,
-l'empreinte de ses tuiles. L'adresse d'une tuile est `base` suivi de `path` rempli. L'index de GitHub Pages ne change
-pas.
+l'empreinte de ses tuiles. Son `path` est celui du site précédé de cette empreinte (**chemins versionnés**,
+`"<empreinte>/t/{time}/{level}/{row}-{col}.png"`) : l'adresse d'une tuile est `base` suivi de `path` rempli, et l'app
+le remplit sans rien savoir de l'empreinte. Un nouveau calcul d'une famille change donc toutes ses adresses. Les
+entrées sans tuiles à elles (stations, satellite à manifeste, familles `kept` reprises de l'index en ligne) ne sont pas
+touchées.
 
 `publier.py --cible cloudflare` :
 
-1. vérifie le site comme pour Pages, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
+1. vérifie le site, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
    fichiers du site, ou copies) avec un `wrangler.json` à côté. Une famille de plus de 15 000 fichiers (la marge
    `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
    ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
    le job finit en échec. Pour le vent, qui porte l'index, cela arrête tout avant le premier envoi ;
-2. envoie par `wrangler deploy` les familles qui ont changé, puis l'index, toujours en dernier. Chaque Worker de
+2. envoie par `wrangler deploy` les familles qui ont changé, les moins regardées d'abord et le vent en dernier
+   (`ORDRE_ENVOI`), puis l'index, toujours en dernier (deux envois de deux essais au plus). Chaque Worker de
    famille sert un fichier `empreinte.json` (ses tuiles, ses en-têtes et sa configuration) : une famille dont le Worker
    sert déjà la même empreinte n'est pas renvoyée (le feu, refait une fois par jour), et une empreinte illisible fait
    envoyer. La décision croit donc ce que sert le Worker, pas l'index ;
-3. si l'envoi d'une famille échoue (deux essais), l'index garde l'entrée en ligne de cette famille, que son Worker
-   sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
+3. si l'envoi d'une famille échoue (deux essais), son `empreinte.json` est relu : s'il dit déjà le nouvel envoi
+   (wrangler a dépassé son délai après la mise en ligne), la nouvelle entrée est gardée. Sinon l'index garde l'entrée
+   en ligne de cette famille, que son Worker sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
    ligne, une couche est retirée de l'index ; pour le vent, l'index n'est pas renvoyé. Le job finit en échec. Si
    Cloudflare refuse le jeton, plus rien n'est envoyé dans ce passage, et l'index en ligne n'est pas touché.
 
@@ -635,23 +829,26 @@ on la découpera **par niveaux** : les niveaux 0 à 2 dans `mawsim-<famille>`, l
 (au besoin découpé par bandes de lignes), et l'entrée d'index gagnera un champ `level_bases` (`{"3": adresse}`) que
 l'app lira avant `base`. Une même tuile reste alors toujours dans le même Worker, d'un calcul à l'autre.
 
-Les chemins portent l'heure de validité, pas le calcul. Entre l'envoi des familles et celui de l'index (les minutes de
-l'envoi), un app qui tient l'index d'avant ne peut manquer que les heures que le nouveau calcul n'a plus : les 6
-premières heures de l'ancien calcul pour les familles d'ICON (et pour l'UV et la poussière, qui partent du même
-calcul), une heure de l'eau, deux des courants, la veille du feu au changement de jour. Toutes sont déjà passées à ce moment-là. L'index part toujours en dernier, il garde l'entrée en
-ligne d'une famille ratée, et une famille n'est sautée que si son Worker sert déjà l'empreinte voulue : l'index publié
-ne cite donc que des heures que les Workers servent, hors des minutes de l'envoi. Le trou ne persiste que si le job est
-coupé entre les deux, et seulement jusqu'au passage suivant.
+Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index, une app qui tient l'index d'avant reçoit un 404
+net pour cette famille, au lieu de tuiles d'un autre calcul au même chemin (le vent de 12 h sous les heures de l'index
+de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. Le 2 décembre 2026 à 12 h, le vent, alors envoyé le
+premier, a eu 2 min 17 s de ce trou ; envoyé en dernier, il n'a plus que le temps de l'index (4 s mesurées, une
+vingtaine au plus avec les essais). L'index part toujours en dernier, il garde
+l'entrée en ligne d'une famille ratée (son `path` compris, que son Worker sert encore), et une famille n'est sautée que
+si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION` entre dans l'empreinte d'envoi : un
+Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des
+minutes de l'envoi. Le trou ne persiste que si le job est coupé entre les deux, et seulement jusqu'au passage suivant.
 
-Familles faites une fois (par exemple un relief) : elles auront leur propre Worker, envoyé seulement quand on les
-refait. Leur entrée d'index porte `"kept": true`, et chaque passage la reprend de l'index en ligne sans toucher à leur
-Worker. Leur publication elle-même reste à écrire avec leur couloir.
+Familles faites une fois : leur entrée d'index porte `"kept": true`, et un passage qui ne les a pas la reprend de l'index
+en ligne sans toucher à leur Worker. L'altitude d'ICON (`layers.height`, `"kind": "height"`, Worker `mawsim-altitude`) en
+est une : `vent.yml` la prépare à chaque passage (`--altitude-icon`, 42 tuiles), `check_height` la vérifie sans heure, et
+son Worker n'est renvoyé que si elle a changé (même empreinte, pas d'envoi).
 
 Rien de propre au compte n'est écrit dans ce dépôt. Le job lit trois secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_SOUS_DOMAINE`, ce dernier sous la forme `exemple.workers.dev`) et la variable
-`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est le plus ancien
-des index publiés (Pages, et Cloudflare quand il est allumé ; un index absent compte comme "aucun"), si bien qu'un
-hébergement resté en retard est rattrapé au passage suivant. Pour un passage forcé dont le calcul d'ICON est déjà en
+`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est celui de
+l'index de Cloudflare (un index absent compte comme "aucun", et le calcul est refait). Sans `CLOUDFLARE_ACTIF` à `oui`,
+l'étape ne lance pas le contrôle et ne prépare rien : il n'y a plus d'autre hébergement. Pour un passage forcé dont le calcul d'ICON est déjà en
 ligne (relancé pour CAMS), `received` reprend celui de l'index en ligne. Le libellé du sous-domaine est masqué dans
 les journaux. Essais : `test_controle.py` (il lance aussi le script de l'étape avec bash ; PyYAML est nécessaire).
 
@@ -669,8 +866,7 @@ Il ne lance rien si un passage de `vent.yml` est en attente ou en cours. Il ne l
 même calcul en 12 heures, succès compris, et attend 30 minutes entre deux essais : un échec ne tourne pas en boucle.
 Le titre de chaque passage porte la clé du calcul, ce qui lui permet de compter ses essais sans rien stocker. Ses
 secrets (`GITHUB_TOKEN`, un jeton limité à ce dépôt avec le droit Actions en écriture, et `DEPOT`) sont rangés dans
-le Worker, jamais ici. Il lit l'index de Cloudflare seulement : un Pages resté en retard est rattrapé par la tâche
-planifiée, dont le contrôle prend le plus ancien des deux index.
+le Worker, jamais ici. Il lit l'index de Cloudflare, comme le contrôle de la tâche planifiée.
 
 Le minuteur est envoyé par le workflow `.github/workflows/minuteur.yml`, lancé seulement à la main (onglet Actions,
 "Minuteur", "Run workflow") : au premier envoi, après un changement du minuteur, ou pour remplacer son jeton GitHub.
@@ -700,6 +896,20 @@ attente ou en cours et qu'aucun n'a commencé depuis 25 minutes, **quel que soit
 secours, comprise) : les deux voies ne se doublent pas. Hors fenêtre, aucune requête n'est faite. Sans `WORKFLOW_STATIONS`, le minuteur ne touche
 pas aux stations. Le lancement n'a pas d'entrée (`{"ref": "main"}`) ; le jeton est le même que celui de `vent.yml`. Essais : `minuteur.test.mjs`.
 
+**Les modèles fins** : le minuteur lance aussi `modeles.yml` (variable `WORKFLOW_MODELES`), une décision par modèle
+(`deciderModele`), séparée de celles de `vent.yml`, `stations.yml` et `satellite.yml` et d'un modèle à l'autre. Il lit le
+`latest.json` de chaque jeu (six, avec le complément de GFS) et les passages de `modeles.yml` des 30 dernières heures (40 au
+plus, en une requête). Un modèle part quand le dernier de ses calculs pris qui soit complet (ICON-EU : ses calculs
+principaux ; un calcul en cours : celui d'avant) est plus récent que celui de son dernier passage réussi, lu dans le titre
+(`Modèles, ifs 2026-12-03T00:00Z`) : un passage ne réussit que si toutes ses familles et son manifeste sont en ligne. Le
+manifeste lui-même n'est pas lu : un Worker ne lit pas un autre Worker par workers.dev (erreur 1042), et une liaison de
+service vers un Worker de modèle pas encore créé ferait échouer l'envoi du minuteur. Mêmes garde-fous que le vent (pas de
+second passage du même modèle en cours, deux essais par calcul, 30 minutes entre deux), un calcul figé (plus vieux que deux
+cycles plus son délai de parution) n'est pas lancé, et un passage sauté (Cloudflare pas allumé) n'est relancé qu'une fois
+par heure. GFS dont le complément (`ncep_gfs025`) est en retard part avec la clé `gfs <calcul> sans complément`, puis repart
+en entier quand le complément est complet. Un tour où tout part à la fois (vent, stations, satellite, cinq modèles) fait 21
+sous-requêtes sur les 50 permises (essai).
+
 ## Essayer sur son ordinateur
 
 ```
@@ -720,6 +930,18 @@ l'atelier ne modifie pas ce que lit l'application.
 
 Données météo : [Open-Meteo](https://open-meteo.com) (CC BY 4.0), modèle ICON du Deutscher Wetterdienst, lu sur sa
 grille native et regrillé par l'atelier. Open-Meteo ne garantit ni l'exactitude ni la continuité de ces fichiers.
+
+Modèles fins (lus chez Open-Meteo, CC BY 4.0, et **modifiés : regrillés** par l'atelier au plus proche voisin, codés en
+tuiles, rafales bornées au vent moyen, grandeurs absentes tirées des autres ; la licence CC BY demande de dire qu'ils sont
+modifiés, ce que fait le champ `source` de chaque manifeste, "modifié (regrillé)") :
+
+| Modèle | Producteur | Licence (selon la page du modèle chez Open-Meteo, relevée le 2 décembre 2026) |
+|--------|------------|------------------------------------------------------------------------------------|
+| ECMWF IFS | Centre européen (ECMWF) | CC BY 4.0 |
+| GFS | NOAA (service météo des États-Unis) | Open-Meteo renvoie à https://www.weather.gov/disclaimer, sans nommer de licence ; la page dit les informations du NWS du domaine public, sauf mention contraire |
+| ARPEGE Europe | Météo-France | Open-Meteo renvoie aux données publiques de Météo-France, sans nommer de licence ; Météo-France publie ses données ouvertes sous Licence Ouverte (Etalab 2.0), à confirmer pour ce jeu |
+| ICON-EU | Deutscher Wetterdienst | "CC-BY" chez Open-Meteo ; le DWD publie ses données ouvertes sous CC BY 4.0 (voir les stations ci-dessous) |
+| ICON-2I | ItaliaMeteo et ARPAE | CC BY 4.0 (lien d'Open-Meteo) |
 
 Relevés des stations : "Source : Deutscher Wetterdienst". Le DWD publie ses données ouvertes sous licence Creative Commons
 BY 4.0 (conditions d'utilisation : https://www.dwd.de/EN/service/legal_notice/legal_notice_node.html ; règles de mention de la

@@ -41,7 +41,7 @@ def test_a_run_online_everywhere_is_not_published_again():
 
 
 def test_a_late_host_is_caught_up():
-    """deploy-pages raté, Cloudflare à jour : Pages, que lit l'app installée, est rattrapé au passage suivant."""
+    """Avec plusieurs index (il n'y en a plus qu'un depuis l'arrêt de Pages), celui resté en retard est rattrapé."""
     publish, *_ = controle.decide(LATEST, [index("2026-11-22T00:00Z"), index("2026-11-22T06:00Z")], False, NOW)
     assert publish is True
 
@@ -65,20 +65,20 @@ def test_a_forced_pass_of_a_new_run_takes_the_current_time():
 def test_main_writes_the_outputs_and_reads_every_index(tmp_path, monkeypatch):
     output = tmp_path / "sortie"
     monkeypatch.setenv("GITHUB_OUTPUT", str(output))
-    pages, cloudflare = "https://pages.test/index.json", "https://mawsim-index.essai.workers.dev/index.json"
+    cloudflare = "https://mawsim-index.essai.workers.dev/index.json"
     read_urls = []
 
     def read(url):
         read_urls.append(url)
         if url.endswith("latest.json"):
             return LATEST
-        if url == pages:
+        if url == cloudflare:
             return index("2026-11-22T00:00Z")
-        raise OSError("injoignable")  # Cloudflare ne répond pas : "aucun"
+        raise OSError("injoignable")
 
-    assert controle.main(["--source", "https://source.test", "--modele", "dwd_icon", "--index", pages, "--index", cloudflare],
+    assert controle.main(["--source", "https://source.test", "--modele", "dwd_icon", "--index", cloudflare],
                          read=read, now=NOW) == 0
-    assert read_urls == ["https://source.test/dwd_icon/latest.json", pages, cloudflare]
+    assert read_urls == ["https://source.test/dwd_icon/latest.json", cloudflare]
     assert output.read_text(encoding="utf-8") == "publier=oui\nvu=2026-11-22T10:07Z\n"
 
 
@@ -86,7 +86,7 @@ def test_an_unreadable_latest_fails_the_step():
     def read(url):
         raise OSError("Open-Meteo injoignable")
     with pytest.raises(OSError):
-        controle.main(["--source", "https://source.test", "--modele", "dwd_icon", "--index", "https://pages.test/index.json"], read=read)
+        controle.main(["--source", "https://source.test", "--modele", "dwd_icon", "--index", "https://index.test/index.json"], read=read)
 
 
 def test_reading_sends_a_user_agent(monkeypatch):
@@ -107,8 +107,8 @@ def test_reading_sends_a_user_agent(monkeypatch):
         return Response()
 
     monkeypatch.setattr(controle.urllib.request, "urlopen", urlopen)
-    assert controle.read_json("https://pages.test/index.json") == {"run": "2026-11-22T06:00Z"}
-    assert seen == {"url": "https://pages.test/index.json", "agent": "mawsim-atelier", "timeout": 30}
+    assert controle.read_json("https://index.test/index.json") == {"run": "2026-11-22T06:00Z"}
+    assert seen == {"url": "https://index.test/index.json", "agent": "mawsim-atelier", "timeout": 30}
 
 
 # --- L'étape de vent.yml elle-même : lancée par bash avec un faux python3 qui note ses arguments.
@@ -137,33 +137,37 @@ def run_check_step(tmp_path, sous_domaine, forcer="false"):
     shim = tmp_path / "bin"
     shim.mkdir(exist_ok=True)
     noted = tmp_path / "arguments.txt"
+    output = tmp_path / "sortie"
     (shim / "python3").write_text(f'#!/bin/sh\nfor a in "$@"; do printf "%s\\n" "$a"; done > "{noted.as_posix()}"\n',
                                   encoding="utf-8", newline="\n")
     os.chmod(shim / "python3", 0o755)
     script = tmp_path / "etape.sh"
     script.write_text(check_step()["run"], encoding="utf-8", newline="\n")
     env = {**os.environ, "SOURCE": "https://source.test", "MODELE": "dwd_icon", "SOUS_DOMAINE": sous_domaine, "FORCER": forcer,
-           "GITHUB_REPOSITORY_OWNER": "proprietaire", "GITHUB_REPOSITORY": "proprietaire/depot"}
+           "GITHUB_REPOSITORY_OWNER": "proprietaire", "GITHUB_REPOSITORY": "proprietaire/depot",
+           "GITHUB_OUTPUT": str(output)}
     shim_path = subprocess.run([shell, "-c", f"cygpath -u '{shim}' 2>/dev/null || echo '{shim.as_posix()}'"],
                                capture_output=True, text=True).stdout.strip()
     result = subprocess.run([shell, "-c", f'PATH="{shim_path}:$PATH"; . "{script.as_posix()}"'], env=env,
                             capture_output=True, text=True)
     assert result.returncode == 0, result.stderr
-    return noted.read_text(encoding="utf-8").split("\n")[:-1], result.stdout
+    arguments = noted.read_text(encoding="utf-8").split("\n")[:-1] if noted.exists() else None
+    written = output.read_text(encoding="utf-8") if output.exists() else ""
+    return arguments, result.stdout, written
 
 
-def test_without_the_switch_only_pages_is_read(tmp_path):
-    """Sans la variable CLOUDFLARE_ACTIF (SOUS_DOMAINE vide), le contrôle ne lit que Pages, comme avant."""
-    arguments, output = run_check_step(tmp_path, "")
+def test_without_the_switch_nothing_is_prepared(tmp_path):
+    """Sans la variable CLOUDFLARE_ACTIF (SOUS_DOMAINE vide), il n'y a plus aucun hébergement (GitHub Pages est arrêté) :
+    le contrôle n'est pas lancé, rien n'est préparé, et le journal dit pourquoi."""
+    arguments, output, written = run_check_step(tmp_path, "")
+    assert arguments is None
+    assert written == "publier=non\n"
+    assert "::warning title=Cloudflare" in output and "CLOUDFLARE_ACTIF" in output and "add-mask" not in output
+
+
+def test_with_the_switch_only_cloudflare_is_read_and_the_label_masked(tmp_path):
+    arguments, output, _ = run_check_step(tmp_path, "secret.workers.dev", forcer="true")
     assert arguments == ["controle.py", "--source", "https://source.test", "--modele", "dwd_icon",
-                         "--index", "https://proprietaire.github.io/depot/index.json"]
-    assert "add-mask" not in output
-
-
-def test_with_the_switch_both_indexes_are_read_and_the_label_masked(tmp_path):
-    arguments, output = run_check_step(tmp_path, "secret.workers.dev", forcer="true")
-    assert arguments == ["controle.py", "--source", "https://source.test", "--modele", "dwd_icon",
-                         "--index", "https://proprietaire.github.io/depot/index.json",
                          "--index", "https://mawsim-index.secret.workers.dev/index.json", "--forcer"]
     assert "::add-mask::secret" in output
 
@@ -184,8 +188,9 @@ def test_the_cloudflare_job_is_off_without_the_switch_and_holds_no_credentials()
     runs = "\n".join(step.get("run", "") for step in job["steps"])
     assert "npm ci --prefix cloudflare" in runs and "npx" not in runs
     assert "::add-mask::" in runs
-    # Pages ne dépend pas de Cloudflare, ni l'inverse.
-    assert jobs["publier-pages"]["needs"] == "preparer" and "CLOUDFLARE" not in json.dumps(jobs["publier-pages"])
+    # GitHub Pages n'est plus publié : Cloudflare est le seul job de publication, et le workflow n'a plus les droits de Pages.
+    assert set(jobs) == {"preparer", "publier-cloudflare"}
+    assert workflow()["permissions"] == {"contents": "read", "actions": "write"}
 
 
 def test_wrangler_is_locked():

@@ -28,10 +28,19 @@
 // depuis ECART_SATELLITE_MINUTES, quel que soit son déclencheur ; le tour de H + 25 ne relance donc que si celui de H + 20 n'a
 // rien lancé. Une erreur de l'un des trois ne retient pas les autres.
 //
+// Il lance enfin modeles.yml (les modèles fins : ECMWF IFS, GFS, ARPEGE Europe, ICON-EU, ICON-2I), une décision par modèle, séparée
+// de celles de vent.yml, stations.yml et satellite.yml, et séparée d'un modèle à l'autre (deciderModele) : un calcul complet du
+// modèle (son latest.json) plus récent que le dernier passage réussi de ce modèle est lancé, avec le modèle et la clé du calcul
+// ("ifs 2026-12-03T00:00Z") en entrée. Le calcul publié se lit dans les titres des passages réussis (un passage ne réussit que si
+// son manifeste et toutes ses familles sont en ligne), pas dans le manifeste : le Worker ne lit pas d'autre Worker par workers.dev
+// (erreur 1042 de Cloudflare sans drapeau de compatibilité) et une liaison de service vers un Worker de modèle pas encore créé
+// ferait échouer son propre envoi.
+//
 // Secrets du Worker (rangés par l'utilisateur, jamais dans le dépôt) : GITHUB_TOKEN (jeton limité au dépôt de
 // l'atelier, droit Actions en lecture et écriture) et DEPOT ("propriétaire/nom" du dépôt).
 // Variables (wrangler.toml) : SOURCE, MODELE (celui de vent.yml), MODELE_CAMS, GITHUB_API, BRANCHE, WORKFLOW, WORKFLOW_STATIONS
-// (absente : les stations ne sont pas lancées), WORKFLOW_SATELLITE (absente : le satellite n'est pas lancé).
+// (absente : les stations ne sont pas lancées), WORKFLOW_SATELLITE (absente : le satellite n'est pas lancé), WORKFLOW_MODELES
+// (absente : les modèles fins ne sont pas lancés).
 
 export const MAX_ESSAIS = 2;
 export const FENETRE_HEURES = 12;
@@ -154,6 +163,93 @@ export function deciderSatellite({ passages, maintenant }) {
   return { action: "lancer", raison: "aucun passage en cours ni récent" };
 }
 
+// Les modèles fins, comme modeles.MODELS de l'atelier (test_minuteur_workflow.py vérifie que la table le suit) : le jeu
+// d'Open-Meteo, les heures des calculs pris, l'âge (heures) au-delà duquel un calcul est figé (deux cycles plus le délai de
+// parution), et pour GFS le jeu qui lui donne ses rafales et sa pression.
+export const MODELES = {
+  ifs: { jeu: "ecmwf_ifs", calculs: [0, 6, 12, 18], fige: 19 },
+  gfs: { jeu: "ncep_gfs013", calculs: [0, 6, 12, 18], fige: 20, complement: "ncep_gfs025" },
+  arpege: { jeu: "meteofrance_arpege_europe", calculs: [0, 6, 12, 18], fige: 17 },
+  iconeu: { jeu: "dwd_icon_eu_native", calculs: [0, 6, 12, 18], fige: 18 },
+  icon2i: { jeu: "italia_meteo_arpae_icon_2i", calculs: [0, 12], fige: 27 },
+};
+// Passages lus pour les modèles : ceux des FENETRE_MODELES_HEURES dernières heures (ICON-2I a 12 heures entre deux calculs, et
+// un calcul figé ne doit pas être relancé toutes les 12 heures), PAGE_MODELES au plus (environ 18 passages par jour).
+export const FENETRE_MODELES_HEURES = 30;
+export const PAGE_MODELES = 40;
+export const SANS_COMPLEMENT = "sans complément";
+const TITRE_MODELE = /^Modèles, (\w+)(?: (\d{4}-\d\d-\d\dT\d\d:\d\dZ)(?: (.+))?)?$/;
+
+/** Le titre d'un passage de modeles.yml : {cle, calcul, reste} ("Modèles, gfs 2026-12-03T00:00Z sans complément"), ou null. */
+export function titreModele(titre) {
+  const trouve = typeof titre === "string" ? TITRE_MODELE.exec(titre) : null;
+  return trouve ? { cle: trouve[1], calcul: trouve[2] ?? null, reste: trouve[3] ?? "" } : null;
+}
+
+/**
+ * Le calcul à publier d'un modèle d'après son latest.json : le dernier, s'il est complet et parmi les calculs pris ; sinon le
+ * dernier calcul pris d'avant (un calcul d'ICON-EU qui n'est pas principal, ou un calcul en cours : celui d'avant est complet ;
+ * prepare.py le vérifie lui-même dans son meta.json). null si latest.json est illisible.
+ */
+export function calculCible(modele, latest) {
+  const ref = latest ? heure(latest.reference_time) : null;
+  const moment = ref ? Date.parse(ref.replace("Z", ":00Z")) : NaN;
+  if (Number.isNaN(moment)) return null;
+  for (let recul = 0; recul <= 24; recul++) {
+    if (recul === 0 && latest.completed !== true) continue;
+    const t = new Date(moment - recul * 3600e3);
+    if (t.getUTCMinutes() === 0 && modele.calculs.includes(t.getUTCHours())) return heure(t.toISOString());
+  }
+  return null;
+}
+
+/**
+ * Ce qu'il faut faire pour un modèle fin, sans réseau. Rend {action: "rien" | "attendre" | "abandon" | "lancer", raison, cle?}.
+ *
+ * cle : la clé du modèle ("ifs") ; modele : son entrée de MODELES ; latest, complement : les latest.json de son jeu et de son
+ * complément (ou null) ; passages : les derniers passages de modeles.yml, tous modèles confondus (null s'ils sont illisibles : pas
+ * de lancement) ; maintenant : une Date.
+ */
+export function deciderModele({ cle, modele, latest, complement = null, passages, maintenant }) {
+  if (!Array.isArray(passages)) return { action: "rien", raison: "passages illisibles : pas de lancement" };
+  const miens = passages.map((p) => ({ ...p, titre: titreModele(p.display_title) }))
+    .filter((p) => p.titre && p.titre.cle === cle && !Number.isNaN(Date.parse(p.created_at)))
+    .sort((a, b) => Date.parse(b.created_at) - Date.parse(a.created_at));
+  if (miens[0] && miens[0].conclusion === "skipped" && maintenant.getTime() - Date.parse(miens[0].created_at) < ATTENTE_SAUTE_MINUTES * 60e3) {
+    return { action: "rien", raison: `dernier passage sauté (Cloudflare pas allumé) : un essai par ${ATTENTE_SAUTE_MINUTES} min` };
+  }
+  const enCours = miens.find((p) => EN_COURS.has(p.status));
+  if (enCours) return { action: "attendre", raison: `passage en cours (${enCours.display_title})` };
+
+  const cible = calculCible(modele, latest);
+  if (!cible) return { action: "rien", raison: "latest.json illisible ou aucun calcul complet" };
+  const age = maintenant.getTime() - Date.parse(cible.replace("Z", ":00Z"));
+  if (age > modele.fige * 3600e3) return { action: "rien", raison: `calcul ${cible} figé (plus de ${modele.fige} h)` };
+
+  // Ce qui est en ligne : le calcul des passages réussis ; "sans complément" (GFS publié sans son ciel, ses rafales prises au vent
+  // moyen) ne vaut que pour la clé "sans complément" du même calcul.
+  const reussis = miens.filter((p) => p.status === "completed" && p.conclusion === "success" && p.titre.calcul);
+  const complet = reussis.filter((p) => !p.titre.reste).map((p) => p.titre.calcul).sort().pop() ?? null;
+  let suite = "";
+  if (modele.complement) {
+    const calculComplement = complement && complement.completed === true ? heure(complement.reference_time) : null;
+    if (!calculComplement || calculComplement < cible) suite = SANS_COMPLEMENT;
+  }
+  const cleCalcul = `${cle} ${cible}${suite ? ` ${suite}` : ""}`;
+  if (complet !== null && complet >= cible) return { action: "rien", raison: `à jour (${cle} en ligne : ${complet})` };
+  if (suite && reussis.some((p) => p.titre.calcul === cible && p.titre.reste === suite)) {
+    return { action: "rien", raison: `${cle} ${cible} en ligne sans complément ; ${modele.complement} pas encore complet` };
+  }
+  const raison = `${cle} ${cible} complet${suite ? ` (${modele.complement} en retard)` : ""}, en ligne : ${complet ?? "rien"}`;
+  const depuis = maintenant.getTime() - FENETRE_HEURES * 3600e3;
+  const essais = miens.filter((p) => p.display_title === `Modèles, ${cleCalcul}` && Date.parse(p.created_at) >= depuis);
+  if (essais.length >= MAX_ESSAIS) return { action: "abandon", raison: `${raison} ; déjà ${essais.length} essais, plus de relance`, cle: cleCalcul };
+  if (essais.length && maintenant.getTime() - Date.parse(essais[0].created_at) < ATTENTE_MINUTES * 60e3) {
+    return { action: "attendre", raison: `${raison} ; dernier essai il y a moins de ${ATTENTE_MINUTES} min`, cle: cleCalcul };
+  }
+  return { action: "lancer", raison, cle: cleCalcul };
+}
+
 async function lireJson(reponse, quoi) {
   if (!reponse.ok) throw new Error(`${quoi} : ${reponse.status}`);
   return reponse.json();
@@ -235,21 +331,53 @@ async function tourSatellite(env, maintenant) {
   return decision;
 }
 
+async function tourModeles(env, maintenant) {
+  const cles = Object.keys(MODELES);
+  const jeux = [...new Set(cles.flatMap((cle) => [MODELES[cle].jeu, MODELES[cle].complement].filter(Boolean)))];
+  const depuis = new Date(maintenant.getTime() - FENETRE_MODELES_HEURES * 3600e3).toISOString().slice(0, 19) + "Z";
+  const adresse = `${env.GITHUB_API}/repos/${env.DEPOT}/actions/workflows/${env.WORKFLOW_MODELES}/runs`
+    + `?per_page=${PAGE_MODELES}&created=${encodeURIComponent(`>=${depuis}`)}`;
+  const [liste, ...latests] = await Promise.all([
+    fetch(adresse, { headers: enTetesGithub(env) }).then((r) => lireJson(r, "liste des passages des modèles")),
+    ...jeux.map((jeu) => lireOuNull(fetch(`${env.SOURCE}/${jeu}/latest.json`), `latest.json de ${jeu}`)),
+  ]);
+  const parJeu = Object.fromEntries(jeux.map((jeu, i) => [jeu, latests[i]]));
+  const passages = liste.workflow_runs || [];
+  const decisions = {};
+  for (const cle of cles) {
+    const modele = MODELES[cle];
+    decisions[cle] = deciderModele({ cle, modele, latest: parJeu[modele.jeu], complement: modele.complement ? parJeu[modele.complement] : null,
+      passages, maintenant });
+    console.log(`modèle ${cle} : ${decisions[cle].action} : ${decisions[cle].raison}`);
+  }
+  // Chaque lancement pour soi : un refus de GitHub pour un modèle ne retient pas les autres.
+  const lances = await Promise.allSettled(cles.filter((cle) => decisions[cle].action === "lancer").map(async (cle) => {
+    await lancer(env, env.WORKFLOW_MODELES, { modele: cle, calcul: decisions[cle].cle });
+    console.log(`${env.WORKFLOW_MODELES} lancé (${decisions[cle].cle})`);
+  }));
+  const erreur = lances.find((r) => r.status === "rejected");
+  if (erreur) throw erreur.reason;
+  return decisions;
+}
+
 /**
  * Un tour du minuteur : lit, décide, lance au besoin, pour vent.yml, stations.yml (si WORKFLOW_STATIONS est donnée) et
- * satellite.yml (si WORKFLOW_SATELLITE est donnée), chacun de son côté : l'erreur de l'un ne retient pas les autres, et le tour relance
- * la première à la fin pour qu'elle reste visible dans les journaux (dans l'ordre vent, stations, satellite).
- * Rend la décision de vent.yml, avec celle des stations sous "stations" et celle du satellite sous "satellite".
+ * satellite.yml (si WORKFLOW_SATELLITE est donnée) et modeles.yml (si WORKFLOW_MODELES est donnée, une décision par modèle), chacun de
+ * son côté : l'erreur de l'un ne retient pas les autres, et le tour relance la première à la fin pour qu'elle reste visible dans les
+ * journaux (dans l'ordre vent, stations, satellite, modèles).
+ * Rend la décision de vent.yml, avec celle des stations sous "stations", celle du satellite sous "satellite" et celles des modèles
+ * sous "modeles" (par clé).
  */
 export async function tour(env, maintenant = new Date()) {
   if (!env.GITHUB_TOKEN || !env.DEPOT) throw new Error("secrets GITHUB_TOKEN et DEPOT absents");
-  const [vent, stations, satellite] = await Promise.allSettled([
+  const [vent, stations, satellite, modeles] = await Promise.allSettled([
     tourVent(env, maintenant),
     env.WORKFLOW_STATIONS ? tourStations(env, maintenant) : Promise.resolve(null),
     env.WORKFLOW_SATELLITE ? tourSatellite(env, maintenant) : Promise.resolve(null),
+    env.WORKFLOW_MODELES ? tourModeles(env, maintenant) : Promise.resolve(null),
   ]);
-  const erreurs = [vent, stations, satellite].filter((r) => r.status === "rejected").map((r) => r.reason);
+  const erreurs = [vent, stations, satellite, modeles].filter((r) => r.status === "rejected").map((r) => r.reason);
   if (erreurs.length > 1) for (const erreur of erreurs.slice(1)) console.log(`erreur aussi : ${erreur.message}`);
   if (erreurs.length) throw erreurs[0];
-  return { ...vent.value, stations: stations.value, satellite: satellite.value };
+  return { ...vent.value, stations: stations.value, satellite: satellite.value, modeles: modeles.value };
 }

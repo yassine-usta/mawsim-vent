@@ -32,7 +32,7 @@ NATIVE = 0.4  # maille de la source, en degrés
 BASE = 0.5  # maille de travail : la plus fine des tuiles
 LEVELS = (1.0, 0.5)
 ROWS, COLS = 451, 900
-HOURLY_HOURS = 48  # heure par heure jusque-là (depuis le calcul du vent), puis toutes les trois heures
+HOURLY_HOURS = 78  # heure par heure jusque-là (depuis le calcul du vent, comme ICON), puis toutes les trois heures
 CONSUMERS = ("poussiere", "uv")  # les familles de CAMS : celles qui lisent ce fichier
 
 
@@ -51,7 +51,7 @@ class Plan:
 
 
 def wanted_times(valid_times, start, parse_time):
-    """Heure par heure sur 48 h à partir de [start] (le calcul du vent), puis toutes les trois heures, jusqu'à la fin de
+    """Heure par heure sur 78 h à partir de [start] (le calcul du vent), puis toutes les trois heures, jusqu'à la fin de
     CAMS (120 h). Les heures d'avant [start] sont passées : l'application n'en veut pas."""
     kept = []
     for text in valid_times:

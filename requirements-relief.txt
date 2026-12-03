@@ -1,0 +1,5 @@
+numpy>=2.0
+pillow>=11.0
+# Trait de côte (relief.py) : lecture des polygones de terre d'OpenStreetMap et index spatial.
+shapely>=2.0
+pyshp>=2.3

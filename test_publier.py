@@ -2,6 +2,7 @@
 préparation octet pour octet, l'index en dernier, et ne casse pas l'index en ligne quand un envoi échoue."""
 import argparse
 import datetime as dt
+import hashlib
 import json
 import os
 import shutil
@@ -33,13 +34,12 @@ def rewrite_index(site, change):
 
 def test_a_prepared_site_can_be_published(site):
     assert publier.check_site(site) == []
-    assert publier.main([site, "--cible", "github-pages"]) == 0
     assert publier.main([site, "--verifier"]) == 0
 
 
 def test_publishing_changes_nothing_in_the_folder(site):
     before = sorted((os.path.relpath(os.path.join(d, f), site), os.path.getsize(os.path.join(d, f))) for d, _, files in os.walk(site) for f in files)
-    publier.main([site, "--cible", "github-pages"])
+    publier.main([site, "--verifier"])
     after = sorted((os.path.relpath(os.path.join(d, f), site), os.path.getsize(os.path.join(d, f))) for d, _, files in os.walk(site) for f in files)
     assert before == after
 
@@ -47,7 +47,7 @@ def test_publishing_changes_nothing_in_the_folder(site):
 def test_a_missing_index_is_refused(site):
     os.remove(os.path.join(site, "index.json"))
     assert "index.json illisible" in publier.check_site(site)[0]
-    assert publier.main([site, "--cible", "github-pages"]) == 1
+    assert publier.main([site, "--verifier"]) == 1
 
 
 def test_an_unreadable_index_is_refused(site):
@@ -67,7 +67,7 @@ def test_a_site_without_the_wind_is_refused(site):
         for name in ("encoding", "tile", "levels", "path", "times"):
             del index[name]
     rewrite_index(site, drop_wind)
-    assert publier.main([site, "--cible", "github-pages"]) == 1
+    assert publier.main([site, "--verifier"]) == 1
 
 
 def test_a_missing_tile_of_the_first_or_last_hour_is_refused(site):
@@ -88,7 +88,9 @@ def test_a_family_without_hours_is_refused(site):
 
 
 def test_the_targets_are_listed():
-    assert set(publier.CIBLES) == {"github-pages", "cloudflare"}
+    assert set(publier.CIBLES) == {"cloudflare"}  # GitHub Pages n'est plus publié depuis décembre 2026
+    with pytest.raises(SystemExit):
+        publier.main(["site", "--cible", "github-pages"])
 
 
 def test_a_target_must_be_chosen():
@@ -116,8 +118,11 @@ class FakeWrangler:
     """Retient les Workers envoyés, dans l'ordre ; échoue pour ceux qu'on lui donne. Tient aussi ce que "sert" chaque
     Worker après un envoi réussi (son empreinte.json), que lit read() à la place du réseau."""
 
-    def __init__(self, failing=(), served=None, refused=()):
+    def __init__(self, failing=(), served=None, refused=(), late=(), flaky=()):
+        """[late] : en ligne, mais wrangler rend un échec (délai dépassé après l'envoi). [flaky] : échoue au premier envoi
+        seulement."""
         self.sent, self.failing, self.refused = [], set(failing), set(refused)
+        self.late, self.flaky = set(late), set(flaky)
         self.served = {} if served is None else served
 
     def __call__(self, folder):
@@ -127,11 +132,14 @@ class FakeWrangler:
             raise publier.RefusAuthentification(name)
         if name in self.failing:
             return False
+        if name in self.flaky:
+            self.flaky.discard(name)
+            return False
         marker = os.path.join(folder, "public", publier.EMPREINTE)
         if os.path.isfile(marker):
             with open(marker, encoding="utf-8") as source:
                 self.served[publier.base_url(name, SUFFIX) + publier.EMPREINTE] = json.load(source)
-        return True
+        return name not in self.late
 
     def read(self, url):
         return self.served[url]  # KeyError : Worker absent, comme un 404
@@ -170,8 +178,9 @@ def test_the_workers_follow_the_families():
 
 
 def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
-    """Chaque fichier du site est servi par un seul Worker, au même chemin, avec les mêmes octets ; chaque tuile de
-    l'index se retrouve en suivant base + path de son entrée ; les entrées ne gagnent que base et fingerprint."""
+    """Chaque fichier du site est servi par un seul Worker, sous le dossier de l'empreinte de sa famille, avec les mêmes
+    octets ; chaque tuile de l'index se retrouve en suivant base + path de son entrée ; les entrées ne gagnent que base
+    et fingerprint, et leur path est celui du site préfixé par l'empreinte."""
     envoi = options(tmp_path).dossier
     assert publier.main([site, "--cible", "cloudflare", "--dossier", envoi, "--sans-envoi"]) == 0
     index = published_index(envoi)
@@ -184,8 +193,9 @@ def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
                 continue
             assert relative not in served, f"{relative} servi par deux Workers"
             served[relative] = worker
-            assert read_bytes(os.path.join(public, *relative.split("/"))) == read_bytes(os.path.join(site, *relative.split("/")))
-    assert sorted(served) == [f for f in all_files(site) if f != "index.json"]
+            original = relative.split("/", 1)[1]  # sans le dossier de l'empreinte
+            assert read_bytes(os.path.join(public, *relative.split("/"))) == read_bytes(os.path.join(site, *original.split("/")))
+    assert sorted(name.split("/", 1)[1] for name in served) == [f for f in all_files(site) if f != "index.json"]
 
     with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
         prepared = json.load(source)
@@ -202,8 +212,9 @@ def test_cloudflare_round_trip_is_byte_for_byte(site, tmp_path, suffix):
                         assert served.get(relative.replace(os.sep, "/")) == worker, f"{key} : {relative} n'est pas chez {worker}"
                         checked += 1
         before = prepared if key is None else prepared["layers"][key]
-        after = {name: value for name, value in entry.items() if name not in ("base", "fingerprint", "layers")}
-        assert after == {name: value for name, value in before.items() if name != "layers"}
+        assert entry["path"] == f"{entry['fingerprint']}/{before['path']}"
+        after = {name: value for name, value in entry.items() if name not in ("base", "fingerprint", "path", "layers")}
+        assert after == {name: value for name, value in before.items() if name not in ("path", "layers")}
     assert checked == len(served)  # chaque fichier servi est une tuile décrite par l'index
 
 
@@ -253,6 +264,92 @@ def test_a_changed_tile_changes_the_fingerprint(site, tmp_path, suffix):
     assert again.sent == ["mawsim-air", "mawsim-index"]
 
 
+def test_the_tiles_live_under_the_folder_of_their_fingerprint(site, tmp_path, suffix):
+    """Chemins versionnés : le path de chaque famille commence par son empreinte, et son Worker range ses tuiles sous ce
+    dossier. Le gabarit après l'empreinte reste celui du site : l'app le remplit sans rien savoir de plus."""
+    prepared = {key: entry["path"] for key, entry in publier.site_families(layers_of_index(site))}
+    publish(site, tmp_path, FakeWrangler(), {})
+    envoi = options(tmp_path).dossier
+    index = published_index(envoi)
+    for key, entry in publier.site_families(index):
+        prefix, template = entry["path"].split("/", 1)
+        assert prefix == entry["fingerprint"] and template == prepared[key]
+        public = os.path.join(envoi, publier.worker_name(key), "public")
+        assert sorted(os.listdir(public)) == sorted([prefix, "_headers", publier.EMPREINTE])
+
+
+def test_a_new_calculation_moves_the_tiles_to_a_new_folder(site, tmp_path, suffix):
+    """Un calcul nouveau d'une famille change son empreinte, donc son dossier : l'index d'avant ne cite plus aucune de ses
+    tuiles dans le Worker renvoyé (404 net), au lieu de tuiles d'un autre calcul au même chemin."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    old = published_index(options(tmp_path).dossier)
+    tile = os.path.join(site, "a", "2026112106", "0", "0-0.png")
+    data = bytearray(read_bytes(tile))
+    data[-1] ^= 1
+    os.remove(tile)
+    with open(tile, "wb") as out:
+        out.write(data)
+    assert publish(site, tmp_path, FakeWrangler(served=first.served), old) == 0
+    new = published_index(options(tmp_path).dossier)
+    assert new["layers"]["air"]["path"] != old["layers"]["air"]["path"]
+    public = os.path.join(options(tmp_path).dossier, "mawsim-air", "public")
+    assert not os.path.exists(os.path.join(public, old["layers"]["air"]["fingerprint"]))
+    assert os.path.isdir(os.path.join(public, new["layers"]["air"]["fingerprint"]))
+    # Le vent n'a pas changé : même empreinte, même chemin, pas renvoyé.
+    assert new["path"] == old["path"]
+
+
+def test_workers_laid_out_before_versioned_paths_are_sent_again(site, tmp_path, suffix):
+    """Un Worker qui sert les mêmes tuiles à l'ancienne place (sans dossier d'empreinte) n'est pas "inchangé" : l'index
+    nouveau citerait des chemins qu'il n'a pas. Son empreinte d'envoi d'avant, sans la disposition, fait tout renvoyer."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    for url, served in first.served.items():
+        worker = urllib.parse.urlsplit(url).hostname.split(".")[0]
+        text = json.dumps({"tiles": served["tuiles"], "headers": publier.EN_TETES_TUILES, "config": publier.worker_config(worker)}, sort_keys=True)
+        served["empreinte"] = hashlib.sha256(text.encode()).hexdigest()[:32]  # la formule d'avant les chemins versionnés
+    again = FakeWrangler(served=first.served)
+    assert publish(site, tmp_path, again, published_index(options(tmp_path).dossier)) == 0
+    assert sorted(again.sent) == sorted(first.sent)
+
+
+def test_a_failed_family_keeps_the_versioned_path_its_worker_still_serves(site, tmp_path, suffix):
+    """Un calcul nouveau dont l'envoi échoue : l'index garde l'entrée en ligne, path compris (l'ancien dossier, que le
+    Worker sert encore), jamais le path du calcul qui n'est pas parti."""
+    first = FakeWrangler()
+    publish(site, tmp_path, first, {})
+    live = published_index(options(tmp_path).dossier)
+    tile = os.path.join(site, "a", "2026112106", "0", "0-0.png")
+    data = bytearray(read_bytes(tile))
+    data[-1] ^= 1
+    os.remove(tile)
+    with open(tile, "wb") as out:
+        out.write(data)
+    assert publish(site, tmp_path, FakeWrangler(failing={"mawsim-air"}, served=first.served), live) == 1
+    air = published_index(options(tmp_path).dossier)["layers"]["air"]
+    assert air == live["layers"]["air"]
+    assert air["path"].startswith(live["layers"]["air"]["fingerprint"] + "/")
+
+
+def test_entries_without_tiles_are_left_as_they_are(site, tmp_path, suffix):
+    """Les entrées sans tuiles à elles (stations, satellite à manifeste, familles faites une fois) ne sont pas touchées :
+    ni dossier d'empreinte, ni path ajouté."""
+    satellite = {"kind": "satellite", "base": "https://mawsim-satellite.essai.workers.dev/", "latest": "satellite.json", "kept": True}
+    stations = {"kind": "stations", "base": "https://mawsim-stations.essai.workers.dev/", "latest": "latest.json", "kept": True}
+    live = {"run": "2026-11-21T00:00Z", "layers": {"relief": kept_entry(), "satellite": satellite, "stations": stations}}
+    publish(site, tmp_path, FakeWrangler(), live)
+    layers = published_index(options(tmp_path).dossier)["layers"]
+    assert layers["relief"] == kept_entry()
+    assert layers["satellite"] == satellite
+    assert layers["stations"] == stations
+
+
+def layers_of_index(site):
+    with open(os.path.join(site, "index.json"), encoding="utf-8") as source:
+        return json.load(source)
+
+
 def test_a_failed_layer_keeps_its_online_entry(site, tmp_path, suffix):
     publish(site, tmp_path, FakeWrangler(), {})
     live = published_index(options(tmp_path).dossier)
@@ -293,7 +390,36 @@ def test_a_failed_wind_without_online_entry_never_sends_the_index(site, tmp_path
 
 
 def test_a_failed_index_is_a_failure(site, tmp_path, suffix):
-    assert publish(site, tmp_path, FakeWrangler(failing={"mawsim-index"}), {}) == 1
+    wrangler = FakeWrangler(failing={"mawsim-index"})
+    assert publish(site, tmp_path, wrangler, {}) == 1
+    assert wrangler.sent.count("mawsim-index") == publier.ESSAIS_INDEX  # deux envois, de deux essais de wrangler chacun
+
+
+def test_the_index_is_sent_again_after_a_failure(site, tmp_path, suffix):
+    wrangler = FakeWrangler(flaky={"mawsim-index"})
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    assert wrangler.sent[-2:] == ["mawsim-index", "mawsim-index"]
+
+
+def test_a_worker_online_despite_a_failed_wrangler_keeps_its_new_entry(site, tmp_path, suffix):
+    """wrangler rend un échec, mais le Worker sert déjà le nouvel envoi (son empreinte.json le dit) : l'index prend la
+    nouvelle entrée, celle dont le Worker sert les dossiers, pas celle en ligne."""
+    publish(site, tmp_path, FakeWrangler(), {})
+    live = published_index(options(tmp_path).dossier)
+    live.update(fingerprint="ancienne", path="ancienne/t/{time}/{level}/{row}-{col}.png")
+    wrangler = FakeWrangler(late={"mawsim-vent"})
+    assert publish(site, tmp_path, wrangler, live) == 0
+    index = published_index(options(tmp_path).dossier)
+    assert index["fingerprint"] != "ancienne" and index["path"].startswith(index["fingerprint"] + "/")
+
+
+def test_the_wind_goes_last_just_before_the_index(site, tmp_path, suffix):
+    wrangler = FakeWrangler()
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    assert wrangler.sent[-2:] == ["mawsim-vent", "mawsim-index"]
+    families = [{"key": key} for key in ("air", None, "nouvelle", "fire", "sky")]
+    assert [family["key"] for family in publier.send_order(families)] == ["nouvelle", "fire", "sky", "air", None]
+    assert set(publier.WORKERS) <= set(publier.ORDRE_ENVOI)  # toute famille connue a sa place
 
 
 def test_a_family_over_the_margin_sends_nothing(site, tmp_path, suffix, monkeypatch):
@@ -359,8 +485,8 @@ def test_satellite_entry_follows_fond_pret_through_cloudflare_even_after_carry_k
 
 
 # ---------------------------------------------------------------------------------------------------------------------
-# Les vagues, famille que Cloudflare seul sert (CLOUDFLARE_SEUL) : retirée de Pages, gardée en ligne quand elle manque, et
-# seule refusée quand elle dépasse la garde.
+# Les vagues, famille d'un autre calcul (CLOUDFLARE_SEUL) : gardée en ligne quand elle manque, et seule refusée quand elle
+# dépasse la garde.
 
 WAVES_TIMES = ["2026-11-21T06:00Z", "2026-11-21T09:00Z"]
 
@@ -392,53 +518,23 @@ def test_waves_are_one_of_the_cloudflare_only_families():
     assert publier.worker_name("waves") == "mawsim-vagues"
 
 
-def test_pages_does_not_get_the_cloudflare_only_families(site, capsys):
-    count = add_waves(site, files=4)
-    before = {key: value for key, value in layers_of(site).items() if key != "waves"}
-    assert publier.main([site, "--cible", "github-pages"]) == 0
-    assert not os.path.exists(os.path.join(site, "w"))
-    layers = layers_of(site)
-    assert "waves" not in layers and layers == before  # les autres entrées sont intactes
-    assert os.path.isfile(os.path.join(site, "t", "2026112106", "0", "0-0.png"))  # et leurs tuiles
-    assert f"{count} fichiers" in capsys.readouterr().out
-    assert publier.check_site(site) == []
-
-
-def test_the_pages_site_is_checked_without_them(site):
-    """Une famille Cloudflare seul abîmée (heure d'index sans tuile) ne retient pas Pages, qui ne la porte pas."""
-    add_waves(site)
-    os.remove(os.path.join(site, "w", "2026112109", "0", "0-0.png"))
-    assert publier.main([site, "--verifier"]) == 1
-    assert publier.main([site, "--cible", "github-pages"]) == 0
-
-
-def test_the_cloudflare_only_families_are_removed_from_pages_only(site, tmp_path, suffix):
+def test_the_waves_go_to_cloudflare(site, tmp_path, suffix):
     add_waves(site)
     assert publier.main([site, "--verifier"]) == 0
     assert os.path.isdir(os.path.join(site, "w"))  # vérifier ne retire rien
     wrangler = FakeWrangler()
     assert publish(site, tmp_path, wrangler, {}) == 0
-    assert "mawsim-vagues" in wrangler.sent  # Cloudflare la reçoit
+    assert "mawsim-vagues" in wrangler.sent
     assert "waves" in published_index(options(tmp_path).dossier)["layers"]
 
 
-def test_removing_from_pages_is_repeatable_and_leaves_a_site_without_them_alone(site):
-    assert publier.retirer_cloudflare_seul(site) == []
-    add_waves(site, files=2)
-    removed = publier.retirer_cloudflare_seul(site)
-    assert [(key, count) for key, count, _ in removed] == [("waves", 3)]
-    assert removed[0][2] == 3 * len(b"png")
-    assert publier.retirer_cloudflare_seul(site) == []
-
-
-def test_a_family_path_that_leaves_the_site_is_never_removed(site, tmp_path):
-    outside = tmp_path / "ailleurs"
-    outside.mkdir()
-    (outside / "garde.txt").write_text("a garder")
-    rewrite_index(site, lambda index: index["layers"].update(waves={**waves_entry(), "path": "../ailleurs/{time}"}))
-    publier.retirer_cloudflare_seul(site)
-    assert (outside / "garde.txt").exists()
-    assert "waves" not in layers_of(site)
+def test_github_pages_is_gone():
+    """Plus de cible ni de retrait pour GitHub Pages, et plus aucun job de vent.yml ne le publie."""
+    assert not hasattr(publier, "github_pages") and not hasattr(publier, "retirer_cloudflare_seul")
+    with open(os.path.join(os.path.dirname(__file__), ".github", "workflows", "vent.yml"), encoding="utf-8") as source:
+        text = source.read()
+    for word in ("pages", "github.io", "deploy-pages", "upload-pages-artifact", "id-token"):
+        assert word not in text.replace("GitHub Pages n'est plus publié", ""), word
 
 
 def test_a_cloudflare_only_family_that_does_not_fit_is_the_only_one_left_out(site, tmp_path, suffix, monkeypatch, capsys):
@@ -712,7 +808,7 @@ def tiles_per_hour(steps):
 
 def test_the_biggest_pass_fits_the_margin(monkeypatch):
     """Au plus gros passage prévu, chaque famille tient sous la marge de 15 000 fichiers (elle-même sous les 20 000 d'un
-    Worker). Heures et niveaux tirés du code des familles, avec le pas horaire porté à 78 h."""
+    Worker). Heures et niveaux tirés du code des familles (pas horaire de 78 h)."""
     import datetime as dt
 
     import feu
@@ -726,9 +822,8 @@ def test_the_biggest_pass_fits_the_margin(monkeypatch):
     run = dt.datetime(2026, 11, 22, 0, tzinfo=dt.timezone.utc)
     hourly = lambda start, hours: [f"{start + dt.timedelta(hours=h):{fmt}}" for h in range(hours + 1)]  # noqa: E731
 
-    monkeypatch.setattr(source_icon, "HOURLY_HOURS", 78)
+    assert source_icon.HOURLY_HOURS == source_cams.HOURLY_HOURS == 78
     icon_hours = len(source_icon.wanted_times(run, hourly(run, source_icon.LAST_HOUR), outils.parse_time))
-    monkeypatch.setattr(source_cams, "HOURLY_HOURS", 78)
     cams_times = source_cams.wanted_times(hourly(run, 120), run, outils.parse_time)  # CAMS du même calcul : le plus long
     sea = cur = 0
     for minutes in range(0, 24 * 60, 10):
@@ -748,3 +843,27 @@ def test_the_biggest_pass_fits_the_margin(monkeypatch):
         assert count + 2 <= publier.MARGE_FICHIERS, f"{name} : {count} fichiers"
     assert (icon_hours, sea, cur) == (113, 4, 13)
     assert max(biggest.values()) == 4746
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Le relief de la terre seule (relief.py) : l'entrée fixe layers.relief est écrite quand le manifeste répond.
+
+def test_the_relief_entry_is_written_when_its_manifest_answers(site, tmp_path, suffix):
+    base = publier.base_url(publier.RELIEF_WORKER, SUFFIX)
+    wrangler = FakeWrangler(served={base + "relief.json": {"kind": "relief", "parts": [{"base": base}], "source": "Relief : Terrain Tiles"}})
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    entry = published_index(options(tmp_path).dossier)["layers"]["relief"]
+    assert entry == {"kind": "relief", "base": base, "latest": "relief.json", "source": "Relief : Terrain Tiles", "kept": True}
+    assert "mawsim-relief" not in wrangler.sent  # le relief n'est pas envoyé par ce passage : il se fait à part (relief.yml)
+
+
+def test_the_relief_entry_is_kept_from_the_online_index_when_the_manifest_is_silent(site, tmp_path, suffix):
+    base = publier.base_url(publier.RELIEF_WORKER, SUFFIX)
+    online = {"kind": "relief", "base": base, "latest": "relief.json", "source": "Relief", "kept": True}
+    assert publish(site, tmp_path, FakeWrangler(), {"layers": {"relief": online}}) == 0
+    assert published_index(options(tmp_path).dossier)["layers"]["relief"] == online
+
+
+def test_without_a_relief_nothing_is_written_for_it(site, tmp_path, suffix):
+    assert publish(site, tmp_path, FakeWrangler(), {}) == 0
+    assert "relief" not in published_index(options(tmp_path).dossier)["layers"]

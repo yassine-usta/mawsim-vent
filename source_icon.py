@@ -51,7 +51,7 @@ NATIVE_FIELDS = (
     "rain", "showers", "snowfall_water_equivalent",  # précipitations (avec "precipitation")
     "direct_radiation", "diffuse_radiation",  # soleil
 )
-HOURLY_HOURS = 48  # heure par heure jusque-là, puis toutes les trois heures
+HOURLY_HOURS = 78  # heure par heure jusque-là (tout ce qu'ICON calcule à l'heure), puis toutes les trois heures
 LAST_HOUR = 180  # sept jours et demi
 
 
@@ -66,7 +66,7 @@ def is_native(dataset):
 
 
 def wanted_times(run, valid_times, parse_time):
-    """Heure par heure sur 48 h, puis toutes les trois heures jusqu'à sept jours et demi."""
+    """Heure par heure sur 78 h, puis toutes les trois heures jusqu'à sept jours et demi."""
     kept = []
     for text in valid_times:
         valid = parse_time(text)
