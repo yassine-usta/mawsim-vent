@@ -490,6 +490,29 @@ class EtatManquant(Exception):
     demande l'entrée "repartir" de satellite.yml (--repartir)."""
 
 
+def owner(path):
+    """Le Worker d'un chemin de l'état : une tuile, celui de son niveau ; le fond, le principal ; autre chose, None."""
+    parts = path.strip("/").split("/")
+    if len(parts) == 4 and parts[0] == "s":
+        try:
+            return WORKER_DU_NIVEAU.get(int(parts[2]))
+        except ValueError:
+            return None
+    if parts[0] == "fond":
+        return WORKER_PRINCIPAL
+    return None
+
+
+def own_paths(worker, files):
+    """Retire de l'état [files] d'un Worker (sur place) les chemins qui ne sont pas à lui : tuiles des niveaux de l'autre,
+    fond chez le fin, chemins inconnus. Rend le nombre retiré. Répare sans intervention l'état du fin écrasé par celui du
+    principal (3 décembre 2026) : le passage suivant renvoie un état juste."""
+    wrong = [path for path in files if owner(path) != worker]
+    for path in wrong:
+        del files[path]
+    return len(wrong)
+
+
 class Passage:
     """L'état d'un passage : ce que servent les Workers, ce qui part. [read] : lecture d'une adresse (octets, None si 404)."""
 
@@ -526,7 +549,10 @@ class Passage:
             for worker in emptied:
                 self.state[worker] = {"version": 1, "fichiers": {}}
             self.fond_vide = WORKER_PRINCIPAL in emptied
-        self.new = {}  # chemin -> octets des fichiers neufs (tuiles écrites sur le disque : chemin du fichier)
+        # Fichiers neufs, par Worker : {worker: {chemin: octets, ou chemin du fichier sur le disque}}. Un seul dictionnaire par
+        # chemin faisait partir l'etat.json du principal sous l'empreinte de celui du fin (même chemin), du 2 au 3 décembre 2026.
+        self.new = {worker: {} for worker in ORDRE_ENVOI}
+        self.repaired = {worker: own_paths(worker, self.state[worker]["fichiers"]) for worker in ORDRE_ENVOI}
         main = self.state[WORKER_PRINCIPAL]
         self.absent = set(main.get("absentes", []))
         self.failures = dict(main.get("echecs", {}))
@@ -534,7 +560,7 @@ class Passage:
         self.refus = main.get("refus_compte")  # dernier refus du compte EUMETSAT par le CAS (heure), ou None
         self.refus_nouveau = False  # premier refus vu dans ce passage : le passage finit en échec (courriel)
         self.knots = {}
-        self.changed = False
+        self.changed = any(self.repaired.values())  # un état réparé repart même sans image nouvelle
         self._initial = (set(self.absent), dict(self.failures), self.refus)
 
     def published_times(self):
@@ -559,9 +585,11 @@ class Passage:
         return all(n >= SEUIL_FOND for name in ("g3", "g1") for n in self.counts[name])
 
     def content(self, worker):
+        new = self.new[worker]
+
         def get(path):
-            if path in self.new:
-                value = self.new[path]
+            if path in new:
+                value = new[path]
                 if isinstance(value, bytes):
                     return value
                 with open(value, "rb") as source:
@@ -588,7 +616,7 @@ class Passage:
     def add(self, worker, files, payload):
         """Ajoute des fichiers neufs : [files] {chemin: (empreinte, taille)}, [payload] {chemin: octets ou fichier}."""
         self.state[worker]["fichiers"].update({p: list(v) for p, v in files.items()})
-        self.new.update(payload)
+        self.new[worker].update(payload)
         self.changed = True
 
     def note_failure(self, moment, log=print):
@@ -638,7 +666,7 @@ class Passage:
                     body["refus_compte"] = self.refus
             extra[f"/{ETAT}"] = json.dumps(body, separators=(",", ":")).encode()
             for path, data in extra.items():
-                self.new[path] = data
+                self.new[worker][path] = data
             listing = {p: tuple(v) for p, v in state.items()}
             listing.update({p: (envoi.empreinte(d, p), len(d)) for p, d in extra.items()})
             if len(listing) > MARGE_FICHIERS:
@@ -878,6 +906,9 @@ def run_pass(args, log=print, clock=utc_now):
     except (OSError, ValueError) as error:
         annonce("warning", f"Workers du satellite illisibles ({type(error).__name__}) : rien n'est fait, le passage suivant réessaiera.")
         return 0
+    for worker, count in passage.repaired.items():
+        if count:
+            annonce("warning", f"{worker} : {count} chemins d'un autre Worker retirés de son état (réparation automatique)")
     if args.repartir:
         emptied = [w for w in ORDRE_ENVOI if not passage.served[w]]
         what = ", ".join(emptied) + " vidé(s)" if emptied else "les deux Workers ont leur état, rien n'est vidé"
@@ -913,6 +944,15 @@ def run_pass(args, log=print, clock=utc_now):
             annonce("warning", f"capacités d'EUMETView illisibles pendant {args.attente / 60:.0f} minutes")
         else:
             no_new_image(last, report.get("dernieres") or {}, clock(), log)
+        if any(passage.repaired.values()) and last and not args.sans_envoi:
+            # Un état réparé part tout de suite, sans attendre une image nouvelle.
+            try:
+                send(passage, last, passage_received(passage), envoi.Api(jeton, compte), log)
+            except envoi.RefusJeton as error:
+                annonce("error", f"Cloudflare refuse le jeton ({error}) : vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
+                return 1
+            except envoi.ErreurCloudflare as error:
+                annonce("warning", f"Envoi de l'état réparé en échec ({error}) : les Workers servent encore la version d'avant.")
         return refusal_exit(passage, stale_exit(passage, clock()))
     # EUMETView publie toutes les 10 minutes : sa dernière image (:10, :30, :50) compte pour le créneau de la cadence qui la
     # précède, toujours paru lui aussi (>= wanted, qui est un créneau).
