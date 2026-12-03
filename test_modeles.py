@@ -1015,13 +1015,22 @@ class TestModeleMondial:
         assert at(mean, 0, 0) == values[nearest.index[90, 180]]
         assert block.empty == 181 * 360 - 5  # cinq mailles ont des points
 
-    def test_only_ecmwf_is_split_and_its_windows_are_small(self):
-        ifs = modeles.MODELS["ifs"]
+    def test_ecmwf_is_split_and_gfs_keeps_one_window_on_its_fine_zone(self):
+        """ECMWF : niveaux larges sur une fenêtre mondiale au 0,25°, niveau fin sur la zone fine (modeles.FINE_ZONE). GFS
+        (décision du 3 décembre) : niveau fin sur la même zone, une seule fenêtre pour garder ses niveaux larges tels quels.
+        Un seul Worker par famille pour les deux ; les autres modèles gardent une fenêtre."""
+        ifs, gfs = modeles.MODELS["ifs"], modeles.MODELS["gfs"]
         (coarse_levels, coarse), (fine_levels, fine) = ifs.windows()
         assert coarse_levels == (0, 1, 2) and fine_levels == (3,)
         assert (coarse.step, coarse.rows, coarse.cols, coarse.is_global) == (0.25, 721, 1440, True)
         assert (fine.rows, fine.cols) == (8 * 180 + 1, 7 * 180 + 1)
         assert coarse.rows * coarse.cols + fine.rows * fine.cols < 0.32 * ifs.window().rows * ifs.window().cols
+        assert not gfs.split and gfs.windows() == ((gfs.levels, gfs.window()),)
+        assert gfs.tiles(4) == (2, 7, 6, 11) and gfs.tiles(2) == (0, 3, 0, 7)  # 45 S à 90 N, 45 O à 90 E ; mondial
+        assert ifs.fine_zone == gfs.fine_zone == modeles.FINE_ZONE
+        for model in (ifs, gfs):
+            assert len(model.worker_plan()) == 1 and not model.worker_plan()[0].rows
+        assert sum(gfs.worker_tiles(w) for w in gfs.worker_plan()) == 42 + 36
         for key, model in modeles.MODELS.items():
             assert model.split == (key == "ifs"), key
             if key != "ifs":

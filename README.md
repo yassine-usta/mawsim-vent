@@ -12,7 +12,9 @@ Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouv
    heure, partagée par les familles qui le lisent ; pour ICON, seules les grandeurs utiles, regrillées depuis la
    grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
    finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
-   dans un dossier.
+   dans un dossier. Deux heures sont en cours à la fois, et les PNG s'encodent sur des fils partagés
+   (`outils.writer_pool`), au niveau 7 de zlib (`outils.PNG_LEVEL`, décision du 3 décembre 2026 : 3,7 fois plus rapide que
+   le niveau 9 pour 1,2 % de poids en plus, mêmes pixels).
 2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur Cloudflare (voir "Publication"). GitHub Pages
    n'est plus publié depuis décembre 2026.
 
@@ -171,7 +173,7 @@ que la carte suive la source de l'accueil et zoome à la finesse du modèle (`mo
 | Clé      | Modèle             | Jeu d'Open-Meteo             | Zone                   | Niveaux        | Calculs, horizon |
 |----------|--------------------|------------------------------|------------------------|----------------|------------------|
 | `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde ; niveau 3 sur l'Europe, l'Afrique et le Moyen-Orient (45° S à 75° N, 30° O à 75° E) | 0, 1, 2, 3 | 4 par jour ; 360 h à 0 et 12 h, 144 h à 6 et 18 h |
-| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 384 h |
+| `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde ; niveau 4 sur la même zone fine qu'ECMWF (tuiles de 22,5° : 45° S à 90° N, 45° O à 90° E) | 0, 1, 2, 4 | 4 par jour, 384 h |
 | `arpege` | ARPEGE Europe 0,1° | `meteofrance_arpege_europe`  | 20 à 72° N, 32° O à 42° E | 2, 3        | 4 par jour, 102 h |
 | `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | 25 à 71,5° N, 25,125° O à 63,625° E | 2, 4, 5 | 4 principaux par jour, 120 h |
 | `icon2i` | ICON-2I 2,2 km     | `italia_meteo_arpae_icon_2i` | 33,7 à 48,9° N, 3 à 22° E | 5, 6        | 2 par jour, 72 h |
@@ -238,10 +240,10 @@ hors du dépôt).
 publie dans le même job ; jamais par `vent.yml`) :
 
 - `mawsim-<clé>-index` sert le manifeste (une minute de cache) et l'altitude du modèle ; `mawsim-<clé>-<famille>` chaque
-  famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ; un niveau
-  peut aussi être découpé par lignes de tuiles (`"parts"`), ce qu'aucun modèle ne fait depuis que le niveau 3 d'ECMWF se
-  limite à l'Europe, l'Afrique et le Moyen-Orient (décision du 3 décembre 2026). 40 Workers pour les modèles (41 avec
-  `mawsim-altitude`, celle d'ICON), chacun sous la garde de
+  famille. Le code permet aussi `mawsim-<clé>-<famille>-<suffixe>` pour un niveau servi à part (`"worker": "fin"`) ou
+  découpé par lignes de tuiles (`"parts"`), ce dont aucun modèle ne se sert depuis que les niveaux fins d'ECMWF et de GFS se
+  limitent à la zone fine (`modeles.FINE_ZONE`, l'Europe, l'Afrique et le Moyen-Orient ; décisions du 3 décembre 2026).
+  34 Workers pour les modèles (35 avec `mawsim-altitude`, celle d'ICON), chacun sous la garde de
   15 000 fichiers au pas horaire de 78 h (essai `test_every_worker_stays_under_the_guard_at_78_hours`).
 - Chemins versionnés : une empreinte par famille, sur les fichiers de tous ses Workers ; ses tuiles sont rangées sous
   `<empreinte>/` dans chacun, et la `base` de chaque niveau ou part se termine par l'empreinte. Adresse d'une tuile :
