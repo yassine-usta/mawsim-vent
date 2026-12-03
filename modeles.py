@@ -91,6 +91,7 @@ class Modele:
     workers: tuple = None  # Workers de chaque famille ; None : un seul, tous les niveaux
     margin: float = 0.0  # degrés, près du bord du domaine, où l'app prend plutôt un autre modèle (note de format)
     attribution: str = ""
+    two_windows: bool = True  # pour un modèle mondial à fine_zone : niveaux larges sur leur propre fenêtre (split)
     native_zone: bool = False  # zone fixe vérifiée à chaque passage contre les centres (grille native, domaine non
     # rectangulaire)
 
@@ -115,7 +116,7 @@ class Modele:
     def split(self):
         """Vrai pour un modèle mondial dont le niveau le plus fin ne couvre qu'une zone (fine_zone : ECMWF) : deux
         fenêtres au lieu d'une (windows)."""
-        return self.zone is None and self.fine_zone is not None and len(self.levels) > 1
+        return self.two_windows and self.zone is None and self.fine_zone is not None and len(self.levels) > 1
 
     def windows(self):
         """((niveaux, fenêtre), ...) : où regriller chaque niveau. Une seule fenêtre, au pas du niveau le plus fin, pour
@@ -151,6 +152,11 @@ class Modele:
         return count
 
 
+# La zone des niveaux fins des modèles mondiaux (ECMWF, puis GFS) : l'Europe, l'Afrique et le Moyen-Orient (décisions de
+# l'utilisateur du 3 décembre 2026, alléger GitHub Actions). Bornes générales, alignées sur les tuiles de 15° (le niveau 3
+# d'ECMWF) ; les tuiles de 22,5° de GFS qui la touchent vont de 45° S à 90° N et de 45° O à 90° E.
+FINE_ZONE = (-45.0, 75.0, -30.0, 75.0)
+
 GFS025 = grilles.Source("reguliere", (721, 1440), -90.0, 90.0, -180.0, 179.75)
 WIND = ("wind_u_component_10m", "wind_v_component_10m")
 COMMON = ("temperature_2m", "cloud_cover", "precipitation", "snowfall_water_equivalent", "cloud_cover_low",
@@ -167,7 +173,7 @@ MODELS = {
         # 2026 : alléger GitHub Actions ; ce niveau faisait 80 % du volume) : bornes générales alignées sur les tuiles,
         # 45° S à 75° N, 30° O à 75° E, lignes 3 à 10, colonnes 10 à 16, 56 tuiles par heure. Les niveaux 0 à 2 restent
         # mondiaux. Avec eux, 98 tuiles par heure, 10 486 fichiers à 107 heures : un seul Worker par famille.
-        fine_zone=(-45.0, 75.0, -30.0, 75.0),
+        fine_zone=FINE_ZONE,
         complete_from_previous=True,
         attribution="Open-Meteo (CC BY 4.0), modèle IFS d'ECMWF (CC BY 4.0), modifié (regrillé)"),
     "gfs": Modele(
@@ -178,7 +184,13 @@ MODELS = {
         crs=("bbox", (-89.912125, -180.0, 89.912125, 179.88281)),
         complement=("ncep_gfs025", GFS025, ("wind_gusts_10m", "pressure_msl"), ("bbox", (-90.0, -180.0, 90.0, 179.75))),
         sky_needs_complement=True,
-        workers=(Worker("", (0, 1, 2)), Worker("fin", (4,))),
+        # Le niveau fin (0,125°, tuiles de 22,5°) sur la zone fine seulement (FINE_ZONE, décision du 3 décembre 2026) : 36
+        # tuiles par heure au lieu de 128 ; hors de la zone, GFS garde son 0,25°. Avec les niveaux 0 à 2, 78 tuiles par
+        # heure, 8 814 fichiers à 113 heures : un seul Worker par famille (plus de "-fin"). Une seule fenêtre (0,125° sur
+        # la Terre) : ses niveaux 0 à 2 restent les mêmes pixels qu'avant. Deux fenêtres, comme ECMWF, auraient fait 18 %
+        # de calcul en moins mais changé leurs valeurs (moyenne plus étroite, rafales sans le maximum des voisines).
+        fine_zone=FINE_ZONE,
+        two_windows=False,
         attribution="Open-Meteo (CC BY 4.0), modèle GFS de la NOAA (domaine public), modifié (regrillé)"),
     "arpege": Modele(
         "arpege", "meteofrance_arpege_europe", "ARPEGE Europe 0,1°", 11.0,

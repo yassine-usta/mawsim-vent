@@ -125,11 +125,12 @@ def coarser(field, factor, peak=False):
     return np.max(windows, axis=0) if peak else np.mean(windows, axis=0)
 
 
-# L'encodage des PNG (zlib au niveau 9, optimize=True) fait l'essentiel du temps de calcul de l'atelier : 19 ms par tuile
-# sur un fil, mesuré le 3 décembre 2026, contre moins d'une milliseconde pour tout le reste d'une tuile. Il se fait donc sur
-# WRITERS fils partagés par tout le passage (Pillow lâche le verrou de Python pendant l'encodage) : les mêmes octets qu'un
-# seul fil. (Une mémoire des tuiles uniformes, le soleil la nuit ou les précipitations à sec, a été essayée et laissée :
-# zlib les encode en 0,5 ms.)
+# L'encodage des PNG fait l'essentiel du temps de calcul de l'atelier. Il se fait sur WRITERS fils partagés par tout le
+# passage (Pillow lâche le verrou de Python pendant l'encodage), au niveau PNG_LEVEL de zlib : décision de l'utilisateur du 3
+# décembre 2026 (alléger GitHub Actions). Mesuré sur 400 tuiles de GFS et d'ECMWF : 4,3 ms par tuile au niveau 7 contre
+# 15,8 ms avec optimize=True (niveau 9), pour 1,2 % de poids en plus ; les pixels sont les mêmes (PNG sans perte), seuls les
+# octets des fichiers changent. Le relief (fait une fois) et le satellite ont leur propre encodage.
+PNG_LEVEL = 7
 WRITERS = max(1, min(8, os.cpu_count() or 2))
 _pool = None
 _pool_lock = threading.Lock()
@@ -146,7 +147,7 @@ def writer_pool():
 
 def save_png(rgb, path):
     """Écrit la tuile ([rgb] : lignes du sud au nord ; dans l'image, le nord est en haut) ; rend son poids."""
-    Image.fromarray(rgb[::-1], "RGB").save(path, optimize=True)
+    Image.fromarray(rgb[::-1], "RGB").save(path, compress_level=PNG_LEVEL)
     return os.path.getsize(path)
 
 
