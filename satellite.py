@@ -79,7 +79,9 @@ AGENT = "mawsim-atelier (satellite)"
 SOURCE = "Contient des données Meteosat modifiées, EUMETSAT {an} (CC BY 4.0) ; pluie : H SAF (EUMETSAT)"
 TUILES = "s/{time}/{level}/{row}-{col}.png"
 TUILES_PLUIE = "r/{time}/{level}/{row}-{col}.png"  # tuiles d'une image dont la pluie a été rattrapée (bleu rempli)
-RATTRAPAGE_PLUIE = dt.timedelta(minutes=90)  # une image partie sans pluie est complétée au plus tard à cet âge
+RATTRAPAGE_PLUIE = dt.timedelta(hours=3)  # une image partie sans pluie est complétée au plus tard à cet âge (H40B a
+# paru jusqu'à 82 min après l'heure nominale le 3 décembre 2026) ; ses tuiles r/ restent 6 h
+DUREE_PASSAGE = dt.timedelta(minutes=15)  # temps de travail d'un passage : le minuteur lance le suivant 20 min après
 DUREE_PLUIE = 90  # secondes prévues pour compléter la pluie d'une image (lecture des tuiles, calcul, écriture)
 IMMUABLE = "  ! Cache-Control\n  Cache-Control: public, max-age=86400, immutable\n"
 SANS_CACHE = "  ! Cache-Control\n  Cache-Control: no-store\n"
@@ -1018,6 +1020,13 @@ def once_describe(log):
 def run_pass(args, log=print, clock=utc_now):
     """Un passage. [clock] : l'heure UTC (datetime), passée jusqu'au calcul du temps qui reste avant l'image suivante."""
     now = clock()
+    # Budget des rattrapages (pluie, éclairs, image manquée) : le temps qui reste au passage lui-même, pas l'heure de parution
+    # de l'image suivante (fausse quand EUMETView a une heure de retard, comme le 3 décembre 2026).
+    deadline = now + DUREE_PASSAGE
+
+    def budget():
+        return (deadline - clock()).total_seconds()
+
     suffix = os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/")
     if not suffix:
         annonce("error", "CLOUDFLARE_SOUS_DOMAINE absent : adresses des Workers inconnues, rien n'est fait.")
@@ -1094,7 +1103,7 @@ def run_pass(args, log=print, clock=utc_now):
                 connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
         if connexion is not None and last and not args.sans_envoi and not passage.rain_paused(clock()):
             code = fill_and_send(passage, connexion, last, clock, envoi.Api(jeton, compte), log,
-                                 budget=lambda: (passage.started + 8 * 60) - time.time())
+                                 budget=budget)
             note_connexion(passage, connexion, clock())
             if code:
                 return code
@@ -1136,23 +1145,22 @@ def run_pass(args, log=print, clock=utc_now):
             send(passage, newest_published, received, api, log)
         else:
             log("Rien de neuf à envoyer.")
-        next_image = available + PAS + PARUTION_MIN
         # Rattrapage de la pluie (moins cher qu'une image) : les images parties sans pluie, si H40B a paru depuis.
         if connexion is not None:
             fill_rain(passage, quiet_rain(connexion, log), clock(), log,
-                      budget=lambda: (next_image - clock()).total_seconds())
+                      budget=budget)
             note_connexion(passage, connexion, clock())
             if passage.dirty():
                 send(passage, newest_published, passage_received(passage), api, log)
-        # Rattrapage : une image manquée des 6 dernières heures, si le temps qui reste avant la parution de l'image suivante
-        # suffit pour une image comme celle-ci (avec une marge).
-        remaining = (next_image - clock()).total_seconds()
+        # Rattrapage : une image manquée des 6 dernières heures, si le temps qui reste au passage (DUREE_PASSAGE) suffit pour
+        # une image comme celle-ci (avec une marge).
+        remaining = budget()
         if remaining > image_duration * 1.2 + 60:
             listed = set(passage.published_times())
             missing = [newest_published - k * PAS for k in range(1, int(FENETRE_FINE / PAS))
                        if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
             if missing:
-                log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s avant la suivante)")
+                log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s restantes dans ce passage)")
                 process(passage, missing[0], t2m_url, rain_reader, log, now=clock(), visible=visible_for(missing[0]))
                 note_connexion(passage, connexion, clock())
                 if passage.dirty():
