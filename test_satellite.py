@@ -1454,18 +1454,21 @@ def end_to_end(tmp_path, monkeypatch, newest, attendues=None):
     return api, store, argparse.Namespace(dossier="envoi", sans_envoi=False, repartir=False, attente=1, jeton=None)
 
 
-def test_rattrapage_selon_l_horloge_passee_au_passage(tmp_path, monkeypatch):
-    """Le temps qui reste avant l'image suivante se lit sur l'horloge du passage (avant : dt.datetime.now, l'essai de bout en
-    bout échouait aux minutes x6 à x9)."""
+def test_rattrapage_selon_le_temps_qui_reste_au_passage(tmp_path, monkeypatch):
+    """Le rattrapage d'une image manquée se fait s'il reste au passage (DUREE_PASSAGE, 15 min depuis son début) le temps
+    d'une image ; l'heure de parution de l'image suivante n'y entre plus (fausse quand EUMETView a une heure de retard)."""
     newest = t("2026-12-02T12:40")
-    for late, catch_up in ((21, True), (38, False), (35, True)):
-        api, _, args = end_to_end(tmp_path / f"r{late}", monkeypatch, newest)
-        clock = lambda late=late: newest + dt.timedelta(minutes=late)  # noqa: E731
+    for spent, catch_up in ((1, True), (14, False), (10, True)):
+        api, _, args = end_to_end(tmp_path / f"r{spent}", monkeypatch, newest)
+        calls = []
+
+        def clock(spent=spent):
+            calls.append(1)  # le début du passage, puis le temps passé à l'image
+            return newest + dt.timedelta(minutes=70 if len(calls) == 1 else 70 + spent)
+
+        VUS.clear()
         assert sat.run_pass(args, log=lambda *_: None, clock=clock) == 0
-        puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
-        # 12:40 paraît vers 13:00 ; la suivante, 13:00, au plus tôt à 13:17 min 30 s : à 13:01 ou 13:15, il reste le temps
-        # d'un rattrapage ; à 13:18, non.
-        assert puts == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL] * (2 if catch_up else 1), late
+        assert [m for m, _, _ in VUS] == [newest] + ([newest - sat.PAS] if catch_up else []), spent
 
 
 def test_passage_de_nuit_sans_visible(tmp_path, monkeypatch):
@@ -1767,10 +1770,11 @@ def test_reprise_apres_une_panne_d_eumetview_l_image_la_plus_recente_d_abord(tmp
     assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:08")) == 0
     assert asked == [t("2026-12-03T08:00")]
     assert [moment for moment, _, _ in VUS] == [t("2026-12-03T08:40"), t("2026-12-03T08:20")]
-    # Plus de temps pour un rattrapage (la suivante, 9 h 40, paraît au plus tôt à 9 h 57 min 30 s) : l'image seule.
+    # Plus de temps pour un rattrapage (le passage a déjà travaillé 14 de ses 15 minutes) : l'image seule.
     seen_now[0] = t("2026-12-03T09:30")
     VUS.clear()
-    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:57")) == 0
+    times = iter([t("2026-12-03T09:47")] + [t("2026-12-03T10:01")] * 50)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: next(times)) == 0
     assert [moment for moment, _, _ in VUS] == [t("2026-12-03T09:20")]
 
 
@@ -2041,8 +2045,8 @@ def test_rattrapage_de_la_pluie_tuiles_r_et_manifeste(tmp_path, monkeypatch):
     passage = sat.Passage(str(tmp_path / "p"), "exemple.workers.dev", read=reader)
     logs, asked = [], []
     rain = lambda m: asked.append(m) or "pluie"  # noqa: E731
-    # Plus de 90 minutes après l'image : rien.
-    assert sat.fill_rain(passage, rain, t("2026-12-03T11:20"), logs.append, rain_levels=rain_everywhere(4.0)) == 0 and asked == []
+    # Plus de 3 heures après l'image : rien.
+    assert sat.fill_rain(passage, rain, t("2026-12-03T12:41"), logs.append, rain_levels=rain_everywhere(4.0)) == 0 and asked == []
     # Les deux images parties sans pluie (9 h 40, et 9 h 20 rattrapée par le premier passage), la plus récente d'abord.
     assert sat.fill_rain(passage, rain, t("2026-12-03T10:21"), logs.append, rain_levels=rain_everywhere(4.0)) == 2
     assert asked == [t("2026-12-03T09:40"), t("2026-12-03T09:20")]
@@ -2107,3 +2111,33 @@ def test_rattrapage_de_la_pluie_dans_un_passage_sans_image(tmp_path, monkeypatch
     app = json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])
     assert app["rain_fill"]["times"] == ["2026-12-03T09:20Z", "2026-12-03T09:40Z"]
     assert (sat.WORKER_FIN, "r/202612030940/3/" + "-".join(map(str, calc.tiles_of(3)[0])) + ".png") in store
+
+
+def test_pluie_rattrapee_quand_eumetview_a_une_heure_de_retard(tmp_path, monkeypatch):
+    """Le 3 décembre 2026 : EUMETView 70 min en retard, H40B 80 min. Le passage publie 10 h 40 à 11 h 50 (sans pluie), puis
+    rattrape la pluie de ses images de moins de 3 h dans le temps qui lui reste (avant : budget compté jusqu'à la parution
+    de l'image suivante, déjà passée, donc négatif : "plus le temps"). Plus de temps au passage : rien, l'image attend."""
+    newest = t("2026-12-03T10:40")
+    api, store, args = end_to_end(tmp_path, monkeypatch, newest)
+    monkeypatch.setattr(sat, "compute_image", no_rain_compute)
+
+    class Conn:
+        refus, connexions, renouvele = None, 1, False
+
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None, jeton=None: Conn()))
+    monkeypatch.setattr(sat.eumetsat, "read_rain", lambda moment, conn, log, **kw: "pluie" if moment <= newest else None)
+    monkeypatch.setattr(sat, "rain_levels_of", rain_everywhere(1.0))
+    logs = []
+    assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T11:50")) == 0
+    assert any("Pluie de 2026-12-03T10:40Z rattrapée" in line for line in logs), logs
+    assert not any("plus le temps" in line for line in logs)
+    app = json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])
+    assert "2026-12-03T10:40Z" in app["rain_fill"]["times"]
+    # Un passage qui a déjà travaillé 15 minutes : pas de rattrapage, dit au journal.
+    later = t("2026-12-03T11:00")
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: later)
+    times = iter([t("2026-12-03T12:10")] + [t("2026-12-03T12:26")] * 50)
+    logs.clear()
+    assert sat.run_pass(args, log=logs.append, clock=lambda: next(times)) == 0
+    assert any("Pluie de 2026-12-03T11:00Z pas rattrapée : plus le temps dans ce passage" in line for line in logs), logs
+    assert sat.RATTRAPAGE_PLUIE == dt.timedelta(hours=3) and sat.DUREE_PASSAGE == dt.timedelta(minutes=15)
