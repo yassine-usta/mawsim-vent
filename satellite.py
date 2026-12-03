@@ -1,4 +1,5 @@
-"""Satellite composé : un passage de l'atelier (workflow satellite.yml), une image nouvelle de Meteosat toutes les 10 minutes.
+"""Satellite composé : un passage de l'atelier (workflow satellite.yml), une image nouvelle de Meteosat toutes les 20 minutes
+(heures nominales :00, :20 et :40, une sur deux d'EUMETView).
 
     python satellite.py passage --dossier DOSSIER [--jeton FICHIER] [--repartir] [--sans-envoi] [--attente SECONDES]
     python satellite.py essai --dossier DOSSIER --heure 2026-12-02T12:40 [--fond DOSSIER]   (local, rien n'est envoyé)
@@ -6,8 +7,9 @@
 Contrat : couloirs/format-tuiles-satellite.md, tenu à côté de l'application. Le passage :
   1. relit ce que servent les deux Workers (`mawsim-satellite` : manifeste satellite.json, niveaux 0 à 2, fond de ciel clair,
      état des empreintes etat.json ; `mawsim-satellite-fin` : niveaux 3, 4 et 5 (0,08°), son etat.json) ;
-  2. attend chez EUMETView l'image qui suit la dernière publiée (capacités de l'infrarouge et du visible, relues toutes les
-     15 s, ATTENTE au plus ; le visible n'est attendu que s'il est encore produit, lecture.expected_layers) ;
+  2. attend chez EUMETView l'image du créneau qui suit la dernière publiée (capacités de l'infrarouge et du visible, relues
+     toutes les 15 s, ATTENTE au plus, 4 minutes : le minuteur lance le passage quand l'image doit être là ; sans elle, sortie
+     en succès ; le visible n'est attendu que s'il est encore produit, lecture.expected_layers) ;
   3. relit la légende de l'infrarouge (rien n'est publié si elle change), lit le visible et l'infrarouge chez EUMETView et la
      pluie H40B au Data Store (satellite_eumetsat.py ; redemandée une fois après la lecture d'EUMETView si elle n'y était pas
      encore ; sans elle, l'image part sans pluie ; jeton gardé chiffré d'un passage à l'autre ; mot de passe refusé : plus de
@@ -43,6 +45,7 @@ import satellite_calcul as calc
 import satellite_envoi as envoi
 import satellite_eumetsat as eumetsat
 import satellite_lecture as lecture
+import satellite_pluie as pluie
 
 WORKER_PRINCIPAL = "mawsim-satellite"
 WORKER_FIN = "mawsim-satellite-fin"
@@ -53,15 +56,17 @@ ETAT = "etat.json"
 DATE_COMPATIBILITE = "2026-11-01"
 MARGE_FICHIERS = 15000  # garde du couloir H, sous les 20 000 fichiers d'une version de Worker (6.4)
 LIMITE_OCTETS = 25 * 1024 * 1024
-PAS = dt.timedelta(minutes=10)
-FENETRE_FINE = dt.timedelta(hours=6)  # 36 images à 10 minutes (5)
+PAS = dt.timedelta(minutes=20)  # une image sur deux d'EUMETView (:00, :20, :40), décision du 3 décembre 2026 (charge d'Actions)
+FENETRE_FINE = dt.timedelta(hours=6)  # 18 images à 20 minutes (5)
 FENETRE_HORAIRE = dt.timedelta(hours=72)  # puis les heures rondes jusqu'à 72 h
-ATTENTE = 9 * 60  # secondes d'attente au plus de l'image suivante
+ATTENTE = 4 * 60  # secondes d'attente au plus : le minuteur lance le passage quand l'image doit être là (H + 20 min)
 ABSENTE_APRES = dt.timedelta(minutes=40)  # une image vraiment absente plus vieille que cela n'est plus relue
 ECHECS_MAX = 3  # échecs passagers (réseau, voisine, visible en retard) après lesquels une image est notée absente
 PARUTION_MIN = dt.timedelta(minutes=17, seconds=30)  # parution la plus rapide relevée chez EUMETView (2 décembre 2026)
 OUBLIS_MAX = 20  # fichiers oubliés par Cloudflare retirés de l'état dans un même envoi, au plus
-SEUIL_FOND = 12  # images par nœud (deux jours environ) avant d'écrire layers.satellite dans l'index
+SEUIL_FOND = 12  # images par nœud avant d'écrire layers.satellite dans l'index : 3 images par nœud et par jour à 20 minutes
+# (H - 20 min, H, H + 20 min nourrissent le nœud H), quatre jours environ (deux à 10 minutes) ; seuil gardé en images, la
+# qualité du fond ne dépend que du nombre d'images vues
 ALERTE = dt.timedelta(minutes=80)  # sans image publiée depuis plus longtemps, le passage finit en échec (courriel de GitHub)
 REFUS_PAUSE = dt.timedelta(hours=6)  # après un refus du compte EUMETSAT par le CAS, pas de nouvelle connexion avant
 AIR_ECART_MAX = dt.timedelta(hours=3)  # température à 2 m : heure de l'air la plus proche, à 3 h au plus, en secours
@@ -98,6 +103,12 @@ def tile_path(moment, level, row, col):
 
 def floor10(moment):
     return moment.replace(minute=moment.minute - moment.minute % 10, second=0, microsecond=0)
+
+
+def slot(moment):
+    """L'heure nominale de la cadence (PAS) à [moment] ou juste avant : :00, :20 ou :40."""
+    step = int(PAS.total_seconds() // 60)
+    return moment.replace(minute=moment.minute - moment.minute % step, second=0, microsecond=0)
 
 
 # ---------------------------------------------------------------------------------------------------------------------
@@ -779,6 +790,68 @@ def write_output(name, value):
             out.write(f"{name}={value}\n")
 
 
+RETARD_EUMETVIEW = dt.timedelta(minutes=45)  # parution relevée de 17 à 24 min ; au-delà de 45, une image au moins manque
+DIAGNOSTIC_ESSAIS = 12  # heures nominales essayées en remontant, pour le dernier fichier H40B paru (2 heures)
+H40B_PAS = dt.timedelta(minutes=10)  # le H SAF publie H40B toutes les 10 minutes, quelle que soit la cadence du satellite
+
+
+def no_new_image(last, seen, now, log=print):
+    """Pas d'image nouvelle : ce que disent les capacités d'EUMETView. Une dernière image vieille de plus de RETARD_EUMETVIEW
+    est un retard d'EUMETView lui-même (vu le 3 décembre 2026 : toutes ses couches arrêtées à 7 h 40 ou 7 h 45, Meteosat 12
+    comme MSG) : avertissement, pour qu'on ne cherche pas la faute ici."""
+    detail = ", ".join(f"{layer} {fmt(moment)}" for layer, moment in sorted(seen.items()))
+    newest = max(seen.values()) if seen else None
+    if newest is not None and now - newest > RETARD_EUMETVIEW:
+        annonce("warning", f"EUMETView en retard : sa dernière image date de {fmt(newest)}, il y a "
+                f"{(now - newest).total_seconds() / 60:.0f} minutes ({detail}) ; rien de neuf à publier.")
+    else:
+        seen_text = f" (capacités d'EUMETView : {detail})" if detail else ""
+        log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire{seen_text}.")
+
+
+def diagnose_latest(connexion, now, log=print, describe=None, tries=DIAGNOSTIC_ESSAIS):
+    """Le diagnostic de structure (entrée diagnostic) sur le dernier fichier H40B paru au Data Store : heures nominales essayées
+    en remontant depuis 15 minutes avant [now] (le fichier paraît vers H + 18 min), jusqu'à [tries] ; un 404 passe à l'heure
+    d'avant. Rien n'est gardé ni décodé pour une image. Jamais d'exception : d'une erreur, le type seul."""
+    if connexion is None:
+        log("  diagnostic H40B : secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents, pas de fichier à décrire")
+        return None
+    start = floor10(now - dt.timedelta(minutes=15))
+    for k in range(tries):
+        moment = start - k * H40B_PAS
+        name = pluie.file_name(moment)
+        try:
+            data = connexion.download(pluie.COLLECTION, name, entry=name)
+        except eumetsat.RefusCompte as error:
+            log(f"  diagnostic H40B : {error}")
+            return None
+        except Exception as error:  # noqa: BLE001 (réseau ou imprévu : le type seulement)
+            log(f"  diagnostic H40B : Data Store en échec ({type(error).__name__})")
+            return None
+        if data is not None:
+            log(f"  diagnostic H40B : dernier fichier paru, image de {fmt(moment)} ({k} heure(s) plus récente(s) absente(s))")
+            try:
+                describe(data)
+            except Exception as error:  # noqa: BLE001
+                log(f"  diagnostic H40B en échec ({type(error).__name__})")
+            return moment
+    log(f"  diagnostic H40B : aucun fichier de {fmt(start - (tries - 1) * H40B_PAS)} à {fmt(start)} au Data Store")
+    return None
+
+
+def once_describe(log):
+    """Le diagnostic de structure (entrée diagnostic de satellite.yml), une seule fois par passage : sur le dernier fichier
+    H40B paru, au début du passage (diagnose_latest) ; pas sur les fichiers lus ensuite pour les images."""
+    done = [False]
+
+    def describe(data):
+        if not done[0]:
+            done[0] = True
+            pluie.describe(data, log)
+
+    return describe
+
+
 def run_pass(args, log=print, clock=utc_now):
     """Un passage. [clock] : l'heure UTC (datetime), passée jusqu'au calcul du temps qui reste avant l'image suivante."""
     now = clock()
@@ -818,7 +891,19 @@ def run_pass(args, log=print, clock=utc_now):
     except (OSError, ValueError, lecture.Passagere) as error:
         annonce("warning", f"Légende de l'infrarouge illisible ({type(error).__name__}) : rien n'est publié.")
         return stale_exit(passage, now)
-    wanted = last + PAS if last else floor10(now - dt.timedelta(minutes=21))
+    connexion = None
+    describe = once_describe(log) if getattr(args, "diagnostic", False) else None
+    if describe is not None:
+        # Diagnostic d'abord, sur le dernier fichier H40B paru : il tourne même sans image nouvelle chez EUMETView.
+        if passage.rain_paused(now):
+            log(f"  diagnostic H40B : compte EUMETSAT refusé à {passage.refus}, pas de connexion")
+        else:
+            connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
+            diagnose_latest(connexion, now, log, describe)
+            note_connexion(passage, connexion, clock())
+    # L'heure de la cadence qui suit la dernière publiée (une image à :10, :30 ou :50 d'avant le passage à 20 minutes compte
+    # pour son créneau).
+    wanted = slot(last) + PAS if last else slot(now - dt.timedelta(minutes=21))
     # Le visible n'est attendu que s'il est encore produit (ses capacités, lecture.expected_layers), pas d'après le soleil.
     report = {}
     available = lecture.wait_for(wanted, passage.started + args.attente, layers=(lecture.INFRAROUGE, lecture.VISIBLE),
@@ -827,8 +912,11 @@ def run_pass(args, log=print, clock=utc_now):
         if report.get("lectures") and report.get("illisibles") == report.get("lectures"):
             annonce("warning", f"capacités d'EUMETView illisibles pendant {args.attente / 60:.0f} minutes")
         else:
-            log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire.")
-        return stale_exit(passage, clock())
+            no_new_image(last, report.get("dernieres") or {}, clock(), log)
+        return refusal_exit(passage, stale_exit(passage, clock()))
+    # EUMETView publie toutes les 10 minutes : sa dernière image (:10, :30, :50) compte pour le créneau de la cadence qui la
+    # précède, toujours paru lui aussi (>= wanted, qui est un créneau).
+    available = slot(available)
     produced = lecture.VISIBLE in report.get("attendues", (lecture.VISIBLE,))
     last_visible = report.get("dernieres", {}).get(lecture.VISIBLE)
 
@@ -842,8 +930,9 @@ def run_pass(args, log=print, clock=utc_now):
         connexion = None
         rain_reader = None
     else:
-        connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
-        rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last)  # noqa: E731
+        if connexion is None:
+            connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
+        rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last, describe=describe)  # noqa: E731
     t2m_url = index_url(suffix)
     image_started = time.time()
     done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available))
@@ -867,7 +956,7 @@ def run_pass(args, log=print, clock=utc_now):
         remaining = (next_image - clock()).total_seconds()
         if remaining > image_duration * 1.2 + 60:
             listed = set(passage.published_times())
-            missing = [newest_published - k * PAS for k in range(1, 36)
+            missing = [newest_published - k * PAS for k in range(1, int(FENETRE_FINE / PAS))
                        if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
             if missing:
                 log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s avant la suivante)")
@@ -976,7 +1065,8 @@ def run_trial(args, log=print):
     started = time.time()
     latest = {layer: lecture.latest_time(layer=layer) for layer in (lecture.INFRAROUGE, lecture.VISIBLE)}
     visible = visible_state(moment, lecture.VISIBLE in lecture.expected_layers(latest), latest[lecture.VISIBLE])
-    rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log)
+    rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log,
+                              describe=once_describe(log) if getattr(args, "diagnostic", False) else None)
     levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, rain=rain, visible=visible, log=log)
     files, writing = write_tiles(moment, levels, os.path.join(args.dossier, "tuiles"))
     for (name, knot), values in new_knots.items():
@@ -1003,6 +1093,9 @@ def main(argv=None):
                         "sans l'état de ses Workers (entrée repartir de satellite.yml)")
     parser.add_argument("--jeton", help="passage : fichier du jeton du Data Store gardé d'un passage à l'autre (chiffré, cache "
                         "d'Actions) ; hors du dossier de travail, qui est vidé")
+    parser.add_argument("--diagnostic", action="store_true", help="écrire au journal, au début du passage et même sans image "
+                        "nouvelle, la structure seule du dernier fichier H40B paru (dimensions, variables, attributs, bornes "
+                        "de nx et ny, valeurs brutes de rr), puis continuer normalement (entrée diagnostic de satellite.yml)")
     parser.add_argument("--attente", type=float, default=ATTENTE)
     parser.add_argument("--heure", help="essai : l'heure nominale de l'image (UTC)")
     parser.add_argument("--fond", help="essai : dossier du fond de ciel clair (gardé d'un essai à l'autre)")

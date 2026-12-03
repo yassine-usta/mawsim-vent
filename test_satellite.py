@@ -1,6 +1,7 @@
 """Essais du satellite composé, sans réseau : codage, interpolation, moyennes, gardes, fond, manifeste, envoi."""
 import base64
 import datetime as dt
+import inspect
 import io
 import json
 import os
@@ -238,10 +239,10 @@ def test_heures_gardees():
     assert sat.kept(t("2026-12-02T06:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T13:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T12:00"), newest) == (False, False)  # 72 h 40 min
-    window = [newest - k * sat.PAS for k in range(36)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
+    window = [newest - k * sat.PAS for k in range(18)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
     coarse = [m for m in window if sat.kept(m, newest)[0]]
-    assert len([m for m in window if sat.kept(m, newest)[1]]) == 36
-    assert len(coarse) == 36 + 66
+    assert len([m for m in window if sat.kept(m, newest)[1]]) == 18  # 18 images à 20 minutes sur 6 h
+    assert len(coarse) == 18 + 66
 
 
 def test_manifeste_coherent_avec_les_fichiers():
@@ -1012,6 +1013,161 @@ def h40b_file(rain_of_xy=lambda x, y: 0.0 * x + 2.5, hole=None):
     return buffer.getvalue()
 
 
+def h40b_pum_file(n=201, rain_of_xy=lambda x, y: 0.0 * x + 2.5, x_descending=False, y_south_up=False, step=None):
+    """Un faux H40B qui reprend exactement la structure du ncdump du PUM-40B (17 mars 2025, pages 13 à 15) : netCDF 4 écrit
+    comme par la bibliothèque netCDF (nx et ny en échelles de dimension attachées à rr et qind), mêmes noms, mêmes types
+    (float nx et ny en "m", byte geostationary_projection aux attributs entiers, byte qind, short rr à scale_factor et
+    add_offset doubles, valid_min et valid_max, missing_value -990), mêmes attributs globaux (textes), blocs et compression.
+    Seule la taille change : [n] x [n] points au lieu de 5 568, la même étendue (pas de [step] mètres, 2 000 m x 5 568 / n
+    par défaut). [x_descending] et [y_south_up] : axes retournés, pour couvrir l'orientation que dira le vrai fichier."""
+    import h5py
+    step = step or 2000.0 * 5568 / n
+    half = step * (n - 1) / 2
+    x = np.linspace(-half, half, n).astype(np.float32)
+    y = np.linspace(half, -half, n).astype(np.float32)
+    if x_descending:
+        x = x[::-1].copy()
+    if y_south_up:
+        y = y[::-1].copy()
+    rr = np.round((rain_of_xy(x[None, :].astype(float), y[:, None].astype(float)) + np.zeros((n, n))) * 10)
+    xg, yg = np.meshgrid(x.astype(float), y.astype(float))
+    outside = xg ** 2 + yg ** 2 > (5.43e6) ** 2  # hors du disque vu : -990, comme les coins du vrai fichier
+    rr = np.where(outside, -990, rr).astype(np.int16)
+    qind = np.where(outside, -99, 80).astype(np.int8)
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        def text(obj, key, value):
+            obj.attrs.create(key, np.bytes_(value))  # attribut texte du netCDF : chaîne de longueur fixe
+
+        for name, values, long_name in (("nx", x, "X Georeferenced Coordinate for each pixel count"),
+                                        ("ny", y, "Y Georeferenced Coordinate for each pixel count")):
+            axis = f.create_dataset(name, data=values, dtype="f4", chunks=(n,))
+            axis.make_scale(name)
+            text(axis, "units", "m")
+            text(axis, "standard_name", "projection_x_coordinate" if name == "nx" else "projection_y_coordinate")
+            text(axis, "long_name", long_name)
+        proj = f.create_dataset("geostationary_projection", data=np.int8(0), dtype="i1")
+        text(proj, "grid_mapping_name", "geostationary")
+        proj.attrs.create("latitude_of_projection_origin", np.array([0.0]))
+        proj.attrs.create("longitude_of_projection_origin", np.array([0.0]))
+        proj.attrs.create("perspective_point_height", np.array([35785831], np.int32))
+        proj.attrs.create("semi_major_axis", np.array([6378169], np.int32))
+        proj.attrs.create("semi_minor_axis", np.array([6356584], np.int32))
+        text(proj, "sweep_angle_axis", "y")
+        text(proj, "long_name", "satellite view parameters")
+        chunk = (max(n // 3, 1),) * 2
+        q = f.create_dataset("qind", data=qind, dtype="i1", chunks=chunk, compression="gzip", shuffle=True)
+        q.attrs.create("valid_min", np.array([0], np.int8))
+        q.attrs.create("valid_max", np.array([100], np.int8))
+        text(q, "long_name", "pixel quality index")
+        text(q, "units", "percent")
+        q.attrs.create("missing_value", np.array([-99], np.int8))
+        text(q, "grid_mapping", "geostationary_projection")
+        r = f.create_dataset("rr", data=rr, dtype="i2", chunks=chunk, compression="gzip", shuffle=True)
+        r.attrs.create("valid_min", np.array([0], np.int16))
+        r.attrs.create("valid_max", np.array([2000], np.int16))
+        text(r, "long_name", "Instantaneous rain rate")
+        text(r, "units", "mm/h")
+        r.attrs.create("add_offset", np.array([0.0]))
+        r.attrs.create("scale_factor", np.array([0.1]))
+        r.attrs.create("missing_value", np.array([-990], np.int16))
+        text(r, "grid_mapping", "geostationary_projection")
+        for var in (q, r):
+            var.dims[0].attach_scale(f["ny"])
+            var.dims[1].attach_scale(f["nx"])
+        for key, value in (("title", "Instantaneous rain rate"), ("license", "All intellectual property rights of the Hydrology "
+                           "and Water Management SAF products belong to EUMETSAT."), ("creator_name", "H SAF"),
+                           ("platform", "MTG1"), ("algorithm_version", "1.0"), ("parallax_correction", "Mode_on"),
+                           ("satellite_identifier", "MTG1"), ("sub_satellite_longitude", "0.0f"),
+                           ("satellite_altitude", "35785831"), ("satellite_altitude_unit", "m"), ("r_eq", "6378.169000"),
+                           ("r_eq_unit", "Km"), ("r_pol", "6356.583800"), ("r_pol_unit", "Km"),
+                           ("gdal_projection", "+proj=geos +a=6378169.000000 +b=6356583.800000 +lon_0=0.000000 "
+                                               "+h=35785831.000000 +sweep=y"), ("Conventions", "CF-1.7")):
+            text(f, key, value)
+        f.attrs.create("resolution", np.array([5568], np.int16))
+    return buffer.getvalue()
+
+
+def test_faux_h40b_a_la_structure_du_pum_decode():
+    """Le décodeur lit le fichier à la structure exacte du PUM-40B : pluie au point sous le satellite et au nord, garde
+    passée, quelle que soit l'orientation des axes (prise dans nx et ny)."""
+    import satellite_pluie as pluie
+    field = lambda x, y: 6.0 + 0.0 * x + y / 1.0e6  # noqa: E731 (6 + y en Mm : varie du sud au nord)
+    _, y30 = pluie.geos_forward(np.array([30.0]), np.array([0.0]), 35785831.0, 6378169.0, 6356584.0)
+    x20, _ = pluie.geos_forward(np.array([0.0]), np.array([20.0]), 35785831.0, 6378169.0, 6356584.0)
+    for flips in ({}, {"x_descending": True}, {"y_south_up": True}, {"x_descending": True, "y_south_up": True}):
+        rain = pluie.decode(h40b_pum_file(rain_of_xy=field, **flips))
+        assert rain.finite_share() > 0.99, flips
+        assert rain.on(np.array([0.0]), np.array([0.0]))[0, 0] == pytest.approx(6.0, abs=0.06), flips
+        assert rain.on(np.array([30.0]), np.array([0.0]))[0, 0] == pytest.approx(6.0 + y30[0, 0] / 1e6, abs=0.06), flips
+        east = pluie.decode(h40b_pum_file(rain_of_xy=lambda x, y: 6.0 + x / 1.0e6 + 0.0 * y, **flips))
+        assert east.on(np.array([0.0]), np.array([20.0]))[0, 0] == pytest.approx(6.0 + x20[0, 0] / 1e6, abs=0.06), flips
+
+
+def test_diagnostic_de_structure_du_h40b_une_fois_par_passage_sans_rien_du_data_store():
+    import satellite_eumetsat as eum
+    cas = FakeCas(product=h40b_pum_file())
+    connexion = eum.Connexion("utilisateur", "bon", http=cas)
+    logs = []
+    describe = sat.once_describe(logs.append)
+    rain = eum.read_rain(t("2026-12-02T12:20"), connexion, log=logs.append, describe=describe)
+    assert rain is not None  # le passage continue : le fichier est décodé après le diagnostic
+    text = "\n".join(logs)
+    for expected in ("variable rr : int16 (201, 201)", "compression gzip", "échelle de dimension oui",
+                     "missing_value = -990", "scale_factor = 0.1", "sweep_angle_axis = 'y'", "perspective_point_height = 35785831",
+                     "global Conventions = 'CF-1.7'", "nx : premier -5540298.5, dernier 5540298.5", "pas premier 55403", "axes ['ny', 'nx']",
+                     "rr brut : 40401 points ; manquantes (-990 : 10220)", "rr brut, sans les manquantes : 30181 valeurs, min 25, max 25", "p50=25",
+                     "qind brut", "point sous le satellite (0, 0) : ligne 100.0, colonne 100.0", "pluie 2.50 mm/h",
+                     "part de valeurs à moins de 60° : 100.0%"):
+        assert expected in text, expected
+    assert "license = 'All intellectual" in text and max(len(line) for line in logs) < 400  # textes bornés
+    for secret in ("utilisateur", "'bon'", "jeton1", "Bearer", "api.eumetsat.int"):
+        assert secret not in text
+    # Une image rattrapée du même passage : pas de second diagnostic.
+    size = len(logs)
+    eum.read_rain(t("2026-12-02T12:30"), connexion, log=logs.append, describe=describe)
+    assert not any("diagnostic" in line or "variable " in line for line in logs[size:])
+
+    # Un diagnostic qui casse n'arrête rien ; sans diagnostic, rien de plus au journal.
+    def broken(data):
+        raise RuntimeError("corps : utilisateur@exemple.org")
+    logs.clear()
+    assert eum.read_rain(t("2026-12-02T12:40"), connexion, log=logs.append, describe=broken) is not None
+    assert logs == ["  diagnostic H40B en échec (RuntimeError)"]
+    logs.clear()
+    assert eum.read_rain(t("2026-12-02T12:50"), connexion, log=logs.append) is not None and logs == []
+    assert '"--diagnostic"' in inspect.getsource(sat.main) and "once_describe(log) if getattr(args, \"diagnostic\"" in inspect.getsource(sat.run_pass)
+
+
+def test_diagnostic_montre_des_coordonnees_d_une_autre_unite():
+    """Le cas du premier passage réel (0 % de valeurs dans la garde) si nx et ny étaient en kilomètres : le diagnostic le
+    fait voir (bornes de nx, position des points hors de la grille, part nulle) sans lever d'exception."""
+    import satellite_pluie as pluie
+    import h5py
+    data = bytearray(h40b_pum_file())
+    buffer = io.BytesIO(bytes(data))
+    with h5py.File(buffer, "r+") as f:
+        f["nx"][...] = f["nx"][()] / 1000.0
+        f["ny"][...] = f["ny"][()] / 1000.0
+    logs = []
+    pluie.describe(buffer.getvalue(), logs.append)
+    text = "\n".join(logs)
+    assert "nx : premier -5540.2983, dernier 5540.2983" in text and "part de valeurs à moins de 60° : 0.0%" in text
+    with pytest.raises(pluie.PluieIllisible, match="0%"):
+        pluie.decode(buffer.getvalue())
+    logs.clear()
+    pluie.describe(b"pas un netCDF", logs.append)
+    assert logs[-1] == "  diagnostic H40B : structure illisible (OSError)"
+
+
+def test_entree_diagnostic_du_workflow():
+    with open(os.path.join(os.path.dirname(sat.__file__), ".github", "workflows", "satellite.yml"), encoding="utf-8") as source:
+        workflow = source.read()
+    assert "      diagnostic:\n" in workflow and "default: false" in workflow
+    assert 'if [ "$DIAGNOSTIC" = "true" ]; then set -- "$@" --diagnostic; fi' in workflow
+    assert "DIAGNOSTIC: ${{ inputs.diagnostic }}" in workflow
+
+
 def test_projection_geostationnaire():
     import satellite_pluie as pluie
     x, y = pluie.geos_forward(np.array([0.0, 45.0]), np.array([0.0, 20.0, 100.0]), 35785831.0, 6378169.0, 6356584.0)
@@ -1272,13 +1428,13 @@ def test_rattrapage_selon_l_horloge_passee_au_passage(tmp_path, monkeypatch):
     """Le temps qui reste avant l'image suivante se lit sur l'horloge du passage (avant : dt.datetime.now, l'essai de bout en
     bout échouait aux minutes x6 à x9)."""
     newest = t("2026-12-02T12:40")
-    for late, catch_up in ((21, True), (28, False), (26, True)):
+    for late, catch_up in ((21, True), (38, False), (35, True)):
         api, _, args = end_to_end(tmp_path / f"r{late}", monkeypatch, newest)
         clock = lambda late=late: newest + dt.timedelta(minutes=late)  # noqa: E731
         assert sat.run_pass(args, log=lambda *_: None, clock=clock) == 0
         puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
-        # 12:40 paraît vers 12:57 ; la suivante, 12:50, au plus tôt à 13:07 min 30 s : à 13:01 ou 13:06, il reste le temps
-        # d'un rattrapage ; à 13:08, non.
+        # 12:40 paraît vers 13:00 ; la suivante, 13:00, au plus tôt à 13:17 min 30 s : à 13:01 ou 13:15, il reste le temps
+        # d'un rattrapage ; à 13:18, non.
         assert puts == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL] * (2 if catch_up else 1), late
 
 
@@ -1325,12 +1481,12 @@ def test_panne_exterieure_echec_seulement_apres_80_minutes(tmp_path, monkeypatch
 
 def test_manifeste_de_72_heures_liste_les_heures_des_niveaux_fins():
     newest = t("2026-12-02T12:40")
-    fine = [newest - k * sat.PAS for k in range(36)]
+    fine = [newest - k * sat.PAS for k in range(18)]  # 18 images à 20 minutes
     hourly = [m for m in (t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)) if sat.kept(m, newest)[0]]
     main = full_state(fine + hourly, levels=(0, 1)) | full_state(fine, levels=(2,))
     fin = full_state(fine + hourly, levels=(5,)) | full_state(fine, levels=(3, 4))
     app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ORDRE_ENVOI})
-    assert len(app["times"]) == 102
+    assert len(app["times"]) == 84  # 18 + 66 heures rondes
     by_level = {lv["id"]: lv for lv in app["levels"]}
     for level in (0, 5, 1):
         assert "times" not in by_level[level]
@@ -1527,3 +1683,142 @@ def test_outil_de_comparaison_de_la_pluie_sans_compte(tmp_path):
     assert comparer.run("https://base", moment, 2, box, 0.1, read=files.__getitem__, read_reference=reference(True),
                         log=logs.append) == 1
     assert "nord sud retourne colle mieux" in logs[-1]
+
+
+# --- Premier passage réel, 3 décembre 2026 : EUMETView arrêté, rattrapage, diagnostic sans image nouvelle -----------------
+
+def test_eumetview_en_retard_annonce_et_capacites_au_journal(capsys):
+    """Le 3 décembre 2026, toutes les couches d'EUMETView se sont arrêtées vers 7 h 40 (Meteosat 12 et MSG) : le passage le
+    dit en avertissement, avec l'heure de chaque couche, au lieu d'un simple "rien à faire"."""
+    IR, VIS = lecture.INFRAROUGE, lecture.VISIBLE
+    seen = {IR: t("2026-12-03T07:40"), VIS: t("2026-12-03T07:40")}
+    logs = []
+    sat.no_new_image(t("2026-12-03T07:40"), seen, t("2026-12-03T08:41"), logs.append)
+    out = capsys.readouterr().out
+    assert out.startswith("::warning::EUMETView en retard : sa dernière image date de 2026-12-03T07:40Z, il y a 61 minutes")
+    assert "ir105_hrfi 2026-12-03T07:40Z" in out and "vis06_hrfi 2026-12-03T07:40Z" in out and logs == []
+    # Retard ordinaire (image parue il y a 30 minutes, la suivante pas encore) : une ligne au journal, pas d'avertissement.
+    sat.no_new_image(t("2026-12-03T07:40"), {IR: t("2026-12-03T07:40")}, t("2026-12-03T08:10"), logs.append)
+    assert capsys.readouterr().out == ""
+    assert logs == ["Pas d'image nouvelle après 2026-12-03T07:40Z : rien à faire (capacités d'EUMETView : ir105_hrfi 2026-12-03T07:40Z)."]
+
+
+def test_reprise_apres_une_panne_d_eumetview_l_image_la_plus_recente_d_abord(tmp_path, monkeypatch):
+    """Après une heure d'arrêt d'EUMETView, ses capacités listent 8 h 50 : le passage traite le créneau de 20 minutes le plus
+    récent, 8 h 40 (pas 8 h 00, le suivant de la dernière publiée, ni 8 h 50, hors de la cadence), puis, s'il reste du temps,
+    rattrape la plus récente des manquées (8 h 20), jamais la plus vieille."""
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T07:40"))
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:01")) == 0
+    seen_now = [t("2026-12-03T08:50")]
+    asked = []
+
+    def wait_for(moment, deadline, **kw):
+        asked.append(moment)
+        return seen_now[0] if seen_now[0] >= moment else None
+
+    monkeypatch.setattr(lecture, "wait_for", wait_for)
+    VUS.clear()
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:08")) == 0
+    assert asked == [t("2026-12-03T08:00")]
+    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T08:40"), t("2026-12-03T08:20")]
+    # Plus de temps pour un rattrapage (la suivante, 9 h 40, paraît au plus tôt à 9 h 57 min 30 s) : l'image seule.
+    seen_now[0] = t("2026-12-03T09:30")
+    VUS.clear()
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:57")) == 0
+    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T09:20")]
+
+
+def test_cadence_de_20_minutes_et_attente_courte():
+    """Une image toutes les 20 minutes (:00, :20, :40) ; le passage n'attend que 4 minutes (le minuteur le lance quand l'image
+    doit être là). Une image à :10, :30 ou :50 publiée avant le passage à 20 minutes compte pour son créneau : la suivante
+    demandée est le créneau d'après, jamais une heure hors de la cadence."""
+    assert sat.PAS == dt.timedelta(minutes=20) and sat.ATTENTE == 240
+    assert [sat.slot(t(f"2026-12-03T08:{m:02d}")).minute for m in (0, 10, 19, 20, 39, 40, 50, 59)] == [0, 0, 0, 20, 20, 40, 40, 40]
+    assert sat.slot(t("2026-12-03T07:50")) + sat.PAS == t("2026-12-03T08:00")
+    assert sat.H40B_PAS == dt.timedelta(minutes=10)  # H40B reste aux 10 minutes pour le diagnostic
+
+
+class DiagConnexion:
+    """Un Data Store où seul le fichier de [present] existe ; retient les produits demandés."""
+    refus, connexions, renouvele = None, 0, False
+
+    def __init__(self, present, data=b"octets du fichier", error=None):
+        self.present, self.data, self.error, self.asked = present, data, error, []
+
+    def download(self, collection, product, entry=None):
+        self.asked.append(product)
+        if self.error:
+            raise self.error
+        return self.data if product == pluie_file_name(self.present) else None
+
+
+def pluie_file_name(moment):
+    import satellite_pluie as pluie
+    return pluie.file_name(moment)
+
+
+def test_diagnostic_du_dernier_fichier_h40b_paru():
+    import satellite_eumetsat as eum
+    described, logs = [], []
+    connexion = DiagConnexion(t("2026-12-03T08:00"))
+    # À 8 h 42, on essaie 8 h 20, 8 h 10, puis 8 h 00 (paru) : décrit, puis on s'arrête.
+    assert sat.diagnose_latest(connexion, t("2026-12-03T08:42"), logs.append, described.append) == t("2026-12-03T08:00")
+    assert [name[-22:-10] for name in connexion.asked] == ["202612030820", "202612030810", "202612030800"]
+    assert connexion.asked[0].endswith("202612030820_PINFCI.nc") and described == [b"octets du fichier"]
+    assert "image de 2026-12-03T08:00Z (2 heure(s) plus récente(s) absente(s))" in logs[-1]
+    # Rien sur deux heures : dit, sans exception.
+    logs.clear()
+    assert sat.diagnose_latest(DiagConnexion(t("2026-12-01T00:00")), t("2026-12-03T08:42"), logs.append, described.append) is None
+    assert "aucun fichier de 2026-12-03T06:30Z à 2026-12-03T08:20Z" in logs[-1]
+    # Erreurs : le type seul, jamais le message (il pourrait porter une réponse du Data Store).
+    logs.clear()
+    boom = DiagConnexion(t("2026-12-03T08:00"), error=RuntimeError("réponse : utilisateur@exemple.org"))
+    assert sat.diagnose_latest(boom, t("2026-12-03T08:42"), logs.append, described.append) is None
+    assert logs == ["  diagnostic H40B : Data Store en échec (RuntimeError)"]
+    refused = DiagConnexion(t("2026-12-03T08:00"), error=eum.RefusCompte("connexion : identifiant ou mot de passe refusé par le CAS"))
+    logs.clear()
+    sat.diagnose_latest(refused, t("2026-12-03T08:42"), logs.append, described.append)
+    assert logs == ["  diagnostic H40B : connexion : identifiant ou mot de passe refusé par le CAS"]
+    logs.clear()
+    sat.diagnose_latest(None, t("2026-12-03T08:42"), logs.append, described.append)
+    assert "secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents" in logs[-1]
+
+
+def test_diagnostic_tourne_meme_sans_image_nouvelle(tmp_path, monkeypatch):
+    """L'entrée diagnostic décrit le dernier fichier H40B paru au début du passage, même quand EUMETView n'a rien de neuf ; une
+    seule fois par passage (pas de second diagnostic pendant l'image) ; sans l'entrée, aucun téléchargement de diagnostic."""
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T07:40"))
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:01")) == 0
+    described = []
+    monkeypatch.setattr(sat.pluie, "describe", lambda data, log=print: described.append(data))
+    connexion = DiagConnexion(t("2026-12-03T08:10"))
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None, jeton=None: connexion))
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)  # EUMETView arrêté
+    args.diagnostic = True
+    logs = []
+    assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T08:38")) == 0
+    assert described == [b"octets du fichier"] and connexion.asked[0].endswith("202612030820_PINFCI.nc")
+    assert any("dernier fichier paru, image de 2026-12-03T08:10Z" in line for line in logs)
+    # Avec une image nouvelle : le diagnostic au début, puis l'image lit sa pluie sans second diagnostic.
+    described.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: t("2026-12-03T08:10"))
+    monkeypatch.setattr(sat.eumetsat, "read_rain", lambda moment, conn, log, last=True, describe=None: (describe and describe(b"x"), None)[1])
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:31")) == 0
+    assert described == [b"octets du fichier"]
+    # Sans l'entrée : aucun téléchargement de diagnostic.
+    args.diagnostic = False
+    connexion.asked.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:48")) == 0
+    assert connexion.asked == []
+
+
+def test_fond_nourri_trois_fois_par_jour_a_20_minutes():
+    """À 20 minutes, chaque nœud du fond (heure de la journée) est nourri par 3 images par jour (H - 20, H, H + 20), contre 6
+    à 10 minutes : SEUIL_FOND (12 images, gardé en images) demande quatre jours au lieu de deux."""
+    day = [t("2026-12-03T00:00") + k * sat.PAS for k in range(72)]
+    fed = [0] * calc.KNOTS
+    for moment in day:
+        fed[calc.knots_around(moment)[3]] += 1
+    assert fed == [3] * calc.KNOTS
+    assert sat.SEUIL_FOND / 3 == 4

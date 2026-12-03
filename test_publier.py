@@ -843,3 +843,27 @@ def test_the_biggest_pass_fits_the_margin(monkeypatch):
         assert count + 2 <= publier.MARGE_FICHIERS, f"{name} : {count} fichiers"
     assert (icon_hours, sea, cur) == (113, 4, 13)
     assert max(biggest.values()) == 4746
+
+
+# ---------------------------------------------------------------------------------------------------------------------
+# Le relief de la terre seule (relief.py) : l'entrée fixe layers.relief est écrite quand le manifeste répond.
+
+def test_the_relief_entry_is_written_when_its_manifest_answers(site, tmp_path, suffix):
+    base = publier.base_url(publier.RELIEF_WORKER, SUFFIX)
+    wrangler = FakeWrangler(served={base + "relief.json": {"kind": "relief", "parts": [{"base": base}], "source": "Relief : Terrain Tiles"}})
+    assert publish(site, tmp_path, wrangler, {}) == 0
+    entry = published_index(options(tmp_path).dossier)["layers"]["relief"]
+    assert entry == {"kind": "relief", "base": base, "latest": "relief.json", "source": "Relief : Terrain Tiles", "kept": True}
+    assert "mawsim-relief" not in wrangler.sent  # le relief n'est pas envoyé par ce passage : il se fait à part (relief.yml)
+
+
+def test_the_relief_entry_is_kept_from_the_online_index_when_the_manifest_is_silent(site, tmp_path, suffix):
+    base = publier.base_url(publier.RELIEF_WORKER, SUFFIX)
+    online = {"kind": "relief", "base": base, "latest": "relief.json", "source": "Relief", "kept": True}
+    assert publish(site, tmp_path, FakeWrangler(), {"layers": {"relief": online}}) == 0
+    assert published_index(options(tmp_path).dossier)["layers"]["relief"] == online
+
+
+def test_without_a_relief_nothing_is_written_for_it(site, tmp_path, suffix):
+    assert publish(site, tmp_path, FakeWrangler(), {}) == 0
+    assert "relief" not in published_index(options(tmp_path).dossier)["layers"]

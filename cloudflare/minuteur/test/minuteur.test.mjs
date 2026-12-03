@@ -349,7 +349,7 @@ test("sans WORKFLOW_STATIONS, le minuteur ne touche pas aux stations", async () 
 
 // --- satellite.yml : lancé aussi par le minuteur, par ses propres décisions -------------------------------------------------------------
 
-import { ATTENTE_SAUTE_MINUTES, ECART_SATELLITE_MINUTES, deciderSatellite } from "../src/minuteur.js";
+import { ATTENTE_SAUTE_MINUTES, CADENCE_SATELLITE_MINUTES, ECART_SATELLITE_MINUTES, FENETRE_SATELLITE, deciderSatellite } from "../src/minuteur.js";
 
 const S = (minute, heure = 13) => new Date(Date.UTC(2026, 11, 2, heure, minute));
 const passageSatellite = (minutes, maintenant, status = "completed", event = "workflow_dispatch") => ({
@@ -358,13 +358,13 @@ const passageSatellite = (minutes, maintenant, status = "completed", event = "wo
 
 test("satellite : sans passage récent, le tour lance un passage (qui attendra l'image lui-même)", () => {
   assert.equal(deciderSatellite({ passages: [], maintenant: S(0) }).action, "lancer");
-  assert.equal(deciderSatellite({ passages: [passageSatellite(10, S(10))], maintenant: S(10) }).action, "lancer");
+  assert.equal(deciderSatellite({ passages: [passageSatellite(10, S(20))], maintenant: S(20) }).action, "lancer");
 });
 
 test("satellite : jamais de second lancement si un passage attend ou tourne, quel que soit son déclencheur", () => {
   for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
     for (const event of ["workflow_dispatch", "schedule"]) {
-      const d = deciderSatellite({ passages: [passageSatellite(30, S(10), status, event)], maintenant: S(10) });
+      const d = deciderSatellite({ passages: [passageSatellite(30, S(20), status, event)], maintenant: S(20) });
       assert.equal(d.action, "attendre", `${status} ${event}`);
     }
   }
@@ -376,6 +376,27 @@ test(`satellite : le tour de :x5 ne double pas celui de :x0 (${ECART_SATELLITE_M
   assert.equal(deciderSatellite({ passages: [passageSatellite(ECART_SATELLITE_MINUTES, S(5))], maintenant: S(5) }).action, "lancer");
   // Le tour de :x0 a échoué (rien de lancé) : celui de :x5 rattrape.
   assert.equal(deciderSatellite({ passages: [passageSatellite(15, S(5))], maintenant: S(5) }).action, "lancer");
+});
+
+test("satellite : une image toutes les 20 minutes, lancement seulement aux tours de H + 20 et H + 25 (quand l'image doit être là)", () => {
+  assert.equal(CADENCE_SATELLITE_MINUTES, 20);
+  assert.deepEqual(FENETRE_SATELLITE, [20, 29]);
+  const lances = [];
+  for (let minute = 0; minute < 60; minute += 5) {
+    if (deciderSatellite({ passages: [], maintenant: S(minute) }).action === "lancer") lances.push(minute);
+  }
+  // :00, :20, :40 = H + 20 des images de :40, :00, :20 ; :05, :25, :45 = H + 25, rattrapage d'un tour sans lancement.
+  assert.deepEqual(lances, [0, 5, 20, 25, 40, 45]);
+  const hors = deciderSatellite({ passages: [], maintenant: S(10) });
+  assert.equal(hors.action, "rien");
+  assert.match(hors.raison, /hors de la fenêtre de parution/);
+  // Le tour de H + 25 ne double pas celui de H + 20 ; une minute hors des tours du cron suit la même règle.
+  assert.equal(deciderSatellite({ passages: [passageSatellite(5, S(25))], maintenant: S(25) }).action, "attendre");
+  assert.equal(deciderSatellite({ passages: [], maintenant: S(29) }).action, "lancer");
+  assert.equal(deciderSatellite({ passages: [], maintenant: S(30) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [], maintenant: S(19) }).action, "rien");
+  // Au passage de l'heure (image de :40 lancée à :00 de l'heure suivante).
+  assert.equal(deciderSatellite({ passages: [passageSatellite(20, S(0, 14))], maintenant: S(0, 14) }).action, "lancer");
 });
 
 test("satellite : passages illisibles, jamais de lancement à l'aveugle ; passages mal datés, pas de plantage", () => {
@@ -417,8 +438,8 @@ test("satellite : un tour lance satellite.yml sans entrée, avec la branche et l
 });
 
 test("satellite : un passage en cours ne lance rien ; la liste en erreur n'empêche pas vent.yml et reste visible", async () => {
-  let { env, lances } = fauxServeursSatellite({ passagesSatellite: [passageSatellite(3, S(10), "in_progress")] });
-  assert.equal((await tour(env, S(10))).satellite.action, "attendre");
+  let { env, lances } = fauxServeursSatellite({ passagesSatellite: [passageSatellite(3, S(20), "in_progress")] });
+  assert.equal((await tour(env, S(20))).satellite.action, "attendre");
   assert.deepEqual(lances(), []);
   ({ env, lances } = fauxServeursSatellite({ satelliteListe: 500 }));
   await assert.rejects(tour(env, S(0)), /liste des passages du satellite : 500/);

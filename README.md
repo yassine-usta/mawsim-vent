@@ -424,6 +424,86 @@ Worker de 14 190 fichiers.
 Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une demi-minute plus le téléchargement) ; essais sans réseau :
 `python -m pytest test_vagues.py`.
 
+## Le relief
+
+`relief.py` fabrique **une fois** les tuiles d'altitude de la **terre seule** que l'application ombre (couche "hillshade" de MapLibre) :
+les Terrain Tiles d'AWS qu'elle lisait jusqu'ici contiennent aussi les fonds marins (ETOPO1 et d'autres), ombrés comme des montagnes, et la
+mer paraissait en relief. Ce n'est pas une famille de tuiles du calcul d'ICON : elle ne change pas d'un passage à l'autre, se fait par le
+workflow `relief.yml` (lancé à la main, sans calendrier) et vit dans ses propres Workers.
+
+**Comment, tuile par tuile** (même grille qu'AWS : `z/x/y`, 256 pixels, Mercator, codage Terrarium `altitude = R x 256 + G + B / 256 - 32768`) :
+
+1. la tuile d'AWS ;
+2. la part de terre de chaque pixel, dans les polygones de terre d'OpenStreetMap (osmdata.openstreetmap.de, licence ODbL, mention
+   "(c) contributeurs OpenStreetMap"), les mêmes côtes que le fond de carte (OpenFreeMap) : dessinés à 4 x 4 fois la taille puis moyennés, le
+   bord de côte est fondu au pixel près ;
+3. altitude publiée = part de terre x altitude d'AWS : la **mer à 0 m** (plate : l'ombrage n'y trace rien), la terre telle quelle, **y compris
+   sous le niveau de la mer** (une dépression intérieure vers -17 m, la mer Morte vers -430 m). Une terre plus basse que `LOWEST_LAND` (-450 m,
+   sous la rive de la mer Morte) est un fond marin qui a débordé sur un pixel côtier : elle passe à 0 m.
+
+Une tuile qui n'a que de la mer **n'est pas publiée**. Pourquoi 0 m plutôt qu'un trou : MapLibre ne sait pas ombrer un pixel "absent" ; 0 m est
+plat, sans ombre. Planches (couloirs/planches/a8-relief/) : AWS tel quel contre mer à 0 m avec masque dur, puis avec bord fondu (retenu), sur une
+côte basse et une île montagneuse ; une dépression intérieure reste telle quelle.
+
+**Le trait de côte** (mesuré le 2 décembre 2026, 10 côtes du monde, aux zooms 8, 9 et 10 ; écart moyen de la côte à celle des polygones complets
+d'OpenStreetMap, en pixels de tuile, médiane et pire cas) :
+
+| Source | Zoom 8 | Zoom 9 | Zoom 10 |
+|---|---|---|---|
+| OpenStreetMap simplifié (24 Mo, pour les zooms 0 à 9) | 0,16 px (74 m), pire 0,27 | 0,26 px (62 m), pire 0,33 | 0,43 px (53 m), pire 0,52 |
+| Natural Earth 10 m | 0,84 px (401 m), pire 2,2 | 1,6 px (386 m), pire 6,8 | 2,8 px (315 m), pire 7,6 |
+| masque au douzième de degré (`masque-mer.png`) | 3,2 px (1,6 km), pire 12 | 5,4 px (1,2 km), pire 60 | 6,0 px (0,7 km), pire 41 |
+
+Natural Earth et le masque de `masque_mer.py` sont trop grossiers dès le zoom 8. Les polygones **simplifiés** d'OpenStreetMap suffisent aux zooms 0 à 9
+(moins d'un tiers de pixel d'écart) ; le zoom 10 lit les polygones **complets** (950 Mo, 850 000 polygones, lus en 15 s).
+**Les lacs** : pour OpenStreetMap un lac est de la terre (seule la côte compte) et AWS les donne plats, à leur altitude (vérifié sur les dix plus grands :
+Supérieur 179 m, Michigan et Huron 175 m, Baïkal 449 m, Victoria 1134 m...), sans fonds : ils restent tels quels. La mer Noire, la mer d'Azov, la mer
+Baltique et la **mer Caspienne** sont des côtes pour OpenStreetMap : de la mer, à 0 m (la Caspienne est à -28 m, la côte y fait une marche de 28 m).
+
+**La couverture** (`LAYERS`, de la plus grossière à la plus fine ; une tuile n'est publiée que si elle touche de la terre) :
+
+| Couche | Zooms | Zone | Tuiles de terre | Workers |
+|---|---|---|---|---|
+| monde | 0 à 7 | monde | 11 664 | 1 |
+| monde sauf l'Antarctique | 8 | de 60 S à 85 N | 16 688 (30 574 avec la glace) | 2 |
+| europe, Afrique du Nord, Moyen-Orient | 9 | de 25 O à 65 E, de 10 à 72 N | 11 466 | 1 |
+| Méditerranée, Maghreb, Proche-Orient | 10 | de 18 O à 62 E, de 14 à 48 N | 20 316 | 2 |
+
+Soit **60 134 fichiers dans 6 Workers**, au plus 14 500 chacun (garde de 15 000, `MAX_FILES`) : `mawsim-relief` (zooms 0 à 7, et le manifeste),
+`mawsim-relief-2` et `-3` (zoom 8, deux bandes de latitude), `-4` (zoom 9), `-5` et `-6` (zoom 10, deux bandes). Une vingtaine de Workers sont déjà pris sur
+les 100 du compte. Tailles mesurées sur des tuiles prises au hasard : 42 Ko au zoom 2, 22 au 5, 35 au 7, 50 au 8, 69 au 9, 53 au 10 ; soit environ
+**3,2 Go** en tout. Une tuile prend 0,75 s à lire chez AWS (douze fils en parallèle) et 13 à 22 ms de calcul : une partie de 10 000 tuiles, environ un quart d'heure.
+Le monde entier au zoom 9 coûterait 116 150 tuiles (8 Workers de plus), au zoom 10 des centaines de milliers : ces zooms ne sont publiés que pour des zones
+(une ligne de `LAYERS` de plus). **Au-delà de ce qui est publié**, l'app agrandit : hors de toute partie (zoom plus fin, région non couverte), elle lit la tuile
+du zoom plus grossier qui la couvre et en agrandit un morceau en interpolant les altitudes ; dans la zone d'une partie, une tuile absente est de la mer, plate.
+
+**Les parties** : `python relief.py plan` compte les tuiles de terre de chaque couche et les range en parties d'au plus `MAX_FILES` fichiers, par zooms puis
+par bandes de latitude aux bords de tuiles. Une tuile est de la partie dont les zooms contiennent le sien et dont les bornes contiennent **son centre**
+(ouest et sud inclus, est et nord exclus) : la même règle côté atelier (`in_part`) et côté application, essayée sur 7 101 tuiles qui lui sont données
+(`python relief.py partage`, `app/src/test/resources/relief/partage.json`).
+
+**Le manifeste** `relief.json`, servi par `mawsim-relief` : le codage, la taille des tuiles, les zooms, et pour chaque partie son adresse, ses zooms et ses bornes.
+L'index n'en porte qu'une **entrée fixe**, `layers.relief` (`kind`, `base`, `latest`, `source`, `kept`), que `publier.py` (`add_relief`) écrit quand le manifeste répond et
+reprend de l'index en ligne sinon, comme `layers.stations` : aucun calcul d'ICON ne refait le relief, et l'app garde les tuiles d'AWS tant que l'entrée manque.
+Contrat pour l'app : `couloirs/format-relief-a8.md`.
+
+**Le workflow** `relief.yml` (à la main) : `plan` lit les polygones et écrit `plan.json` ; `fabriquer` fabrique et publie chaque partie sauf la première, en parallèle ;
+`premiere` fabrique et publie `mawsim-relief` et son manifeste **en dernier** : l'app ne voit le manifeste qu'une fois toutes les autres parties en ligne.
+`relief_publier.py` range une partie comme les autres familles (liens durs, `_headers`, `empreinte.json` : une partie déjà servie à l'identique n'est pas renvoyée),
+vérifie son compte de fichiers contre le plan et la règle de partage, refuse une partie hors de la garde de fichiers ou de taille.
+Un passage d'essai sur une petite zone, sans rien envoyer : `python relief.py essai --sortie S --bornes OUEST SUD EST NORD --zooms 0 10 --simplifies DOSSIER`.
+Dépendances : `requirements-relief.txt` (shapely, pyshp). Essais sans réseau : `python -m pytest test_relief.py`.
+
+**Reprendre quelques parties** : l'entrée `parties` de `relief.yml` ("3,1" : la partie 3 puis la première ; vide : toutes) ne refait que celles-là, les autres Workers restent
+tels quels ; "1" seule refait la première et le manifeste, sans matrice. Un numéro hors du plan arrête le plan. **Le plan et la fabrication suivent la même règle** : les polygones sont lus
+avec une marge d'une tuile (`coast_for`), car une tuile dont le centre est dans la bande déborde d'une demi-tuile et sa terre peut n'être que dans ce débord (lancement du 3 décembre 2026 : la partie 3
+a produit 8 283 tuiles pour 8 284 annoncées, la fabrication ne lisant que les polygones de sa bande). Une partie qui a **moins** de tuiles que le plan (sans terre à la fabrication) est publiée avec
+un avertissement dans le journal et `"ecart"` dans son `empreinte.json` : une tuile absente est de la mer ; une partie qui en a **plus** est refusée.
+
+**À savoir** : un trou d'AWS (des zéros là où la côte dit de la terre) est signalé dans le journal ("suspectes") sans arrêter la partie ; une tuile
+qu'AWS n'a pas (404) n'est pas publiée et est comptée ; les polygones d'OpenStreetMap sont ceux du jour du lancement (la côte bouge peu, un nouveau lancement refait tout).
+Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évités par un verrou autour des opérations de géométrie.
+
 ## Le feu
 
 `feu.py` ajoute la famille `f/` : le danger de feu, donné par l'indice forêt-météo (FWI, "Fire Weather
@@ -516,7 +596,8 @@ une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `
 
 ## Le satellite (Meteosat 12, EUMETView et Data Store)
 
-Une image toutes les 10 minutes : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
+Une image toutes les 20 minutes (heures nominales :00, :20 et :40 ; EUMETView en publie toutes les 10 minutes, une sur deux est
+prise pour alléger la charge de GitHub Actions, décision du 3 décembre 2026) : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
 tel quel) et la pluie estimée H40B du H SAF (bleu, racine jusqu'à 60 mm/h), en tuiles de 375 mailles (376 points), RVB sans
 alpha. Le contrat (zones, niveaux, codage, manifeste) est la note `format-tuiles-satellite.md`, tenue à côté de l'application.
 Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `satellite_calcul.py` (géométrie, recette, fond),
@@ -524,12 +605,14 @@ Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `sate
 `satellite_envoi.py` (envoi direct sur Cloudflare). Essais : `test_satellite.py` et `minuteur.test.mjs`.
 
 **Le passage** (`.github/workflows/satellite.yml`, à part de `vent.yml`, un seul à la fois). Le minuteur le lance quand aucun
-passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`) ; si le dernier passage a été
-sauté (Cloudflare pas allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
+passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`), et seulement quand l'image
+doit être là : aux tours de H + 20 et H + 25 min pour les heures nominales :00, :20 et :40 (tours de :00, :05, :20, :25, :40 et
+:45) ; celui de H + 25 ne relance que si celui de H + 20 n'a rien lancé. Si le dernier passage a été sauté (Cloudflare pas
+allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
 30 s et H + 24 min 20 s (dix images relevées le 2 décembre 2026, le plus souvent vers 19 à 20 min ; le visible paraît parfois
 avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi` et de `vis06_hrfi` toutes les 15 secondes
-(avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, et prend la plus récente des heures présentes
-dans toutes les couches attendues. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
+(avec un paramètre qui évite le cache de 120 s du serveur), 4 minutes au plus, et prend la plus récente des heures présentes
+dans toutes les couches attendues, ramenée à son créneau de 20 minutes ; sans image, il sort en succès avec une ligne au journal. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
 minutes de retard sur celle de l'infrarouge. La nuit, sa dernière image est celle du soir : il n'est ni attendu ni lu. Le
 soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se couche pas en décembre. Puis le passage :
 
@@ -555,7 +638,7 @@ soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se co
 7. rattrape une image manquée des 6 dernières heures si le temps qui reste avant la parution de l'image suivante suffit pour une
    image comme celle qui vient d'être faite (avec une marge).
 
-Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
+Heures publiées : les 18 images à 20 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
 liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 0,08° et 1 (ces trois niveaux omettent
 `times` : toutes les images). Le manifeste range les niveaux du plus grossier au plus fin et donne la zone de la grille de
 H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image vraiment absente chez
@@ -566,13 +649,18 @@ fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tui
 `format-tuiles-satellite-exemple.json` (deux vraies images de nuit) et `format-tuiles-satellite-exemple-72h.json` (102 images,
 synthétique), à côté de l'application.
 
-**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
-minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
+**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 4
+minutes, EUMETView lui-même en retard de plus de 45 minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
 sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
 de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
 `repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
 le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée
 `layers.satellite` retirée de l'index jusqu'à ce qu'il soit de nouveau nourri). Les deux états présents : rien n'est vidé.
+L'entrée `diagnostic` (fausse par défaut) écrit au journal, au début du passage et même sans image nouvelle chez EUMETView, la
+structure seule du dernier fichier H40B paru au Data Store (heures essayées en remontant sur 2 heures) : dimensions,
+variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` les valeurs manquantes, le minimum, le maximum
+et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
+Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.
 
 **La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
 (collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la
@@ -605,8 +693,8 @@ température à 2 m d'ICON (famille `air`, lue dans l'index de Cloudflare ; en s
 plus), suivi vers le haut : le fond du moment vaut T2m + D. C'est la correction de dérive voulue par le contrat. Au départ, un
 point inconnu prend D = 0 (le fond vaut T2m) et son visible ne prend une première valeur que là où l'infrarouge dit "clair" :
 un nuage présent aux premières images n'est pas appris comme du sol. Chaque nœud compte ses images (`etat.json`, `fond`) ;
-l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (deux jours environ,
-`fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
+l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (quatre jours environ à une image
+toutes les 20 minutes, trois images par nœud et par jour ; deux jours à 10 minutes ; `fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
 
 Poids : deux octets par point et par nœud, environ 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré :
 32 Mo). Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout
@@ -672,6 +760,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 |--------|---------|
 | `mawsim-index` | `index.json` |
 | `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
+| `mawsim-relief`, `mawsim-relief-2` à `-6` | le relief de la terre seule (`relief.py`, `relief.yml`), fait une fois : tuiles `z/x/y.png` et manifeste `relief.json` |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
