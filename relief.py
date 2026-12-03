@@ -27,7 +27,8 @@ partie, une tuile absente est de la mer (0 m). Le manifeste `relief.json` donne 
 Usage :
     python relief.py plan   --simplifies DOSSIER --complets DOSSIER --sortie plan.json
     python relief.py parties plan.json                       (la liste des parties)
-    python relief.py matrice plan.json                       (la matrice du workflow : les parties sauf la première)
+    python relief.py matrice plan.json [--parties 3,1]       (la matrice du workflow : les parties sauf la première, ou celles qu'on reprend)
+    python relief.py premiere plan.json [--parties 3,1]      ("oui" si la première partie et le manifeste sont à refaire)
     python relief.py partage plan.json --sortie f.json       (le manifeste et des tuiles rangées, pour l'essai croisé de l'app)
     python relief.py fabriquer plan.json NUMERO --simplifies DOSSIER --complets DOSSIER --sortie DOSSIER [--cache DOSSIER]
     python relief.py essai --sortie DOSSIER --bornes O S E N --zooms MIN MAX --simplifies DOSSIER [--complets DOSSIER]
@@ -247,9 +248,9 @@ def rasterize(geoms, box, size=SIZE, supersample=SUPERSAMPLE):
     return draw_rings(clip_rings(geoms, box), box, size, supersample)
 
 
-def load_polygons(folder, name, bounds=None):
-    """Les polygones d'un fichier (pyshp), en Mercator ; seuls ceux qui touchent [bounds] (ouest, sud, est, nord en degrés) si
-    la zone est donnée : le fichier complet pèse 1,3 Go et ses 850 000 polygones se lisent en 15 s."""
+def load_polygons(folder, name, bounds=None, margin=0.0):
+    """Les polygones d'un fichier (pyshp), en Mercator ; seuls ceux qui touchent [bounds] (ouest, sud, est, nord en degrés), élargis de
+    [margin] mètres, si la zone est donnée : le fichier complet pèse 1,3 Go et ses 850 000 polygones se lisent en 15 s."""
     import shapefile
     from shapely.geometry import shape
 
@@ -259,6 +260,7 @@ def load_polygons(folder, name, bounds=None):
     if bounds:
         (west, south, east, north) = bounds
         box = [*(float(v) for v in merc(west, south)), *(float(v) for v in merc(east, north))]
+        box = [box[0] - margin, box[1] - margin, box[2] + margin, box[3] + margin]
     geoms = []
     for item in reader.iterShapes():
         if box is not None:
@@ -278,13 +280,18 @@ def find_polygons(folder, shapefile_name):
     raise FileNotFoundError(f"{shapefile_name}.shp introuvable sous {folder}")
 
 
-def coast_for(kind, dirs, bounds):
-    """La Coast de la source [kind] ("simplifies" ou "complets") pour la zone [bounds]."""
+def coast_for(kind, dirs, bounds, zoom=0):
+    """La Coast de la source [kind] ("simplifies" ou "complets") pour la zone [bounds] et les tuiles du zoom [zoom] et des suivants.
+    Les polygones sont lus avec une marge d'une tuile du zoom [zoom] : une tuile dont le centre est dans la zone déborde de la zone
+    d'une demi-tuile, et sa terre peut n'être que dans ce débord. Sans cette marge, le plan (qui lit la zone de la couche) et la
+    fabrication (qui lit celle de la partie, plus étroite) ne comptaient pas les mêmes tuiles : une tuile de bord de bande manquait
+    (relief.yml du 3 décembre 2026, partie 3 : 8 283 tuiles pour 8 284 annoncées)."""
+    margin = 2 * ORIGIN / 2 ** zoom
     if kind == "simplifies":
         folder = find_polygons(dirs["simplifies"], "simplified_land_polygons")
-        return Coast(load_polygons(folder, "simplified_land_polygons", bounds))
+        return Coast(load_polygons(folder, "simplified_land_polygons", bounds, margin))
     folder = find_polygons(dirs["complets"], "land_polygons")
-    return Coast(load_polygons(folder, "land_polygons", bounds))
+    return Coast(load_polygons(folder, "land_polygons", bounds, margin))
 
 
 # --- le plan ---------------------------------------------------------------------------------------------------------------------
@@ -348,7 +355,7 @@ def plan(dirs, layers=LAYERS, max_files=MAX_FILES, log=print):
     parts = []
     for name, zooms, bounds, kind in layers:
         started = time.time()
-        coast = coast_for(kind, dirs, bounds)
+        coast = coast_for(kind, dirs, bounds, zooms[0])
         tiles = {z: coast.land_tiles(z, bounds) for z in range(zooms[0], zooms[1] + 1)}
         layer_parts = plan_layer(name, zooms, bounds, tiles, max_files)
         for part in layer_parts:
@@ -394,6 +401,22 @@ def sample_tiles(plan_, count, seed=7):
         part = part_of(parts, z, x, y)
         out.append([z, x, y, part["number"] if part else 0])
     return out
+
+
+def parse_selection(text, plan_):
+    """Les numéros de parties demandés par "3,1" (ou "3 1"), ou None pour toutes (texte vide, "toutes"). Un numéro qui n'est pas dans le plan
+    est une erreur : une reprise ne doit pas passer sous silence une partie qu'elle ne fera pas."""
+    text = (text or "").strip().lower()
+    if text in ("", "toutes", "tout", "all"):
+        return None
+    try:
+        numbers = {int(piece) for piece in text.replace(",", " ").split()}
+    except ValueError:
+        raise SystemExit(f"parties illisibles : {text!r} (attendu : des numéros, par exemple 3,1)")
+    unknown = sorted(numbers - {p["number"] for p in plan_["parts"]})
+    if unknown:
+        raise SystemExit(f"partie inconnue : {', '.join(str(n) for n in unknown)} (le plan en a {len(plan_['parts'])})")
+    return numbers
 
 
 def worker_name(number):
@@ -593,6 +616,11 @@ def main(argv=None):
 
     p = sub.add_parser("matrice")
     p.add_argument("plan")
+    p.add_argument("--parties", default="", help="seulement ces parties (par exemple 3,1) ; vide : toutes")
+
+    p = sub.add_parser("premiere")
+    p.add_argument("plan")
+    p.add_argument("--parties", default="")
 
     p = sub.add_parser("partage")
     p.add_argument("plan")
@@ -629,8 +657,16 @@ def main(argv=None):
         return 0
     if args.commande == "matrice":
         # La matrice de relief.yml : toutes les parties sauf la première, que le workflow publie en dernier (elle porte le manifeste).
-        parts = [p for p in load_plan(args.plan)["parts"] if p["number"] != 1]
+        plan_ = load_plan(args.plan)
+        chosen = parse_selection(args.parties, plan_)
+        parts = [p for p in plan_["parts"] if p["number"] != 1 and (chosen is None or p["number"] in chosen)]
         print(json.dumps({"include": [{"numero": p["number"], "worker": p["worker"], "polygones": p["polygons"]} for p in parts]}))
+        return 0
+    if args.commande == "premiere":
+        # "oui" si la première partie (et le manifeste) est à refaire : toutes les parties, ou la 1 demandée.
+        plan_ = load_plan(args.plan)
+        chosen = parse_selection(args.parties, plan_)
+        print("oui" if chosen is None or 1 in chosen else "non")
         return 0
     if args.commande == "partage":
         plan_ = load_plan(args.plan)
@@ -650,7 +686,7 @@ def main(argv=None):
         if part is None:
             print(f"pas de partie {args.numero} dans {args.plan}")
             return 1
-        coast = coast_for(part["polygons"], dirs_of(args), part["bounds"])
+        coast = coast_for(part["polygons"], dirs_of(args), part["bounds"], part["zooms"][0])
         files, _, suspect, failed = build_part(part, coast, args.sortie, lambda z, x, y: fetch_tile(z, x, y, args.cache))
         if failed:
             print(f"{len(failed)} tuiles en échec, la partie n'est pas publiable : {failed[:5]}")
@@ -658,10 +694,12 @@ def main(argv=None):
         if files > MAX_FILES:
             print(f"{files} fichiers, plus que les {MAX_FILES} permis par partie")
             return 1
+        if files != part["tiles"]:
+            print(f"Écart avec le plan : {files} fichiers pour {part['tiles']} annoncés ({files - part['tiles']:+d}).")
         return 0
     if args.commande == "essai":
         kind = "complets" if args.complets and args.zooms[1] >= 10 else "simplifies"
-        coast = coast_for(kind, dirs_of(args), args.bornes)
+        coast = coast_for(kind, dirs_of(args), args.bornes, args.zooms[0])
         part = make_part("essai", args.zooms, args.bornes, 0)
         part["number"] = 1
         files, size, suspect, failed = build_part(part, coast, args.sortie, lambda z, x, y: fetch_tile(z, x, y, args.cache), touching=True)

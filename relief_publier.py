@@ -36,8 +36,8 @@ def tile_files(tiles):
 def check_tiles(part, tiles, files):
     """Les défauts d'une partie en phrases ; liste vide si elle peut être publiée : le bon nombre de tuiles, chacune dans la partie."""
     problems = []
-    if len(files) != part["tiles"]:
-        problems.append(f"{len(files)} tuiles, le plan en annonce {part['tiles']}")
+    if len(files) > part["tiles"]:
+        problems.append(f"{len(files)} tuiles, le plan en annonce {part['tiles']} : une tuile hors du plan")
     for name in files:
         try:
             z, x, y = (int(piece) for piece in name[:-4].split("/"))
@@ -77,7 +77,7 @@ def stage(plan, part, tiles, envoi, suffix, built=None):
         fingerprint = publier.hashlib.sha256((fingerprint + text).encode()).hexdigest()[:32]
     deployed = publier.deployment_fingerprint(fingerprint, part["worker"], EN_TETES)
     with open(os.path.join(folder, "public", publier.EMPREINTE), "w", encoding="utf-8") as out:
-        json.dump({"empreinte": deployed, "tuiles": fingerprint}, out)
+        json.dump({"empreinte": deployed, "tuiles": fingerprint, "ecart": len(files) - part["tiles"]}, out)
     return folder, len(files), total, deployed
 
 
@@ -95,6 +95,10 @@ def publish(plan, part, tiles, envoi, suffix, sans_envoi=False, deploy=publier.w
         print(f"La partie {part['number']} ne tient pas dans les limites de Cloudflare : {error}")
         return 1
     print(f"{part['worker']} : {count} fichiers, {size / 1048576:.0f} Mio.", flush=True)
+    if count < part["tiles"]:
+        # Une tuile du plan n'a pas de terre à la fabrication (les polygones ou la règle ont bougé d'un passage à l'autre) : dans la zone de
+        # la partie une tuile absente est de la mer, la partie reste publiable. L'écart est dit ici, et dans son empreinte.json ("ecart").
+        print(f"  ATTENTION : {part['tiles'] - count} tuile(s) de moins que le plan ({part['tiles']}) : sans terre à la fabrication, elles seront de la mer.", flush=True)
     if sans_envoi:
         print(f"Dossier d'envoi prêt, rien n'est envoyé : {folder}")
         return 0

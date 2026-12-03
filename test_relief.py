@@ -294,7 +294,7 @@ class TestPlan:
     def test_plan_numbers_the_parts_and_names_their_workers(self, monkeypatch):
         layers = (("monde", (0, 1), relief.WORLD, "simplifies"), ("zone", (2, 2), (-30.0, 0.0, 30.0, 50.0), "complets"))
         coast = relief.Coast([square(-1e7, -1e7, 1e7, 1e7)])
-        monkeypatch.setattr(relief, "coast_for", lambda kind, dirs, bounds: coast)
+        monkeypatch.setattr(relief, "coast_for", lambda kind, dirs, bounds, zoom=0: coast)
         result = relief.plan({}, layers=layers, max_files=5, log=lambda *_: None)
         parts = result["parts"]
         assert [p["number"] for p in parts] == list(range(1, len(parts) + 1))
@@ -683,3 +683,94 @@ class TestWorkflow:
         assert json.loads(capsys.readouterr().out) == {"include": [{"numero": 2, "worker": "mawsim-relief-2", "polygones": "simplifies"}]}
         assert relief.main(["parties", str(plan)]) == 0
         assert [p["numero"] for p in json.loads(capsys.readouterr().out)] == [1, 2]
+
+
+# --- la reprise : le plan et la fabrication comptent les mêmes tuiles, et on peut ne refaire que certaines parties -----------------------------
+
+def write_land_shapefile(folder, name, squares):
+    """Un shapefile de carrés de terre en Mercator (pyshp), comme ceux d'OpenStreetMap."""
+    shapefile = pytest.importorskip("shapefile")
+    os.makedirs(folder, exist_ok=True)
+    with shapefile.Writer(os.path.join(folder, name), shapeType=shapefile.POLYGON) as writer:
+        writer.field("id", "N")
+        for index, (left, bottom, right, top) in enumerate(squares):
+            writer.poly([[[left, bottom], [left, top], [right, top], [right, bottom], [left, bottom]]])
+            writer.record(index)
+
+
+class TestReprise:
+    def test_polygons_are_read_with_a_margin_of_one_tile(self, tmp_path):
+        z = 6
+        size = 2 * relief.ORIGIN / 2 ** z
+        near = (0.0, 0.0, size / 10, size / 10)  # juste au nord-est de l'origine
+        # Un carré à moins d'une tuile du zoom 6 au nord de la zone, et un autre à plus d'une tuile et demie.
+        north = relief.merc(0.0, 10.0)[1]
+        close = (0.0, north + size / 2, size / 10, north + size / 2 + size / 10)
+        far = (0.0, north + 3 * size, size / 10, north + 3 * size + size / 10)
+        write_land_shapefile(str(tmp_path), "simplified_land_polygons", [near, close, far])
+        folder = str(tmp_path)
+        none = relief.load_polygons(folder, "simplified_land_polygons", (-5.0, -5.0, 5.0, 10.0))
+        wide = relief.load_polygons(folder, "simplified_land_polygons", (-5.0, -5.0, 5.0, 10.0), margin=size)
+        assert len(none) == 1 and len(wide) == 2  # le carré proche entre avec la marge, le lointain jamais
+
+    def test_the_part_reads_the_land_that_only_sits_in_the_overhang_of_its_edge_tile(self, tmp_path):
+        """La partie 3 du 3 décembre 2026 : une tuile de centre dans la bande, dont la terre est dans le débord au-delà du bord de la bande,
+        était comptée par le plan (zone de la couche) et pas par la fabrication (zone de la partie)."""
+        z = 6
+        size = 2 * relief.ORIGIN / 2 ** z
+        x, y = 40, 20  # une tuile du zoom 6
+        left, bottom, right, top = relief.tile_box(z, x, y)
+        # Terre dans la moitié nord de la tuile ; la bande s'arrête à son centre (centre dans la bande, mais la bande ne couvre que le sud de la tuile).
+        island = (left + size / 4, (bottom + top) / 2 + size / 8, left + size / 2, top - size / 8)
+        write_land_shapefile(str(tmp_path / "simplifies"), "simplified_land_polygons", [island])
+        centre_lon, centre_lat = relief.tile_center(z, x, y)
+        band = [-180.0, -85.0, 180.0, centre_lat + 0.1]  # la bande dépasse le centre de la tuile d'un dixième de degré : le nord de la tuile est hors bande
+        dirs = {"simplifies": str(tmp_path / "simplifies"), "complets": None}
+        by_layer = relief.coast_for("simplifies", dirs, (-180.0, -85.0, 180.0, 85.0), z).land_tiles(z, (-180.0, -85.0, 180.0, 85.0))
+        by_part = relief.coast_for("simplifies", dirs, band, z).land_tiles(z, band)
+        assert (x, y) in by_layer
+        assert [t for t in by_layer if relief.in_bounds(band, z, *t)] == by_part
+
+    def test_selection_of_parts(self):
+        plan = {"parts": [{"number": n} for n in range(1, 7)]}
+        assert relief.parse_selection("", plan) is None and relief.parse_selection("toutes", plan) is None
+        assert relief.parse_selection("3,1", plan) == {1, 3} and relief.parse_selection("3 1", plan) == {1, 3}
+        with pytest.raises(SystemExit, match="inconnue : 9"):
+            relief.parse_selection("3,9", plan)
+        with pytest.raises(SystemExit, match="illisibles"):
+            relief.parse_selection("trois", plan)
+
+    def test_the_matrix_and_the_first_part_follow_the_selection(self, tmp_path, capsys):
+        plan = tmp_path / "plan.json"
+        plan.write_text(json.dumps({**PLAN, "parts": [{**p, "polygons": "simplifies"} for p in PLAN["parts"]]}), encoding="utf-8")
+        assert relief.main(["matrice", str(plan), "--parties", "1"]) == 0
+        assert json.loads(capsys.readouterr().out) == {"include": []}  # la 1 seule : rien dans la matrice
+        assert relief.main(["premiere", str(plan), "--parties", "1"]) == 0 and capsys.readouterr().out.strip() == "oui"
+        assert relief.main(["matrice", str(plan), "--parties", "2"]) == 0 and len(json.loads(capsys.readouterr().out)["include"]) == 1
+        assert relief.main(["premiere", str(plan), "--parties", "2"]) == 0 and capsys.readouterr().out.strip() == "non"
+        assert relief.main(["premiere", str(plan)]) == 0 and capsys.readouterr().out.strip() == "oui"
+
+    def test_the_workflow_takes_the_parts_to_redo(self):
+        with open(WORKFLOW, encoding="utf-8") as source:
+            flow = yaml.safe_load(source)
+        inputs = flow.get(True, flow.get("on"))["workflow_dispatch"]["inputs"]
+        assert inputs["parties"]["default"] == "" and inputs["parties"]["type"] == "string"
+        plan_step = next(step for step in flow["jobs"]["plan"]["steps"] if step.get("id") == "matrice")
+        assert "--parties" in plan_step["run"] and "relief.py premiere" in plan_step["run"] and plan_step["env"]["PARTIES"] == "${{ inputs.parties }}"
+        assert "needs.plan.outputs.premiere == 'oui'" in flow["jobs"]["premiere"]["if"]
+
+    def test_a_part_with_a_tile_less_than_the_plan_is_published_with_the_gap_told(self, tmp_path, capsys):
+        part = {**PLAN["parts"][0], "tiles": 4}  # le plan en annonce 4, la fabrication en a 3
+        tiles = str(tmp_path / "t")
+        write_tiles(tiles, ["0/0/0.png", "1/0/0.png", "1/1/0.png"])
+        assert relief_publier.publish(PLAN, part, tiles, str(tmp_path / "envoi"), "s", sans_envoi=True) == 0
+        assert "1 tuile(s) de moins que le plan (4)" in capsys.readouterr().out
+        marker = json.loads((tmp_path / "envoi" / "mawsim-relief" / "public" / "empreinte.json").read_text(encoding="utf-8"))
+        assert marker["ecart"] == -1
+
+    def test_a_tile_beyond_the_plan_is_still_refused(self, tmp_path, capsys):
+        part = {**PLAN["parts"][0], "tiles": 2}
+        tiles = str(tmp_path / "t")
+        write_tiles(tiles, ["0/0/0.png", "1/0/0.png", "1/1/0.png"])
+        assert relief_publier.publish(PLAN, part, tiles, str(tmp_path / "envoi"), "s", sans_envoi=True) == 1
+        assert "une tuile hors du plan" in capsys.readouterr().out
