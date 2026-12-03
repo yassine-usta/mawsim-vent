@@ -495,12 +495,16 @@ note dans `etat.json` (`refus_compte`) : plus de connexion pendant 6 heures, pou
 fichier n'est pas toujours au Data Store à la première demande (médiane de parution 17,7 min, 13 % entre 26 et 36 min,
 catalogue public) : il est redemandé une fois après la lecture d'EUMETView, 2 à 4 minutes plus tard. Le fichier (manuel PUM-40B,
 section 4.4) : netCDF 4, `rr` en dixièmes de mm/h (-990 sans donnée), sur la grille native de l'imageur (5 568 x 5 568 points)
-en projection géostationnaire ; `satellite_pluie.py` projette chaque point voulu dans cette grille (formules de PROJ) et
-interpole en bilinéaire. Garde : moins de 90 % de valeurs à moins de 60° du point sous le satellite, la pluie est illisible.
-Aucune réponse du Data Store n'est écrite dans les journaux, le jeton y est masqué, et une redirection vers un autre hôte est
-suivie sans l'en-tête `Authorization`. **Jamais essayé contre le vrai Data Store** (pas de compte sur l'ordinateur de
-développement) : au premier passage réel, `satellite_comparer_pluie.py --heure ...` compare la pluie décodée à celle du WCS
-d'EUMETView (même produit, en ligne vers H + 40 min) et dit si elle est conforme (orientation de la grille comprise).
+en projection géostationnaire. Dans le vrai fichier (diagnostic du 3 décembre 2026), `nx` et `ny` sont des angles de
+balayage en radians (de -0,15558527 à 0,15558527, pas de 5,5894256e-05, `ny` du nord au sud), malgré `units = "m"` et le
+manuel : `satellite_pluie.py` les convertit en mètres (angle x hauteur du satellite, la coordonnée geos de PROJ), d'après
+leur étendue (moins de 1 : radians ; plus de 100 000 : mètres ; entre les deux : unité inconnue, pluie illisible). Il
+projette ensuite chaque point voulu dans cette grille (formules de PROJ) et interpole en bilinéaire. Garde : moins de 90 % de
+valeurs à moins de 60° du point sous le satellite, la pluie est illisible. Aucune réponse du Data Store n'est écrite dans les
+journaux, le jeton y est masqué, et une redirection vers un autre hôte est suivie sans l'en-tête `Authorization`. Connexion
+et téléchargement vérifiés au premier passage réel (3 décembre 2026) ; les valeurs de pluie restent à comparer au WCS
+d'EUMETView (même produit, en ligne vers H + 40 min) avec `satellite_comparer_pluie.py --base <Worker mawsim-satellite>`, qui
+dit si elles sont conformes (orientation de la grille comprise).
 Dépendances figées avec leurs empreintes (`pip install --require-hashes`).
 
 **Le fond de ciel clair.** La recette compare chaque image à un fond (le sol vu sans nuage) : le visible à son fond, la

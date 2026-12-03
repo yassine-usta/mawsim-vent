@@ -11,11 +11,13 @@ Licence : produit du H SAF, "Core" dans la politique des données d'EUMETSAT (to
 Le fichier (manuel du produit, PUM-40B du 17 mars 2025, section 4.4) : netCDF 4, CF-1.7, nommé
 "W_IT-HSAF-ROME,SATELLITE,h40B_C_LIIB_AAAAMMJJhhmm_PINFCI.nc", environ 3,5 Mo, sur la grille native de l'imageur FCI
 (5 568 x 5 568 points, 2 km au nadir), projection géostationnaire ("geostationary_projection" : hauteur 35 785 831 m, demi-axes
-6 378 169 et 6 356 584 m, longitude 0, balayage autour de l'axe y). Variables : nx et ny (coordonnées de projection en mètres),
+6 378 169 et 6 356 584 m, longitude 0, balayage autour de l'axe y). Variables : nx et ny (coordonnées de projection en mètres
+selon le manuel ; **en radians dans le vrai fichier**, angles de balayage, convertis par axes_in_metres),
 rr (short, pluie en dixièmes de mm/h : scale_factor 0,1, missing_value -990), qind (qualité, %). Pas de latitude ni de
 longitude : on calcule pour chaque point voulu sa position dans la grille (projection géostationnaire de PROJ, sens direct),
-puis la pluie en bilinéaire. **Non vérifié sur un vrai fichier** (aucun compte en local) : l'orientation des axes est prise
-dans nx et ny eux-mêmes, et le lecteur s'arrête si la grille n'est pas régulière.
+puis la pluie en bilinéaire. Structure vue sur un vrai fichier (diagnostic du 3 décembre 2026, image de 9 h 10, 3 314 782
+octets) : celle du manuel, sauf l'unité de nx et ny ; ny va du nord au sud (ligne 0 au nord). L'orientation des axes est
+prise dans nx et ny eux-mêmes, et le lecteur s'arrête si la grille n'est pas régulière.
 
 La connexion (version 2, identifiant et mot de passe du compte) est dans satellite_eumetsat.py. Une pluie illisible n'arrête
 jamais une image : elle part sans pluie (absente de rain_times, "pluie inconnue").
@@ -35,6 +37,23 @@ GARDE_PART = 0.90  # part de valeurs finies au moins dans ce rayon, sinon la plu
 
 class PluieIllisible(Exception):
     pass
+
+
+RADIANS_MAX = 1.0  # étendue de nx et ny en deçà de laquelle ce sont des angles de balayage (le disque : 0,156 rad)
+METRES_MIN = 1.0e5  # au-delà, des mètres (le disque : 5 568 km) ; entre les deux (kilomètres, numéros de pixel), inconnue
+
+
+def axes_in_metres(nx, ny, h):
+    """(nx, ny en mètres, unité lue). Le vrai fichier H40B (diagnostic du 3 décembre 2026, run 47079351997) donne nx et ny en
+    angles de balayage, en radians (de -0,15558527 à 0,15558527, pas de 5,5894256e-05), malgré l'attribut units = "m" et le
+    manuel (PUM-40B) : un angle fois la hauteur du satellite [h] est exactement la coordonnée geos de PROJ (x = h x angle).
+    L'unité se lit à l'étendue des valeurs, pour qu'un fichier conforme au manuel (mètres) marche aussi."""
+    extent = float(max(np.nanmax(np.abs(nx)), np.nanmax(np.abs(ny))))
+    if extent < RADIANS_MAX:
+        return nx * h, ny * h, "radians"
+    if extent > METRES_MIN:
+        return nx, ny, "mètres"
+    raise PluieIllisible(f"H40B : unité de nx et ny inconnue (étendue {extent:g}, ni radians ni mètres)")
 
 
 def geos_forward(lats, lons, h, a, b, lon0=0.0, sweep="y"):
@@ -75,6 +94,8 @@ def _attr(obj, name, default=None):
 
 class Pluie:
     """Une pluie H40B décodée : rr en mm/h (NaN sans donnée), coordonnées nx, ny en mètres, projection."""
+
+    unit = "mètres"  # unité de nx et ny dans le fichier (axes_in_metres)
 
     def __init__(self, rain, nx, ny, h, a, b, lon0, sweep):
         self.rain, self.nx, self.ny = rain, nx, ny
@@ -137,6 +158,7 @@ def decode(data, check=True):
             ny = nc["ny"][()].astype(float)
             proj = nc[_attr(var, "grid_mapping", "geostationary_projection")]
             h = float(_attr(proj, "perspective_point_height"))
+            nx, ny, unit = axes_in_metres(nx, ny, h)
             a = float(_attr(proj, "semi_major_axis"))
             b = float(_attr(proj, "semi_minor_axis"))
             lon0 = float(_attr(proj, "longitude_of_projection_origin", 0.0))
@@ -148,6 +170,7 @@ def decode(data, check=True):
     if rain.shape != (len(ny), len(nx)):
         raise PluieIllisible(f"H40B : rr de {rain.shape}, coordonnées de {len(ny)} x {len(nx)}")
     out = Pluie(rain, nx, ny, h, a, b, lon0, sweep)
+    out.unit = unit
     if check:
         share = out.finite_share()
         if share < GARDE_PART:
@@ -252,6 +275,7 @@ def describe(data, log=print):
     except Exception as error:  # noqa: BLE001
         log(f"  diagnostic H40B : decode() en échec ({type(error).__name__} : {str(error)[:120]})")
         return
+    log(f"    nx et ny lus en {rain.unit} (étendue convertie : {rain.nx.min():.0f} à {rain.nx.max():.0f} m)")
     for label, lat, lon in POINTS_DIAGNOSTIC:
         rows, cols = rain.positions(np.array([lat]), np.array([lon]))
         value = rain.on(np.array([lat]), np.array([lon]))[0, 0]
