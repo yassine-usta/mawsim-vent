@@ -349,12 +349,12 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     app = first.manifest
     assert app["times"] == [sat.fmt(newest)]
     # Ce que le second passage relira : le manifeste et les deux états, tels qu'envoyés.
-    live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): first.new["/" + sat.MANIFESTE],
-            (sat.WORKER_PRINCIPAL, sat.ETAT): first.new["/" + sat.ETAT]}  # le principal part en dernier : son état
-    live[(sat.WORKER_FIN, sat.ETAT)] = json.dumps({"version": 1, "fichiers": first.state[sat.WORKER_FIN]["fichiers"]}).encode()
-    assert len(first.state[sat.WORKER_FIN]["fichiers"]) == 160 + 63 + 36
+    live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): first.new[sat.WORKER_PRINCIPAL]["/" + sat.MANIFESTE],
+            (sat.WORKER_PRINCIPAL, sat.ETAT): first.new[sat.WORKER_PRINCIPAL]["/" + sat.ETAT]}  # le principal part en dernier : son état
+    live[(sat.WORKER_FIN, sat.ETAT)] = first.new[sat.WORKER_FIN]["/" + sat.ETAT]  # le corps vraiment envoyé au fin
+    assert len(json.loads(live[(sat.WORKER_FIN, sat.ETAT)])["fichiers"]) == 160 + 63 + 36
     for path in sat.fond_paths("g3", 12):
-        live[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = first.new[path]
+        live[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = first.new[sat.WORKER_PRINCIPAL][path]
     second = make_passage(tmp_path / "b", live)
     assert not second.new_worker(sat.WORKER_PRINCIPAL)
     assert second.read_knot("g3", 12).max() == 1  # le fond relu du Worker
@@ -363,7 +363,7 @@ def test_premier_passage_puis_second_n_envoie_que_le_neuf(tmp_path, monkeypatch)
     api.calls.clear()
     files, app = second.bundle(following, following)
     assert app["times"] == [sat.fmt(newest), sat.fmt(following)]
-    total_new = sum(1 for p in second.new if p.startswith("/s/"))
+    total_new = sum(1 for w in sat.ORDRE_ENVOI for p in second.new[w] if p.startswith("/s/"))
     assert total_new == 411
     sat.send(second, following, following, api, log=lambda *_: None)
     assert not any(c[1].endswith("/subdomain") for c in api.calls)
@@ -726,12 +726,9 @@ def test_empreinte_de_reference_du_vrai_wrangler(data, path, expected):
 
 def live_after(passage, extra=None):
     """Ce que serviraient les Workers après l'envoi de [passage] (manifeste, états, fond), plus [extra]."""
-    live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): passage.new["/" + sat.MANIFESTE]}
+    live = {(sat.WORKER_PRINCIPAL, sat.MANIFESTE): passage.new[sat.WORKER_PRINCIPAL]["/" + sat.MANIFESTE]}
     for worker in sat.ORDRE_ENVOI:
-        body = {"version": 1, "fichiers": passage.state[worker]["fichiers"]}
-        if worker == sat.WORKER_PRINCIPAL:
-            body = json.loads(passage.new["/" + sat.ETAT])
-        live[(worker, sat.ETAT)] = json.dumps(body).encode()
+        live[(worker, sat.ETAT)] = passage.new[worker]["/" + sat.ETAT]  # le corps vraiment envoyé à ce Worker
     live.update(extra or {})
     return live
 
@@ -773,7 +770,7 @@ def test_etat_absent_avec_un_manifeste_ne_touche_a_rien(tmp_path, monkeypatch):
     assert passage.fond_vide and passage.counts["g3"] == [0] * calc.KNOTS and not passage.fond_ready()
     assert passage.read_knot("g3", 12).max() == 0  # le nœud servi n'est pas relu
     files, _ = passage.bundle(t("2026-12-02T12:40"), t("2026-12-02T12:40"))
-    assert json.loads(passage.new["/" + sat.ETAT])["fond_pret"] is False
+    assert json.loads(passage.new[sat.WORKER_PRINCIPAL]["/" + sat.ETAT])["fond_pret"] is False
     # Les deux états présents : repartir ne vide rien.
     passage = sat.Passage(str(tmp_path / "e"), "exemple.workers.dev", read=reader(live), repartir=True)
     assert passage.manifest is not None and passage.state[sat.WORKER_FIN]["fichiers"] == fin_files
@@ -1311,7 +1308,7 @@ def test_mot_de_passe_refuse_erreur_une_fois_puis_pause(tmp_path, monkeypatch, c
     assert first.refus == sat.fmt(now) and first.dirty() and first.rain_paused(now + dt.timedelta(hours=5))
     assert not first.rain_paused(now + sat.REFUS_PAUSE + dt.timedelta(minutes=1))
     first.bundle(moment, moment)
-    assert json.loads(first.new["/" + sat.ETAT])["refus_compte"] == sat.fmt(now)
+    assert json.loads(first.new[sat.WORKER_PRINCIPAL]["/" + sat.ETAT])["refus_compte"] == sat.fmt(now)
     # Après la pause, encore refusé : avertissement seulement, pas d'échec.
     later = make_passage(tmp_path / "suite", {})
     later.refus = sat.fmt(now)
@@ -1430,8 +1427,8 @@ def end_to_end(tmp_path, monkeypatch, newest, attendues=None):
     def send_and_serve(passage, *a, **kw):
         result = real_send(passage, *a, **kw)
         store.update(live_after(passage))  # ce que les Workers servent après l'envoi
-        for path in [p for p in passage.new if p.startswith("/fond/")]:
-            store[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = passage.new[path]
+        for path in [p for p in passage.new[sat.WORKER_PRINCIPAL] if p.startswith("/fond/")]:
+            store[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = passage.new[sat.WORKER_PRINCIPAL][path]
         return result
 
     monkeypatch.setattr(sat, "send", send_and_serve)
@@ -1890,3 +1887,92 @@ def test_vrai_format_du_h40b_en_taille_reelle():
     text = "\n".join(logs)
     assert "nx et ny lus en radians" in text and "point sous le satellite (0, 0) : ligne 2783.6, colonne 2783.6" in text  # comme le vrai diagnostic
     assert "part de valeurs à moins de 60° : 100.0%" in text
+
+
+# --- Panne du 3 décembre 2026 à 10 h : l'état du fin écrasé par celui du principal --------------------------------------------
+
+class RecordingApi(FakeApi):
+    """FakeApi qui retient, par Worker, les octets envoyés pour chaque empreinte."""
+
+    def __init__(self, known=()):
+        super().__init__(known)
+        self.sent = {}
+        self.worker = None
+
+    def appel(self, methode, chemin, corps=None, type_corps=None, jeton=None, requete=None):
+        if chemin.endswith("assets-upload-session"):
+            self.worker = chemin.split("/scripts/")[1].split("/")[0]
+        if chemin.endswith("/assets/upload"):
+            import re
+            for h, data in re.findall(rb'name="([0-9a-f]{32})".*?\r\n\r\n(.*?)\r\n--', corps, re.S):
+                self.sent.setdefault(self.worker, {})[h.decode()] = base64.b64decode(data)
+        return super().appel(methode, chemin, corps, type_corps, jeton, requete)
+
+
+def test_chaque_worker_recoit_son_propre_etat(tmp_path, monkeypatch):
+    """Les octets envoyés sous l'empreinte de l'etat.json du fin sont le corps du fin (ses seules tuiles, sans fond ni
+    comptes), et ceux du principal, le sien : avant, le principal écrasait le fin (même chemin, un seul dictionnaire)."""
+    monkeypatch.setattr(sat, "air_field", lambda url, moment: (np.zeros((3, 3)), 90.0, -180.0, 180.0))
+    monkeypatch.setattr(sat, "GRILLES", {"g3": calc.Grille("g3", 0, 0.02, 0, 0.02, 0.01)})
+    passage = make_passage(tmp_path / "a", {})
+    moment = t("2026-12-03T09:40")
+    sat.process(passage, moment, "index", log=lambda *_: None, compute=fake_compute)
+    api = RecordingApi()
+    sat.send(passage, moment, moment, api, log=lambda *_: None)
+    files, _ = passage.bundle(moment, moment)
+    for worker in sat.ORDRE_ENVOI:
+        h = files[worker]["/" + sat.ETAT][0]
+        body = json.loads(api.sent[worker][h])
+        assert body == json.loads(passage.new[worker]["/" + sat.ETAT])
+        assert body["fichiers"] and all(sat.owner(p) == worker for p in body["fichiers"]), worker
+    fin = json.loads(api.sent[sat.WORKER_FIN][files[sat.WORKER_FIN]["/" + sat.ETAT][0]])
+    assert set(fin) == {"version", "fichiers"} and len(fin["fichiers"]) == 160 + 63 + 36
+    main = json.loads(api.sent[sat.WORKER_PRINCIPAL][files[sat.WORKER_PRINCIPAL]["/" + sat.ETAT][0]])
+    assert "fond" in main and not any(p.split("/")[3] in ("3", "4", "5") for p in main["fichiers"] if p.startswith("/s/"))
+
+
+def test_jamais_un_fichier_sous_une_autre_empreinte():
+    """Garde de l'envoi : les octets rendus pour un chemin doivent avoir son empreinte ; sinon ErreurCloudflare, avant tout
+    envoi (Cloudflare ne vérifie pas)."""
+    good, bad = b'{"version":1,"fichiers":{}}', b'{"version":1,"fichiers":{"/s/x":1}}'
+    manifest = {"/etat.json": (envoi.empreinte(good, "/etat.json"), len(good))}
+    api = FakeApi()
+    with pytest.raises(envoi.ErreurCloudflare, match="contenu différent de son empreinte"):
+        envoi.publier_worker(api, "mawsim-satellite-fin", manifest, lambda path: bad, "", "2026-11-01")
+    assert not any(c[1].endswith("/assets/upload") or c[0] == "PUT" for c in api.calls)
+    api = FakeApi()
+    assert envoi.publier_worker(api, "mawsim-satellite-fin", manifest, lambda path: good, "", "2026-11-01")["envoyes"] == 1
+
+
+def test_etat_du_fin_ecrase_repare_au_chargement_et_renvoye(tmp_path, monkeypatch, capsys):
+    """L'état en ligne du 3 décembre : le fin sert l'état du principal (niveaux 0 à 2, fond, comptes). Au chargement, chaque
+    Worker ne garde que ses chemins (avertissement au journal) ; le passage renvoie l'état réparé même sans image nouvelle,
+    sans --repartir, et le fin sert de nouveau son propre état."""
+    newest = t("2026-12-03T09:00")
+    api, store, args = end_to_end(tmp_path, monkeypatch, newest)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:21")) == 0
+    good_fin = json.loads(store[(sat.WORKER_FIN, sat.ETAT)])
+    store[(sat.WORKER_FIN, sat.ETAT)] = store[(sat.WORKER_PRINCIPAL, sat.ETAT)]  # l'état en ligne de 10 h
+    main_files = json.loads(store[(sat.WORKER_PRINCIPAL, sat.ETAT)])["fichiers"]
+
+    def reader(url):
+        return store.get((url.split("//")[1].split(".")[0], url.split(".exemple.workers.dev/")[1]))
+
+    passage = sat.Passage(str(tmp_path / "p"), "exemple.workers.dev", read=reader)
+    assert passage.repaired == {sat.WORKER_FIN: len(main_files), sat.WORKER_PRINCIPAL: 0}
+    assert passage.state[sat.WORKER_FIN]["fichiers"] == {} and passage.state[sat.WORKER_PRINCIPAL]["fichiers"] == main_files
+    assert passage.dirty()
+    # Le passage suivant, sans image nouvelle : avertissement, envoi de l'état réparé, le fin sert un état à lui.
+    capsys.readouterr()
+    api.calls.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:41")) == 0
+    out = capsys.readouterr().out
+    assert f"::warning::{sat.WORKER_FIN} : {len(main_files)} chemins d'un autre Worker retirés de son état" in out
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL]
+    repaired = json.loads(store[(sat.WORKER_FIN, sat.ETAT)])
+    assert set(repaired) == {"version", "fichiers"} and all(sat.owner(p) == sat.WORKER_FIN for p in repaired["fichiers"])
+    assert good_fin["fichiers"] and repaired["fichiers"] == {}  # ses tuiles d'avant ne sont plus suivies : elles repartent
+    # Le passage d'après ne répare plus rien.
+    again = sat.Passage(str(tmp_path / "q"), "exemple.workers.dev", read=reader)
+    assert again.repaired == {sat.WORKER_FIN: 0, sat.WORKER_PRINCIPAL: 0} and not again.dirty()

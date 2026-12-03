@@ -218,9 +218,15 @@ def publier_worker(api, nom, manifeste, contenu, en_tetes, date_compatibilite, n
         manque = None
         for chemin in chemins[h]:
             try:
-                return contenu(chemin)
+                data = contenu(chemin)
             except Introuvable as error:
                 manque = manque or error
+                continue
+            # Garde : jamais un fichier sous une autre empreinte que la sienne (Cloudflare ne la vérifie pas ; le 3 décembre
+            # 2026, l'état du principal est parti sous l'empreinte de celui du fin).
+            if empreinte(data, chemin) != h:
+                raise ErreurCloudflare(f"{nom} : {chemin} : contenu différent de son empreinte, rien n'est envoyé")
+            return data
         raise manque
     envoyes = octets = 0
     fin = jeton if not paquets else None
