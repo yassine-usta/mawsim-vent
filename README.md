@@ -230,23 +230,28 @@ publie dans le même job ; jamais par `vent.yml`) :
 
 - `mawsim-<clé>-index` sert le manifeste (une minute de cache) et l'altitude du modèle ; `mawsim-<clé>-<famille>` chaque
   famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ou découpé
-  par lignes de tuiles (`"parts"`, `fin1` et `fin2` : niveau 3 d'ECMWF). 52 Workers en tout, chacun sous la garde de
+  par lignes de tuiles (`"parts"`, `fin1` et `fin2` : niveau 3 d'ECMWF). 52 Workers pour les modèles (53 avec
+  `mawsim-altitude`, celle d'ICON), chacun sous la garde de
   15 000 fichiers au pas horaire de 78 h (essai `test_every_worker_stays_under_the_guard_at_78_hours`).
 - Chemins versionnés : une empreinte par famille, sur les fichiers de tous ses Workers ; ses tuiles sont rangées sous
   `<empreinte>/` dans chacun, et la `base` de chaque niveau ou part se termine par l'empreinte. Adresse d'une tuile :
   `base` (de la part qui contient sa ligne, sinon du niveau) suivie du `path` rempli, qui ne change pas.
-- Ordre : une famille (tous ses Workers), puis le manifeste renvoyé aussitôt ; le soleil d'abord, le vent en dernier.
-  L'empreinte précédente n'est pas gardée (elle doublerait les fichiers de chaque Worker) : entre l'envoi d'une famille et
-  celui du manifeste, une vingtaine de secondes plus la minute de cache, ses anciennes tuiles répondent 404, et l'app relit
-  le manifeste. Les familles pas encore envoyées gardent leur entrée en ligne (si elle a une heure à venir).
-- Échecs : une famille au-delà de la garde n'est pas envoyée, elle seule ; une famille dont l'envoi échoue garde son entrée
-  en ligne, sauf si une partie de ses Workers sert déjà la nouvelle empreinte (elle sort alors du manifeste) ; un
-  manifeste qui ne part pas arrête le passage. Toute famille en échec fait finir le passage en échec.
+- Envoi en deux temps par l'API de Cloudflare (`satellite_envoi.py`, `envoyer_fichiers` puis `mettre_en_ligne`), famille
+  par famille, le soleil d'abord, le vent en dernier : les octets de tous les Workers de la famille, puis ceux du manifeste
+  qui la décrit, rien ne changeant en ligne ; puis leurs mises en ligne à la suite (un PUT sans fichier par Worker) et celle
+  du manifeste. L'empreinte précédente n'est pas gardée (elle doublerait les fichiers de chaque Worker) : seules ces mises
+  en ligne, quelques secondes, plus la minute de cache du manifeste, ouvrent une fenêtre de 404 sur les anciennes tuiles de
+  la famille ; l'app relit alors le manifeste sans son cache. Les familles pas encore envoyées gardent leur entrée en ligne
+  (si elle a une heure à venir). wrangler, qui envoie et met en ligne Worker par Worker, ouvrirait une fenêtre de la durée
+  de tout l'envoi de la famille (une minute ou plus pour les niveaux fins d'ECMWF et de GFS) ; il reste pour le vent.
+- Échecs : une famille au-delà de la garde n'est pas envoyée, elle seule ; une famille dont les octets ne partent pas n'a
+  rien changé en ligne et garde son entrée ; une famille dont une mise en ligne échoue après une autre réussie sort du
+  manifeste ; un manifeste qui ne part pas arrête le passage ; un manifeste en ligne illisible autrement que par un 404
+  (deux lectures) arrête le passage avant tout envoi. Toute famille en échec fait finir le passage en échec.
 - Une famille dont tous les Workers servent déjà l'empreinte (`empreinte.json`) n'est pas renvoyée.
-- Envoi par wrangler, comme le vent : chaque passage remplace toutes les tuiles d'un modèle, l'envoi direct du satellite
-  (qui n'envoie que les fichiers neufs) n'y gagnerait rien.
 - `index.json` n'est jamais écrit par ces passages : son entrée fixe `models.<clé>` reçoit sa `base` (l'adresse de
-  `mawsim-<clé>-index`) au passage du vent, par `publier.add_models`, seulement si le manifeste répond avec une heure à venir.
+  `mawsim-<clé>-index`) au passage du vent, par `publier.add_models`, si le manifeste répond avec une heure à venir ; un 404
+  ou un manifeste sans heure à venir la retire, une autre erreur reprend l'entrée de l'index en ligne (règle des stations).
 
 Essai à blanc : `python publier_modeles.py SITE --modele ifs --sans-envoi` range les Workers dans `cloudflare-envoi/` et
 écrit le nombre de fichiers de chacun face à la garde. Essais : `test_publier_modeles.py`.

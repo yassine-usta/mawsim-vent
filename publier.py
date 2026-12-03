@@ -58,6 +58,7 @@ import shutil
 import subprocess
 import sys
 import time
+import urllib.error
 import urllib.request
 
 # Champs que la racine de l'index doit avoir (format 1 : ceux que lit l'app).
@@ -413,37 +414,52 @@ MODELES_MANIFESTE = "manifeste.json"
 
 
 def model_has_future(manifest, now):
-    """Vrai si une famille du manifeste d'un modèle a encore une heure à venir."""
-    for entry in ((manifest or {}).get("layers") or {}).values():
-        try:
-            if not expired(entry, now):
-                return True
-        except AttributeError:
-            continue
-    return False
+    """Vrai si une famille du manifeste d'un modèle a encore une heure à venir. Un manifeste mal formé (pas un objet, couches
+    qui n'en sont pas) n'en a pas : il ne fait jamais tomber le passage du vent."""
+    layers = manifest.get("layers") if isinstance(manifest, dict) else None
+    if not isinstance(layers, dict):
+        return False
+    return any(isinstance(entry, dict) and not expired(entry, now) for entry in layers.values())
 
 
-def add_models(index, suffix, read=read_json, now=None, check=True):
+def not_found(error):
+    """Vrai pour un 404 (le Worker n'existe pas, ou ne sert pas ce fichier)."""
+    return isinstance(error, urllib.error.HTTPError) and error.code == 404
+
+
+def add_models(index, live, suffix, read=read_json, now=None, check=True):
     """Les entrées fixes des modèles fins (index["models"], écrites par prepare.py --entrees-modeles) : chacune reçoit
     l'adresse de son Worker d'index ("base", où l'app lit "latest" : manifeste.json), que publier_modeles.py tient à jour
-    à chaque passage du modèle (modeles.yml). Une entrée dont le manifeste ne répond pas (modèle jamais publié, Worker
-    injoignable) ou n'a plus d'heure à venir est retirée de l'index publié, et le journal le dit. [check] faux (essai sans
-    envoi) : l'adresse est écrite sans lire le manifeste."""
+    à chaque passage du modèle (modeles.yml). Même règle que les stations et le satellite (add_stations) : le manifeste
+    répond avec une heure à venir, l'entrée est écrite ; il répond 404 (modèle jamais publié) ou sans heure à venir (ou mal
+    formé), elle est retirée de l'index publié ; il ne répond pas pour une autre raison (réseau, 5xx, réponse illisible),
+    l'entrée de l'index en ligne est reprise si elle existe. Le journal dit chaque cas. [check] faux (essai sans envoi) :
+    l'adresse est écrite sans lire le manifeste."""
     now = now or dt.datetime.now(dt.timezone.utc)
     models = index.get("models")
     if not isinstance(models, dict):
         return
+    online = (live or {}).get("models") if isinstance(live, dict) else None
+    online = online if isinstance(online, dict) else {}
     for key in list(models):
         base = base_url(f"{PREFIXE}{key}-index", suffix)
         if check:
             try:
                 manifest = read(base + models[key].get("latest", MODELES_MANIFESTE))
             except Exception as error:
-                print(f"Modèle {key} : manifeste illisible ({type(error).__name__}), entrée retirée de l'index", flush=True)
-                del models[key]
+                kept = online.get(key)
+                if not not_found(error) and isinstance(kept, dict) and kept.get("base"):
+                    print(f"Modèle {key} : manifeste illisible ({type(error).__name__}), entrée de l'index en ligne reprise",
+                          flush=True)
+                    models[key] = kept
+                else:
+                    print(f"Modèle {key} : manifeste absent ou illisible ({type(error).__name__}), entrée retirée de l'index",
+                          flush=True)
+                    del models[key]
                 continue
             if not model_has_future(manifest, now):
-                print(f"Modèle {key} : plus aucune heure à venir dans son manifeste, entrée retirée de l'index", flush=True)
+                print(f"Modèle {key} : plus aucune heure à venir dans son manifeste (ou manifeste mal formé), entrée retirée "
+                      "de l'index", flush=True)
                 del models[key]
                 continue
         models[key] = {**models[key], "base": base}
@@ -590,7 +606,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
         add_satellite(index, live, suffix, read)
-    add_models(index, suffix, read, now, check=not options.sans_envoi)
+    add_models(index, live, suffix, read, now, check=not options.sans_envoi)
     print_report(families, carried)
 
     if options.sans_envoi:

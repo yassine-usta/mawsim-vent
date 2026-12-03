@@ -3,3 +3,5 @@ numpy>=2.0
 pillow>=11.0
 # Calcul des poids du regrillage de la grille native d'ICON (regrille.py), une fois puis gardés en cache.
 scipy>=1.13
+# Empreintes des fichiers de l'envoi direct à Cloudflare (satellite_envoi.py), pour les modèles fins (publier_modeles.py).
+blake3>=1.0.8

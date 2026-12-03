@@ -19,26 +19,33 @@ Workers ; dans chacun, ses tuiles sont rangées sous `<empreinte>/`, et la `base
 cette empreinte ("https://mawsim-ifs-vent-fin1.<sous-domaine>/<empreinte>/"). L'app colle la `base` devant le `path`
 rempli. L'altitude a de même son empreinte, dans le Worker d'index.
 
-L'empreinte précédente n'est pas gardée (décision du 3 décembre 2026 : elle doublait les fichiers de chaque Worker). Ordre
-d'envoi : une famille (tous ses Workers), puis le manifeste renvoyé aussitôt, qui la décrit avec ses nouvelles adresses ;
-puis la famille suivante. Entre les deux (une vingtaine de secondes, plus la minute de cache du manifeste), les tuiles de
-l'ancienne empreinte de cette famille répondent 404 : l'app relit le manifeste et garde ses tuiles sur le téléphone. Les
-familles pas encore envoyées gardent dans le manifeste leur entrée en ligne, que leurs Workers servent encore.
+L'empreinte précédente n'est pas gardée (décision du 3 décembre 2026 : elle doublait les fichiers de chaque Worker).
 
-Envoi par wrangler (publier.wrangler_deploy), comme le vent, et pas par l'envoi direct du satellite
-(satellite_envoi.py) : chaque passage d'un modèle remplace toutes ses tuiles (un nouveau calcul n'a aucune tuile en commun
-avec le précédent), si bien que l'avantage de l'envoi direct, n'envoyer que les fichiers neufs, ne joue pas ; et les
-tuiles sont de toute façon sur le disque. wrangler fait déjà la même chose (session d'envoi, seules les empreintes que
-Cloudflare n'a pas partent : le Worker d'index renvoyé après chaque famille n'envoie que son manifeste) et il est éprouvé
-sur ce compte par vent.yml depuis novembre.
+Envoi direct par l'API de Cloudflare (satellite_envoi.py, le module du satellite), en deux temps séparés : les octets d'abord
+(session d'envoi et paquets : rien n'est encore en ligne, le jeton de fin vaut une heure), la mise en ligne ensuite (un PUT
+sans fichier, de quelques secondes, qui crée la version du Worker). Pour chaque famille, dans l'ordre (le soleil d'abord, le
+vent en dernier) :
+  1. les octets de tous ses Workers (`-fin1` et `-fin2` compris), puis ceux du Worker d'index avec le manifeste qui la décrit
+     déjà à ses nouvelles adresses : c'est le long du passage, et rien ne change en ligne pendant ce temps ;
+  2. les mises en ligne de ses Workers, à la suite, puis celle du Worker d'index.
+Seul le temps 2 ouvre une fenêtre de 404 sur les tuiles de l'ancienne empreinte de cette famille : quelques secondes (un PUT
+par Worker), plus la minute de cache du manifeste ; sur un 404, l'app relit le manifeste sans son cache HTTP et garde ses
+tuiles sur le téléphone. Les familles pas encore envoyées gardent dans le manifeste leur entrée en ligne, que leurs Workers
+servent encore. wrangler, qui envoie et met en ligne d'un seul coup, Worker par Worker, ouvrirait une fenêtre de la durée de
+tout l'envoi d'une famille (une minute ou plus pour les niveaux fins d'ECMWF et de GFS) ; il reste pour vent.yml.
 
 Échecs :
   - une famille dont un Worker dépasse la garde ou un fichier les 25 Mio n'est pas envoyée, elle seule ; le manifeste garde
     son entrée en ligne (ou ne l'a pas), le reste part, le passage finit en échec (sortie 1) ;
-  - une famille dont l'envoi échoue avant qu'aucun de ses Workers ne serve la nouvelle empreinte garde son entrée en ligne ;
-    si une partie de ses Workers la sert déjà, l'entrée est retirée du manifeste (ses niveaux mêleraient deux calculs) ;
-  - un manifeste qui ne part pas (deux envois de deux essais) arrête le passage : les familles suivantes ne partent pas ;
+  - une famille dont les octets ne partent pas n'a rien changé en ligne : elle garde son entrée en ligne ;
+  - une famille dont une mise en ligne échoue après une autre réussie sort du manifeste (ses niveaux mêleraient deux calculs),
+    renvoyé aussitôt ; si aucune n'avait réussi, elle garde son entrée en ligne ;
+  - un manifeste qui ne part pas arrête le passage : les familles suivantes ne partent pas ;
+  - le manifeste en ligne illisible pour une autre raison qu'un 404 (deux lectures) arrête le passage avant tout envoi : sans
+    lui, les familles pas encore envoyées disparaîtraient du manifeste ;
   - un refus du jeton arrête tout.
+
+Variables d'environnement : CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID (l'API), CLOUDFLARE_SOUS_DOMAINE (les adresses).
 """
 import argparse
 import copy
@@ -47,9 +54,11 @@ import json
 import os
 import sys
 import time
+import urllib.error
 
 import modeles
 import publier
+import satellite_envoi
 import source_modeles
 
 MANIFESTE = modeles.MANIFEST
@@ -234,13 +243,73 @@ def write_index_worker(site, envoi, key, manifest, height_files, height_tiles):
     return target
 
 
-def fetch_live(key, suffix, read=publier.read_json):
-    """Le manifeste en ligne du modèle, ou None (premier passage, ou injoignable)."""
-    try:
-        return read(publier.base_url(index_worker(key), suffix) + MANIFESTE)
-    except Exception as error:
-        print(f"Manifeste en ligne de {key} illisible ({type(error).__name__}) : aucune famille en ligne à garder.", flush=True)
-        return None
+class ManifesteIllisible(Exception):
+    """Le manifeste en ligne ne répond pas, pour une autre raison qu'un 404 : rien n'est envoyé."""
+
+
+def absent(error):
+    """Vrai pour un 404 : le Worker n'existe pas encore, ou ne sert pas ce fichier."""
+    return isinstance(error, urllib.error.HTTPError) and error.code == 404
+
+
+def fetch_live(key, suffix, read=publier.read_json, tries=2, pause=time.sleep):
+    """Le manifeste en ligne du modèle, ou None sur un 404 (premier passage). Une autre erreur (réseau, 5xx, réponse
+    illisible) est relue une fois, puis lève ManifesteIllisible."""
+    url = publier.base_url(index_worker(key), suffix) + MANIFESTE
+    for attempt in range(1, tries + 1):
+        try:
+            live = read(url)
+        except Exception as error:
+            if absent(error):
+                print(f"Pas de manifeste en ligne pour {key} (404) : premier passage.", flush=True)
+                return None
+            print(f"Manifeste en ligne de {key} illisible ({type(error).__name__}, lecture {attempt} sur {tries})", flush=True)
+            if attempt < tries:
+                pause(5)
+            continue
+        if isinstance(live, dict):
+            return live
+        print(f"Manifeste en ligne de {key} : pas un objet (lecture {attempt} sur {tries})", flush=True)
+    raise ManifesteIllisible(f"manifeste en ligne de {key} illisible après {tries} lectures")
+
+
+class Cloud:
+    """L'envoi en deux temps d'un Worker de fichiers statiques, par satellite_envoi : [upload] envoie les octets d'un dossier
+    d'envoi (public/, sans _headers, qui va dans la configuration) et rend le jeton de fin ; [activate] met en ligne."""
+
+    def __init__(self, api):
+        self.api = api
+
+    @staticmethod
+    def listing(folder):
+        public = os.path.join(folder, "public")
+        found = {}
+        for relative in publier.family_files(public, "."):
+            relative = relative[2:] if relative.startswith("./") else relative
+            if relative != "_headers":
+                found["/" + relative] = os.path.join(public, *relative.split("/"))
+        return found
+
+    def upload(self, folder, name):
+        paths = self.listing(folder)
+        manifest = {}
+        for path, source in paths.items():
+            with open(source, "rb") as data:
+                content = data.read()
+            manifest[path] = (satellite_envoi.empreinte(content, path), len(content))
+
+        def content(path):
+            with open(paths[path], "rb") as data:
+                return data.read()
+        result = satellite_envoi.envoyer_fichiers(self.api, name, manifest, content)
+        print(f"  {name} : {len(manifest)} fichiers décrits, {result['envoyes']} envoyés ({result['octets'] / 1048576:.0f} Mio)",
+              flush=True)
+        return result["jwt"]
+
+    def activate(self, folder, name, token, nouveau):
+        with open(os.path.join(folder, "public", "_headers"), encoding="utf-8") as source:
+            headers = source.read()
+        satellite_envoi.mettre_en_ligne(self.api, name, token, headers, publier.DATE_COMPATIBILITE, nouveau)
 
 
 def send_order(families):
@@ -277,9 +346,10 @@ def served(worker, read):
     return publier.served_fingerprint(worker["base"], read) == worker["deployed"]
 
 
-def publish(site, key, options=None, deploy=publier.wrangler_deploy, live=None, read=publier.read_json, now=None):
+def publish(site, key, options=None, cloud=None, live=None, read=publier.read_json, now=None):
     """Range le modèle par Worker dans options.dossier, puis l'envoie (sauf avec options.sans_envoi). Rend 0 si tout est en
-    ligne, 1 sinon. [deploy], [live], [read] et [now] servent aux essais, sans réseau."""
+    ligne, 1 sinon. [cloud] (Cloud, ou un faux), [live] (False : lire le manifeste en ligne ; None : aucun), [read] et [now]
+    servent aux essais, sans réseau."""
     options = options or argparse.Namespace(dossier="cloudflare-envoi", sans_envoi=True)
     now = now or dt.datetime.now(dt.timezone.utc)
     suffix = os.environ.get("CLOUDFLARE_SOUS_DOMAINE", "").strip().strip("/")
@@ -318,59 +388,95 @@ def publish(site, key, options=None, deploy=publier.wrangler_deploy, live=None, 
         print(f"Dossier d'envoi prêt, rien n'est envoyé : {envoi}")
         return 1 if refused else 0
 
-    if live is None:
-        live = fetch_live(key, suffix, read)
+    if cloud is None:
+        token, account = os.environ.get("CLOUDFLARE_API_TOKEN"), os.environ.get("CLOUDFLARE_ACCOUNT_ID")
+        if not token or not account:
+            print("CLOUDFLARE_API_TOKEN ou CLOUDFLARE_ACCOUNT_ID absent : rien n'est envoyé.")
+            return 1
+        cloud = Cloud(satellite_envoi.Api(token, account))
+    if live is False:
+        try:
+            live = fetch_live(key, suffix, read)
+        except ManifesteIllisible as error:
+            print(f"{error} : rien n'est envoyé (les familles en ligne seraient perdues du manifeste).")
+            return 1
     current = starting_manifest(new, live, now)
     for layer in refused:
         if layer in current["layers"]:
             print(f"{key} {layer} : refusée, le manifeste garde l'entrée en ligne", flush=True)
-    sent_manifest, failures, started = None, list(refused), time.time()
+    index_name = index_worker(key)
+    state = {"sent": None, "nouveau": live is None}
+    failures, started = list(refused), time.time()
 
-    def send_manifest():
-        nonlocal sent_manifest
-        text = json.dumps(current, sort_keys=True)
-        if text == sent_manifest:
-            return True
-        print(f"{index_worker(key)} : envoi du manifeste ({len(current['layers'])} familles)", flush=True)
-        if publier.deploy_index(deploy, write_index_worker(site, envoi, key, current, height_files, height_tiles)):
-            sent_manifest = text
-            return True
-        return False
+    def stage_manifest(manifest):
+        """Les octets du Worker d'index pour ce manifeste : (dossier, jeton)."""
+        folder = write_index_worker(site, envoi, key, manifest, height_files, height_tiles)
+        return folder, cloud.upload(folder, index_name)
+
+    def activate_manifest(manifest, staged):
+        cloud.activate(staged[0], index_name, staged[1], state["nouveau"])
+        state["nouveau"], state["sent"] = False, json.dumps(manifest, sort_keys=True)
+        print(f"{index_name} : manifeste en ligne ({len(manifest['layers'])} familles)", flush=True)
+
+    def send_manifest(manifest):
+        if json.dumps(manifest, sort_keys=True) == state["sent"]:
+            return
+        activate_manifest(manifest, stage_manifest(manifest))
 
     try:
         for family in send_order(families):
             pending = [worker for worker in family["workers"] if not served(worker, read)]
             if not pending:
                 print(f"{family['label']} : inchangée (d'après l'empreinte de ses Workers), pas renvoyée", flush=True)
-            for worker in pending:
-                print(f"{worker['worker']} : envoi de {worker['files']} fichiers ({worker['bytes'] / 1048576:.0f} Mio)", flush=True)
-                if not deploy(worker["folder"]) and not served(worker, read):
-                    break
-            else:
                 current["layers"][family["layer"]] = family["entry"]
-                if not send_manifest():
-                    print(f"Le manifeste de {key} n'a pas pu être envoyé : arrêt, les familles suivantes ne partent pas. "
-                          f"Les tuiles de {family['label']} déjà envoyées répondent 404 jusqu'au passage suivant.")
-                    return 1
                 continue
-            layer_name = family["layer"]
-            failures.append(layer_name)
-            if any(served(worker, read) for worker in family["workers"]):
-                print(f"{family['label']} : échec après la mise en ligne d'une partie de ses Workers, retirée du manifeste "
-                      "(ses niveaux mêleraient deux calculs)", flush=True)
-                current["layers"].pop(layer_name, None)
-            elif layer_name in current["layers"]:
-                print(f"{family['label']} : échec, le manifeste garde l'entrée en ligne", flush=True)
-            else:
-                print(f"{family['label']} : échec, sans entrée en ligne", flush=True)
+            # Temps 1 : les octets de ses Workers, puis le manifeste qui la décrit. Rien ne change en ligne.
+            tokens = {}
+            try:
+                for worker in pending:
+                    print(f"{worker['worker']} : octets de {worker['files']} fichiers ({worker['bytes'] / 1048576:.0f} Mio)", flush=True)
+                    tokens[worker["worker"]] = cloud.upload(worker["folder"], worker["worker"])
+            except satellite_envoi.RefusJeton:
+                raise
+            except satellite_envoi.ErreurCloudflare as error:
+                failures.append(family["layer"])
+                print(f"{family['label']} : octets non envoyés ({error}), rien n'a changé en ligne ; "
+                      + ("le manifeste garde l'entrée en ligne" if family["layer"] in current["layers"] else "sans entrée en ligne"),
+                      flush=True)
+                continue
+            following = {**current, "layers": {**current["layers"], family["layer"]: family["entry"]}}
+            staged = stage_manifest(following)
+            # Temps 2 : les mises en ligne à la suite, puis le manifeste : la fenêtre de 404 de cette famille.
+            switched, window = 0, time.time()
+            try:
+                for worker in pending:
+                    cloud.activate(worker["folder"], worker["worker"], tokens[worker["worker"]],
+                                   publier.served_fingerprint(worker["base"], read) is None)
+                    switched += 1
+            except satellite_envoi.RefusJeton:
+                raise
+            except satellite_envoi.ErreurCloudflare as error:
+                failures.append(family["layer"])
+                if switched or len(pending) < len(family["workers"]):
+                    print(f"{family['label']} : mise en ligne interrompue ({error}) après {switched} Worker(s) : retirée du "
+                          "manifeste (ses niveaux mêleraient deux calculs)", flush=True)
+                    current["layers"].pop(family["layer"], None)
+                    send_manifest(current)
+                else:
+                    print(f"{family['label']} : mise en ligne refusée ({error}), rien n'a changé en ligne", flush=True)
+                continue
+            activate_manifest(following, staged)
+            current = following
+            print(f"{family['label']} : en ligne, manifeste compris, en {time.time() - window:.1f} s", flush=True)
         if not current["layers"]:
             print(f"Aucune famille de {key} n'est en ligne : le manifeste n'est pas envoyé.")
             return 1
-        if not send_manifest():
-            print(f"Le manifeste de {key} n'a pas pu être envoyé.")
-            return 1
-    except publier.RefusAuthentification as error:
+        send_manifest(current)
+    except satellite_envoi.RefusJeton as error:
         print(f"Cloudflare refuse le jeton ({error}) : plus aucun envoi ; vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
+        return 1
+    except satellite_envoi.ErreurCloudflare as error:
+        print(f"Le manifeste de {key} n'a pas pu être envoyé ({error}) : arrêt, les familles suivantes ne partent pas.")
         return 1
     print(f"Envoi de {key} terminé en {time.time() - started:.0f} s.")
     if failures:
@@ -397,7 +503,7 @@ def main(argv=None):
     print(f"Modèle {args.modele} vérifié : {args.site}")
     if args.verifier:
         return 0
-    return publish(args.site, args.modele, args)
+    return publish(args.site, args.modele, args, live=False)
 
 
 if __name__ == "__main__":

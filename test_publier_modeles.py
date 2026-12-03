@@ -6,12 +6,14 @@ import datetime as dt
 import json
 import os
 import re
+import urllib.error
 
 import pytest
 
 import modeles
 import publier
 import publier_modeles as pm
+import satellite_envoi
 
 ROOT = os.path.dirname(os.path.abspath(__file__))
 SUFFIX = "essai.workers.dev"
@@ -75,38 +77,58 @@ def options(tmp_path, sans_envoi=False):
     return argparse.Namespace(dossier=str(tmp_path / "envoi"), sans_envoi=sans_envoi)
 
 
+def not_found(url):
+    return urllib.error.HTTPError(url, 404, "Not Found", {}, None)
+
+
 class FakeCloudflare:
-    """wrangler et les Workers en ligne : chaque envoi réussi fait servir au Worker son empreinte.json et, pour le Worker
-    d'index, son manifeste ; [read] les lit comme le réseau (KeyError : 404)."""
+    """L'envoi en deux temps et les Workers en ligne. upload() garde ce que le dossier contient (empreinte.json, manifeste) ;
+    activate() le fait servir. [ops] : chaque opération, dans l'ordre ("upload" ou "activate", Worker). [read] lit ce que
+    servent les Workers, et lève un 404 pour le reste."""
 
-    def __init__(self, failing=(), refused=(), served=None):
-        self.sent, self.failing, self.refused = [], set(failing), set(refused)
+    def __init__(self, failing_upload=(), failing_activate=(), refused=(), served=None):
+        self.ops, self.failing_upload, self.failing_activate = [], set(failing_upload), set(failing_activate)
+        self.refused = set(refused)
         self.served = {} if served is None else served
-        self.manifests = []  # chaque manifeste envoyé, dans l'ordre
+        self.manifests, self.new_flags, self._staged = [], {}, {}
 
-    def __call__(self, folder):
-        name = os.path.basename(folder)
-        self.sent.append(name)
+    def upload(self, folder, name):
+        self.ops.append(("upload", name))
         if name in self.refused:
-            raise publier.RefusAuthentification(name)
-        if name in self.failing:
-            return False
-        public = os.path.join(folder, "public")
+            raise satellite_envoi.RefusJeton(name)
+        if name in self.failing_upload:
+            raise satellite_envoi.ErreurCloudflare(f"{name} : 500")
+        staged = {}
         for file in (publier.EMPREINTE, pm.MANIFESTE):
-            path = os.path.join(public, file)
+            path = os.path.join(folder, "public", file)
             if os.path.isfile(path):
                 with open(path, encoding="utf-8") as source:
-                    self.served[publier.base_url(name, SUFFIX) + file] = json.load(source)
-                if file == pm.MANIFESTE:
-                    self.manifests.append(self.served[publier.base_url(name, SUFFIX) + file])
-        return True
+                    staged[file] = json.load(source)
+        token = f"jeton-{len(self.ops)}"
+        self._staged[token] = staged
+        return token
+
+    def activate(self, folder, name, token, nouveau):
+        self.ops.append(("activate", name))
+        if name in self.failing_activate:
+            raise satellite_envoi.ErreurCloudflare(f"{name} : 500")
+        self.new_flags.setdefault(name, nouveau)
+        for file, value in self._staged.pop(token).items():
+            self.served[publier.base_url(name, SUFFIX) + file] = value
+            if file == pm.MANIFESTE:
+                self.manifests.append(value)
 
     def read(self, url):
+        if url not in self.served:
+            raise not_found(url)
         return self.served[url]
+
+    def sent(self, kind="activate"):
+        return [name for op, name in self.ops if op == kind]
 
 
 def publish(site, tmp_path, cloud, live=None, key="ifs"):
-    return pm.publish(site, key, options(tmp_path), deploy=cloud, live=live, read=cloud.read, now=NOW)
+    return pm.publish(site, key, options(tmp_path), cloud=cloud, live=live, read=cloud.read, now=NOW)
 
 
 def files_in(folder):
@@ -208,7 +230,7 @@ def test_a_worker_over_the_guard_holds_back_its_family_only(tmp_path, suffix, mo
     cloud = FakeCloudflare()
     assert publish(site, tmp_path, cloud) == 1
     assert "Famille ifs wind NON ENVOYÉE" in capsys.readouterr().out
-    assert not any(name.startswith("mawsim-ifs-vent") for name in cloud.sent)
+    assert not any(name.startswith("mawsim-ifs-vent") for _, name in cloud.ops)
     assert set(cloud.manifests[-1]["layers"]) == {"air", "sun"}
 
 
@@ -216,7 +238,7 @@ def test_a_guard_refusing_every_family_sends_no_manifest(tmp_path, suffix, monke
     monkeypatch.setattr(publier, "MARGE_FICHIERS", 7)
     cloud = FakeCloudflare()
     assert publish(make_site(tmp_path / "site"), tmp_path, cloud) == 1
-    assert cloud.sent == []
+    assert cloud.ops == []
 
 
 def test_the_guard_counts_each_worker_alone(tmp_path):
@@ -228,22 +250,62 @@ def test_the_guard_counts_each_worker_alone(tmp_path):
 # --- Envoi --------------------------------------------------------------------------------------------------------------
 
 
-def test_each_family_is_followed_by_the_manifest_wind_last(tmp_path, suffix):
+def family_of(name):
+    return name.split("-")[2]
+
+
+def test_bytes_first_then_the_activations_back_to_back_then_the_manifest(tmp_path, suffix):
     site = make_site(tmp_path / "site")
     cloud = FakeCloudflare()
     assert publish(site, tmp_path, cloud) == 0
-    families = [name for name in cloud.sent if name != "mawsim-ifs-index"]
-    order = []
-    for name in cloud.sent:
-        if name == "mawsim-ifs-index":
-            order.append("manifeste")
-        elif not order or order[-1] != name.split("-")[2]:
-            order.append(name.split("-")[2])
-    assert order == ["soleil", "manifeste", "air", "manifeste", "vent", "manifeste"]
-    assert sorted(families) == sorted(set(families))  # chaque Worker une fois
-    # Le premier manifeste ne décrit que la famille envoyée (aucune n'était en ligne) ; le dernier, toutes.
+    # Par famille : les octets de ses Workers, puis ceux du manifeste, puis les mises en ligne, puis le manifeste.
+    steps, current = [], None
+    for op, name in cloud.ops:
+        label = "manifeste" if name == "mawsim-ifs-index" else family_of(name)
+        if (op, label) != current:
+            steps.append(f"{op} {label}")
+            current = (op, label)
+    assert steps == ["upload soleil", "upload manifeste", "activate soleil", "activate manifeste",
+                     "upload air", "upload manifeste", "activate air", "activate manifeste",
+                     "upload vent", "upload manifeste", "activate vent", "activate manifeste"]
+    # La fenêtre de 404 d'une famille ne contient aucun envoi d'octets : seulement des mises en ligne.
+    for family in ("soleil", "air", "vent"):
+        first = next(i for i, (op, name) in enumerate(cloud.ops) if op == "activate" and family_of(name) == family)
+        manifest = next(i for i in range(first, len(cloud.ops)) if cloud.ops[i] == ("activate", "mawsim-ifs-index"))
+        assert all(op == "activate" for op, _ in cloud.ops[first:manifest + 1])
+    assert cloud.sent().count("mawsim-ifs-vent-fin1") == 1
     assert list(cloud.manifests[0]["layers"]) == ["sun"]
     assert set(cloud.manifests[-1]["layers"]) == {"wind", "air", "sun"}
+    # Premier passage : chaque Worker est nouveau (adresse workers.dev à activer), le Worker d'index une fois seulement.
+    assert all(cloud.new_flags.values())
+
+
+def test_the_real_module_sends_every_file_but_headers_and_puts_the_headers_in_the_config(tmp_path, suffix):
+    """Cloud avec le vrai satellite_envoi et un faux serveur : la session décrit public/ sans _headers, le PUT porte _headers."""
+    site = make_site(tmp_path / "site")
+    pm.publish(site, "ifs", options(tmp_path, sans_envoi=True), now=NOW)
+    folder = os.path.join(str(tmp_path / "envoi"), "mawsim-ifs-vent-fin1")
+    calls = []
+
+    def ouvrir(methode, url, entetes, corps):
+        calls.append((methode, url, corps))
+        if url.endswith("/assets-upload-session"):
+            manifest = json.loads(corps)["manifest"]
+            calls.append(("manifeste", sorted(manifest), None))
+            return 200, json.dumps({"success": True, "result": {"jwt": "a.e30.b", "buckets": [[v["hash"] for v in manifest.values()]]}}).encode(), {}
+        if "/workers/assets/upload" in url:
+            return 201, json.dumps({"success": True, "result": {"jwt": "fin.e30.c"}}).encode(), {}
+        return 200, b'{"success": true, "result": {}}', {}
+    cloud = pm.Cloud(satellite_envoi.Api("jeton", "compte", ouvrir, pause=lambda s: None))
+    token = cloud.upload(folder, "mawsim-ifs-vent-fin1")
+    assert token == "fin.e30.c"
+    listed = next(c[1] for c in calls if c[0] == "manifeste")
+    assert "/_headers" not in listed and "/" + publier.EMPREINTE in listed
+    assert len(listed) == 12 + 1 and all(p.startswith("/") for p in listed)
+    assert not any(c[0] == "PUT" for c in calls)  # rien n'est en ligne après les octets
+    cloud.activate(folder, "mawsim-ifs-vent-fin1", token, nouveau=False)
+    put = next(c for c in calls if c[0] == "PUT")
+    assert "fin.e30.c" in put[2].decode() and "max-age=600" in put[2].decode()
 
 
 def test_families_not_yet_sent_keep_their_online_entry(tmp_path, suffix):
@@ -251,13 +313,13 @@ def test_families_not_yet_sent_keep_their_online_entry(tmp_path, suffix):
     first = FakeCloudflare()
     assert publish(old, tmp_path / "a", first) == 0
     live = first.manifests[-1]
-    new = make_site(tmp_path / "new", run="2026-12-03T00:00Z")
     second = FakeCloudflare(served=first.served)
-    assert publish(new, tmp_path / "b", second, live=live) == 0
+    assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=live) == 0
     after_sun = second.manifests[0]["layers"]
     assert after_sun["sun"]["run"] == "2026-12-03T00:00Z"
     assert after_sun["air"] == live["layers"]["air"] and after_sun["wind"] == live["layers"]["wind"]
     assert second.manifests[-1]["layers"]["wind"]["fingerprint"] != live["layers"]["wind"]["fingerprint"]
+    assert not any(second.new_flags.values())  # Workers déjà servis : pas d'adresse à activer
 
 
 def test_an_online_entry_without_future_hours_is_not_kept(tmp_path, suffix, capsys):
@@ -276,52 +338,93 @@ def test_an_unchanged_model_sends_only_its_manifest(tmp_path, suffix):
     publish(site, tmp_path / "a", first)
     again = FakeCloudflare(served=first.served)
     assert publish(site, tmp_path / "b", again, live=first.manifests[-1]) == 0
-    assert again.sent == ["mawsim-ifs-index"]
+    assert again.ops == [("upload", "mawsim-ifs-index"), ("activate", "mawsim-ifs-index")]
     assert again.manifests[-1] == first.manifests[-1]
 
 
-def test_a_failed_family_keeps_its_online_entry_and_the_others_go(tmp_path, suffix):
+def test_bytes_that_fail_change_nothing_online(tmp_path, suffix):
     old = make_site(tmp_path / "old", run="2026-12-02T18:00Z", stamp=b"ancien")
     first = FakeCloudflare()
     publish(old, tmp_path / "a", first)
     live = first.manifests[-1]
-    second = FakeCloudflare(failing={"mawsim-ifs-air"}, served=first.served)
+    second = FakeCloudflare(failing_upload={"mawsim-ifs-air-fin2"}, served=first.served)
     assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=live) == 1
+    assert not any(family_of(name) == "air" for name in second.sent())  # aucun Worker de l'air mis en ligne
     final = second.manifests[-1]["layers"]
     assert final["air"] == live["layers"]["air"]
     assert final["wind"]["run"] == "2026-12-03T00:00Z" and final["sun"]["run"] == "2026-12-03T00:00Z"
-    assert "mawsim-ifs-vent" in second.sent
 
 
-def test_a_family_half_sent_leaves_the_manifest(tmp_path, suffix, capsys):
-    """Le Worker principal du vent est parti, sa part fin2 échoue : ses niveaux mêleraient deux calculs, il sort."""
+def test_an_activation_that_fails_after_another_takes_the_family_out(tmp_path, suffix, capsys):
+    """Le Worker principal du vent est en ligne, sa part fin2 échoue : ses niveaux mêleraient deux calculs, il sort."""
     old = make_site(tmp_path / "old", run="2026-12-02T18:00Z", stamp=b"ancien")
     first = FakeCloudflare()
     publish(old, tmp_path / "a", first)
-    second = FakeCloudflare(failing={"mawsim-ifs-vent-fin2"}, served=first.served)
+    second = FakeCloudflare(failing_activate={"mawsim-ifs-vent-fin2"}, served=first.served)
     assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=first.manifests[-1]) == 1
     assert "wind" not in second.manifests[-1]["layers"]
     assert "retirée du manifeste" in capsys.readouterr().out
 
 
-def test_a_manifest_that_cannot_be_sent_stops_the_passage(tmp_path, suffix):
-    cloud = FakeCloudflare(failing={"mawsim-ifs-index"})
+def test_a_first_activation_that_fails_keeps_the_online_entry(tmp_path, suffix):
+    old = make_site(tmp_path / "old", run="2026-12-02T18:00Z", stamp=b"ancien")
+    first = FakeCloudflare()
+    publish(old, tmp_path / "a", first)
+    live = first.manifests[-1]
+    second = FakeCloudflare(failing_activate={"mawsim-ifs-soleil"}, served=first.served)
+    assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=live) == 1
+    assert second.manifests[-1]["layers"]["sun"] == live["layers"]["sun"]
+
+
+def test_a_manifest_whose_bytes_fail_stops_before_anything_changes(tmp_path, suffix):
+    cloud = FakeCloudflare(failing_upload={"mawsim-ifs-index"})
     assert publish(make_site(tmp_path / "site"), tmp_path, cloud) == 1
-    # Le soleil, puis deux envois du manifeste : rien d'autre.
-    assert cloud.sent == ["mawsim-ifs-soleil", "mawsim-ifs-soleil-fin1", "mawsim-ifs-soleil-fin2", "mawsim-ifs-index", "mawsim-ifs-index"]
+    assert cloud.sent() == []  # les octets du soleil sont partis, rien n'est en ligne
+    assert cloud.sent("upload")[-1] == "mawsim-ifs-index"
+
+
+def test_a_manifest_that_cannot_go_online_stops_the_passage(tmp_path, suffix):
+    cloud = FakeCloudflare(failing_activate={"mawsim-ifs-index"})
+    assert publish(make_site(tmp_path / "site"), tmp_path, cloud) == 1
+    assert {family_of(name) for name in cloud.sent() if name != "mawsim-ifs-index"} == {"soleil"}
 
 
 def test_a_refused_token_stops_everything(tmp_path, suffix):
     cloud = FakeCloudflare(refused={"mawsim-ifs-soleil"})
     assert publish(make_site(tmp_path / "site"), tmp_path, cloud) == 1
-    assert cloud.sent == ["mawsim-ifs-soleil"]
+    assert cloud.ops == [("upload", "mawsim-ifs-soleil")]
 
 
-def test_without_subdomain_nothing_is_sent(tmp_path, monkeypatch):
+def test_without_subdomain_or_credentials_nothing_is_sent(tmp_path, monkeypatch):
     monkeypatch.delenv("CLOUDFLARE_SOUS_DOMAINE", raising=False)
     cloud = FakeCloudflare()
     assert publish(make_site(tmp_path / "site"), tmp_path, cloud) == 1
-    assert cloud.sent == []
+    assert cloud.ops == []
+    monkeypatch.setenv("CLOUDFLARE_SOUS_DOMAINE", SUFFIX)
+    monkeypatch.delenv("CLOUDFLARE_API_TOKEN", raising=False)
+    assert pm.publish(make_site(tmp_path / "site2"), "ifs", options(tmp_path), now=NOW) == 1
+
+
+def test_the_online_manifest_404_means_first_passage(suffix):
+    assert pm.fetch_live("ifs", SUFFIX, read=lambda url: (_ for _ in ()).throw(not_found(url))) is None
+
+
+def test_an_online_manifest_unreadable_otherwise_is_read_twice_then_stops(tmp_path, suffix):
+    reads = []
+
+    def failing(url):
+        reads.append(url)
+        raise urllib.error.HTTPError(url, 503, "Service Unavailable", {}, None)
+    with pytest.raises(pm.ManifesteIllisible):
+        pm.fetch_live("ifs", SUFFIX, read=failing, pause=lambda s: None)
+    assert len(reads) == 2
+    with pytest.raises(pm.ManifesteIllisible):
+        pm.fetch_live("ifs", SUFFIX, read=lambda url: ["pas", "un objet"], pause=lambda s: None)
+    # Dans un passage : rien n'est envoyé.
+    cloud = FakeCloudflare()
+    monkey_read = lambda url: (_ for _ in ()).throw(OSError("réseau"))  # noqa: E731
+    code = pm.publish(make_site(tmp_path / "site"), "ifs", options(tmp_path), cloud=cloud, live=False, read=monkey_read, now=NOW)
+    assert code == 1 and cloud.ops == []
 
 
 def test_worker_names_stay_valid_for_every_model():
@@ -345,23 +448,47 @@ def test_model_entries_get_their_base_when_their_manifest_answers():
     base = f"https://mawsim-ifs-index.{SUFFIX}/"
     online = {base + "manifeste.json": {"layers": {"wind": {"times": TIMES}}},
               f"https://mawsim-gfs-index.{SUFFIX}/manifeste.json": {"layers": {"wind": {"times": ["2026-12-03T05:00Z"]}}}}
+
+    def read(url):
+        if url not in online:
+            raise not_found(url)
+        return online[url]
     index = models_index()
-    publier.add_models(index, SUFFIX, read=lambda url: online[url], now=NOW)
-    assert set(index["models"]) == {"ifs"}  # gfs : plus d'heure à venir ; icon2i : manifeste absent
+    publier.add_models(index, None, SUFFIX, read=read, now=NOW)
+    assert set(index["models"]) == {"ifs"}  # gfs : plus d'heure à venir ; icon2i : 404
     assert index["models"]["ifs"]["base"] == base
     assert index["models"]["ifs"]["latest"] == "manifeste.json"
 
 
+def test_a_model_unreadable_for_another_reason_keeps_its_online_entry():
+    live = {"models": {"ifs": {**modeles.index_entry("ifs"), "base": "https://ancienne/"}}}
+
+    def read(url):
+        if "icon2i" in url:
+            raise not_found(url)
+        raise urllib.error.HTTPError(url, 502, "Bad Gateway", {}, None)
+    index = models_index()
+    publier.add_models(index, live, SUFFIX, read=read, now=NOW)
+    assert index["models"] == {"ifs": live["models"]["ifs"]}  # gfs : pas d'entrée en ligne ; icon2i : 404
+
+
+def test_a_malformed_manifest_never_breaks_the_wind_passage():
+    for manifest in (["liste"], "texte", None, {"layers": ["x"]}, {"layers": {"wind": "x"}}, {"layers": {"wind": {"times": "x"}}}):
+        index = models_index()
+        publier.add_models(index, None, SUFFIX, read=lambda url, m=manifest: m, now=NOW)
+        assert "models" not in index, manifest
+
+
 def test_model_entries_without_check_get_their_base_and_none_leaves():
     index = models_index()
-    publier.add_models(index, SUFFIX, read=None, check=False)
+    publier.add_models(index, None, SUFFIX, read=None, check=False)
     assert {key: entry["base"] for key, entry in index["models"].items()} == {
         key: f"https://mawsim-{key}-index.{SUFFIX}/" for key in ("ifs", "gfs", "icon2i")}
 
 
 def test_no_model_answering_removes_the_field():
     index = models_index()
-    publier.add_models(index, SUFFIX, read=lambda url: (_ for _ in ()).throw(OSError("404")), now=NOW)
+    publier.add_models(index, None, SUFFIX, read=lambda url: (_ for _ in ()).throw(not_found(url)), now=NOW)
     assert "models" not in index
 
 

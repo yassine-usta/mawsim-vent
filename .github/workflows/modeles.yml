@@ -7,8 +7,10 @@
 # l'entrée fixe de chaque modèle (models.<clé>), et publier.py (vent.yml) y ajoute l'adresse de son Worker d'index.
 #
 # Lancé par le minuteur (cloudflare/minuteur, WORKFLOW_MODELES), une décision par modèle : quand le latest.json du modèle
-# dit un calcul complet plus récent que celui de son manifeste en ligne. Il donne le modèle et la clé du calcul ("ifs
-# 2026-12-03T00:00Z"), reprise dans le titre du passage pour qu'il compte ses essais. Ou à la main (Actions, Modèles).
+# dit un calcul complet plus récent que celui du dernier passage réussi de ce modèle (lu dans le titre des passages, pas dans
+# le manifeste en ligne). Il donne le modèle et la clé du calcul ("ifs 2026-12-03T00:00Z"), reprise dans le titre du passage
+# pour qu'il compte ses essais. Ou à la main (Actions, Modèles) : un passage sans calcul dans son titre ne compte pas comme
+# publié pour le minuteur.
 name: Modèles
 run-name: ${{ format('Modèles, {0}', inputs.calcul || inputs.modele) }}
 
@@ -51,14 +53,9 @@ jobs:
           python-version: "3.12"
           cache: pip
 
-      - uses: actions/setup-node@v6
-        with:
-          node-version: "22"
-
+      # Pas de wrangler : l'envoi passe par l'API de Cloudflare (satellite_envoi.py), octets puis mise en ligne.
       - name: Installer les dépendances
-        run: |
-          pip install --quiet -r requirements.txt
-          npm ci --prefix cloudflare --no-audit --no-fund
+        run: pip install --quiet -r requirements.txt
 
       # Les indices du plus proche voisin et l'altitude du modèle (poids-modeles/modeles/) : calculés une fois, en quelques
       # secondes, puis gardés. Une nouvelle clé seulement quand leur contenu change (ICON-EU : coordonnées republiées,
@@ -90,8 +87,9 @@ jobs:
           path: poids-modeles
           key: ${{ steps.poids-apres.outputs.cle }}
 
-      # Vérifie le site, range chaque famille dans ses Workers (chemins versionnés par son empreinte), puis envoie famille par
-      # famille, le manifeste renvoyé après chacune ; une famille déjà servie telle quelle n'est pas renvoyée.
+      # Vérifie le site, range chaque famille dans ses Workers (chemins versionnés par son empreinte), puis, famille par famille :
+      # les octets de tous ses Workers et du manifeste, puis leurs mises en ligne à la suite (quelques secondes de 404 sur
+      # l'ancienne empreinte). Une famille déjà servie telle quelle n'est pas renvoyée.
       - name: Publier sur Cloudflare
         run: |
           echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
