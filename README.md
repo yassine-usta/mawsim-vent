@@ -170,7 +170,7 @@ que la carte suive la source de l'accueil et zoome à la finesse du modèle (`mo
 
 | Clé      | Modèle             | Jeu d'Open-Meteo             | Zone                   | Niveaux        | Calculs, horizon |
 |----------|--------------------|------------------------------|------------------------|----------------|------------------|
-| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde (niveau 3 : 45° S à 75° N, 135° O à 180°) | 0, 1, 2, 3 | 4 par jour ; 360 h à 0 et 12 h, 144 h à 6 et 18 h |
+| `ifs`    | ECMWF IFS 9 km     | `ecmwf_ifs`                  | monde ; niveau 3 sur l'Europe, l'Afrique et le Moyen-Orient (45° S à 75° N, 30° O à 75° E) | 0, 1, 2, 3 | 4 par jour ; 360 h à 0 et 12 h, 144 h à 6 et 18 h |
 | `gfs`    | GFS 0,13°          | `ncep_gfs013`, `ncep_gfs025` | monde                  | 0, 1, 2, 4     | 4 par jour, 384 h |
 | `arpege` | ARPEGE Europe 0,1° | `meteofrance_arpege_europe`  | 20 à 72° N, 32° O à 42° E | 2, 3        | 4 par jour, 102 h |
 | `iconeu` | ICON-EU 7 km       | `dwd_icon_eu_native`         | 25 à 71,5° N, 25,125° O à 63,625° E | 2, 4, 5 | 4 principaux par jour, 120 h |
@@ -229,8 +229,9 @@ hors du dépôt).
 publie dans le même job ; jamais par `vent.yml`) :
 
 - `mawsim-<clé>-index` sert le manifeste (une minute de cache) et l'altitude du modèle ; `mawsim-<clé>-<famille>` chaque
-  famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ou découpé
-  par lignes de tuiles (`"parts"`, `fin1` et `fin2` : niveau 3 d'ECMWF). 52 Workers pour les modèles (53 avec
+  famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ; un niveau
+  peut aussi être découpé par lignes de tuiles (`"parts"`), ce qu'aucun modèle ne fait depuis que le niveau 3 d'ECMWF se
+  limite à l'Europe, l'Afrique et le Moyen-Orient (décision du 3 décembre 2026). 40 Workers pour les modèles (41 avec
   `mawsim-altitude`, celle d'ICON), chacun sous la garde de
   15 000 fichiers au pas horaire de 78 h (essai `test_every_worker_stays_under_the_guard_at_78_hours`).
 - Chemins versionnés : une empreinte par famille, sur les fichiers de tous ses Workers ; ses tuiles sont rangées sous

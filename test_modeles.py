@@ -285,15 +285,21 @@ class TestCatalogue:
         assert sorted(level for w in model.worker_plan() for level in w.levels if not w.rows) + sorted(
             {level for w in model.worker_plan() if w.rows for level in w.levels}) == sorted(model.levels)
 
-    def test_the_fine_ecmwf_level_needs_its_two_workers(self, monkeypatch):
+    def test_the_fine_ecmwf_level_covers_europe_africa_and_the_middle_east_in_one_worker(self, monkeypatch):
+        """Décision du 3 décembre : le niveau 3 d'ECMWF sur l'Europe, l'Afrique et le Moyen-Orient, bornes alignées sur
+        les tuiles de 15° (la zone écrite est exactement fine_zone) ; les niveaux 0 à 2 restent mondiaux ; un seul Worker
+        par famille tient au pas horaire de 78 h."""
         monkeypatch.setattr(source_icon, "HOURLY_HOURS", 78)
         model = modeles.MODELS["ifs"]
         first_row, last_row, first_col, last_col = model.tiles(3)
-        whole = (last_row - first_row + 1) * (last_col - first_col + 1)
-        assert planned_hours("ifs") == 107 and whole * 107 > modeles.WORKER_FILES  # 17 976 : un seul Worker ne suffit pas
-        parts = [w for w in model.worker_plan() if w.rows]
-        assert [w.rows for w in parts] == [(3, 6), (7, 10)] and (first_row, last_row) == (3, 10)
-        assert sum(model.worker_tiles(w) for w in parts) == whole
+        assert (first_row, last_row, first_col, last_col) == (3, 10, 10, 16)
+        south, north, west, east = model.fine_zone
+        assert (first_row * 15.0 - 90.0, (last_row + 1) * 15.0 - 90.0, first_col * 15.0 - 180.0, (last_col + 1) * 15.0 - 180.0) == (
+            south, north, west, east)
+        assert south <= -35.0 and north >= 71.0 and west <= -25.0 and east >= 63.0  # Afrique australe, Cap Nord, Açores, Iran
+        assert model.tiles(2) == (0, 3, 0, 7) and model.tiles(0) == (0, 0, 0, 1)  # mondiaux
+        assert model.worker_plan() == (modeles.Worker("", (0, 1, 2, 3)),)
+        assert planned_hours("ifs") == 107 and model.worker_tiles(model.worker_plan()[0]) * 107 == 10486
 
     def test_the_index_entry_is_fixed(self):
         entry = modeles.index_entry("icon2i")

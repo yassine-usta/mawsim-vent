@@ -11,12 +11,12 @@ Workers d'un modèle (offre gratuite, fichiers statiques seuls, comme publier.py
   - `mawsim-<clé>-index` : le manifeste (`manifeste.json`, une minute de cache) et l'altitude du modèle (`h/`) ;
   - `mawsim-<clé>-<famille>` pour chaque famille (vent, air, ciel, nuages, precipitations, soleil), et
     `mawsim-<clé>-<famille>-<suffixe>` pour un niveau servi à part (`"worker": "fin"`) ou découpé par lignes de tuiles
-    (`"parts"`, `fin1` et `fin2` pour le niveau 3 d'ECMWF) : le catalogue (`modeles.MODELS[...].workers`) en décide pour
+    (`"parts"`, aucun modèle aujourd'hui) : le catalogue (`modeles.MODELS[...].workers`) en décide pour
     que chaque Worker reste sous la garde de 15 000 fichiers au pas horaire de 78 h.
 
 Chemins versionnés, comme le vent d'ICON (couloir H) : une empreinte par famille, calculée sur les fichiers de tous ses
 Workers ; dans chacun, ses tuiles sont rangées sous `<empreinte>/`, et la `base` de chaque niveau ou part se termine par
-cette empreinte ("https://mawsim-ifs-vent-fin1.<sous-domaine>/<empreinte>/"). L'app colle la `base` devant le `path`
+cette empreinte ("https://mawsim-gfs-vent-fin.<sous-domaine>/<empreinte>/"). L'app colle la `base` devant le `path`
 rempli. L'altitude a de même son empreinte, dans le Worker d'index.
 
 L'empreinte précédente n'est pas gardée (décision du 3 décembre 2026 : elle doublait les fichiers de chaque Worker).
@@ -25,7 +25,7 @@ Envoi direct par l'API de Cloudflare (satellite_envoi.py, le module du satellite
 (session d'envoi et paquets : rien n'est encore en ligne, le jeton de fin vaut une heure), la mise en ligne ensuite (un PUT
 sans fichier, de quelques secondes, qui crée la version du Worker). Pour chaque famille, dans l'ordre (le soleil d'abord, le
 vent en dernier) :
-  1. les octets de tous ses Workers (`-fin1` et `-fin2` compris), puis ceux du Worker d'index avec le manifeste qui la décrit
+  1. les octets de tous ses Workers (`-fin` compris), puis ceux du Worker d'index avec le manifeste qui la décrit
      déjà à ses nouvelles adresses : c'est le long du passage, et rien ne change en ligne pendant ce temps ;
   2. les mises en ligne de ses Workers, à la suite, puis celle du Worker d'index.
 Seul le temps 2 ouvre une fenêtre de 404 sur les tuiles de l'ancienne empreinte de cette famille : quelques secondes (un PUT

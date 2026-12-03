@@ -144,10 +144,11 @@ MODELS = {
         levels=(0, 1, 2, 3), every=6, delay=7,
         variables=WIND + COMMON + ("wind_gusts_10m", "pressure_msl", "direct_radiation", "shortwave_radiation"),
         crs=("nom", "Reduced Gaussian Grid O1280"),
-        # Le niveau fin (1/12°, tuiles de 15°) sur la Terre habitée hors du Pacifique nord et des pôles : 168 tuiles par
-        # heure, lignes 3 à 10. À 78 h de pas horaire, 107 heures : 17 976 fichiers, découpés en deux Workers.
-        fine_zone=(-45.0, 75.0, -135.0, 180.0),
-        workers=(Worker("", (0, 1, 2)), Worker("fin1", (3,), (3, 6)), Worker("fin2", (3,), (7, 10))),
+        # Le niveau fin (1/12°, tuiles de 15°) sur l'Europe, l'Afrique et le Moyen-Orient seulement (décision du 3 décembre
+        # 2026 : alléger GitHub Actions ; ce niveau faisait 80 % du volume) : bornes générales alignées sur les tuiles,
+        # 45° S à 75° N, 30° O à 75° E, lignes 3 à 10, colonnes 10 à 16, 56 tuiles par heure. Les niveaux 0 à 2 restent
+        # mondiaux. Avec eux, 98 tuiles par heure, 10 486 fichiers à 107 heures : un seul Worker par famille.
+        fine_zone=(-45.0, 75.0, -30.0, 75.0),
         complete_from_previous=True,
         attribution="Open-Meteo (CC BY 4.0), modèle IFS d'ECMWF (CC BY 4.0), modifié (regrillé)"),
     "gfs": Modele(
