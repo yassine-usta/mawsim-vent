@@ -170,9 +170,9 @@ class TestSourceIcon:
         run = outils.parse_time("2026-11-21T06:00:00Z")
         every = [f"{run + dt.timedelta(hours=h):%Y-%m-%dT%H:%MZ}" for h in range(0, 200)]
         hours = [round((t - run).total_seconds() / 3600) for t in source_icon.wanted_times(run, every, outils.parse_time)]
-        assert hours[:49] == list(range(49))
-        assert hours[49:52] == [51, 54, 57]
-        assert hours[-1] == 180
+        assert hours[:79] == list(range(79))
+        assert hours[79:82] == [81, 84, 87]
+        assert hours[-1] == 180 and len(hours) == 113
 
     def test_a_missing_variable_is_none_not_an_error(self):
         frame = source_icon.Frame(FakeReader({"a": np.zeros((2, 2), dtype=np.float32)}), None, None, "m")

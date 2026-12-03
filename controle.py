@@ -4,9 +4,9 @@ Usage (dans le workflow) : python controle.py --source URL --modele dwd_icon_glo
         [--forcer]
 Écrit `publier=oui|non` et `vu=AAAA-MM-JJThh:mmZ` dans $GITHUB_OUTPUT (ou les affiche hors de GitHub).
 
-- Le calcul en ligne est le PLUS ANCIEN des index donnés (Pages, et Cloudflare quand il est allumé) : un hébergement
-  resté en retard (par exemple deploy-pages raté alors que Cloudflare a réussi) est rattrapé au passage suivant. Un
-  index absent ou illisible compte comme "aucun".
+- Le calcul en ligne est celui de l'index de Cloudflare, que vent.yml donne seul depuis l'arrêt de GitHub Pages
+  (décembre 2026). Avec plusieurs index, ce serait le PLUS ANCIEN : un hébergement resté en retard serait rattrapé au
+  passage suivant. Un index absent ou illisible compte comme "aucun".
 - On publie si le passage est forcé, ou si le dernier calcul d'Open-Meteo est complet et n'est pas celui en ligne.
 - `vu` (le champ "received" de l'index) : l'heure où l'atelier voit le calcul complet. Si ce calcul est déjà en ligne
   (passage forcé, relancé pour CAMS), c'est le "received" de l'index en ligne : le calcul n'a pas été vu plus tard.

@@ -13,7 +13,8 @@ Toutes les heures, une tâche planifiée regarde si Open-Meteo a publié un nouv
    grille native du modèle, voir "ICON sur sa grille native"), écrit les tuiles PNG de 181 x 181 points à trois
    finesses (1°, 0,5° et 0,25°) puis `index.json`, qui décrit le calcul, les heures et les tuiles. Le site est écrit
    dans un dossier.
-2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur GitHub Pages (voir "Publication").
+2. **Publier** (`publier.py`) : vérifie ce dossier et le publie sur Cloudflare (voir "Publication"). GitHub Pages
+   n'est plus publié depuis décembre 2026.
 
 Une heure d'ICON pèse environ 130 Mo chez Open-Meteo, dont l'atelier ne lit qu'une vingtaine. L'application ne
 télécharge que les tuiles de la partie de la carte qu'elle montre : quelques dizaines de Ko par image.
@@ -105,8 +106,9 @@ Sens de `received` selon la famille :
 - mer et courants (`sea`, `current`) : l'heure où la préparation a lu leur `latest.json`, propre à chaque modèle ;
 - feu (`fire`) : l'heure de fabrication des tuiles (`built` de `fire.json`), gardée tant que le cache du jour est repris.
 
-Heures préparées : heure par heure sur 48 h après le calcul, puis toutes les trois heures jusqu'à sept
-jours et demi.
+Heures préparées : heure par heure sur 78 h après le calcul (tout ce qu'ICON calcule à l'heure), puis toutes les trois
+heures jusqu'à sept jours et demi, soit 113 heures par calcul (93 avec les 48 h d'avant décembre 2026). Un calcul suivi
+par l'app a au plus 30 heures : les 48 heures de sa frise, au pas d'une heure, tombent toujours dans la partie horaire.
 
 ## ICON sur sa grille native
 
@@ -204,7 +206,7 @@ exemples) est tenue à côté de l'application.
   épaisseur optique des aérosols (`aerosol_optical_depth`, racine jusqu'à 5) ; bleu, 0. CAMS ne calcule la poussière que
   toutes les trois heures (les fichiers des heures intermédiaires ne l'ont pas) : `d/` n'a que les heures rondes de 3 en 3.
 - `u/` (UV) : rouge, indice UV (`uv_index`) ; vert, indice UV par ciel clair (`uv_index_clear_sky`) ; au dixième
-  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 48 h à partir du calcul d'ICON, puis toutes les trois
+  (`indice = octet / 10`, de 0 à 25,5) ; bleu, 0. Heure par heure sur 78 h à partir du calcul d'ICON, puis toutes les trois
   heures, comme les familles d'ICON.
 
 Deux niveaux de tuiles seulement, ceux du vent à 1° (niveau 0) et à 0,5° (niveau 1) : la grille de CAMS est à 0,4°, un niveau
@@ -311,12 +313,10 @@ d'un autre calcul ou d'autres heures est refait ; une préparation coupée (heur
 terminent, l'entrée ne porte que les heures faites (le début de la liste), le journal dit combien n'ont pas été ouvertes, et le vent, le
 feu et la publication ne dépendent pas du serveur de Météo-France. Le passage suivant (ICON) refait le reste.
 
-**GitHub Pages ne reçoit pas les vagues** : `publier.CLOUDFLARE_SEUL = ("waves",)`. Le job `publier-pages` lance `publier.py site --cible
-github-pages`, qui retire du site le dossier `w/` (114 Mio) et `layers.waves` de l'index avant de le vérifier (le journal dit ce qui est
-retiré) ; l'artefact `site` et le job Cloudflare gardent tout. Une famille de plus qui ne va que sur Cloudflare (le satellite) : une clé de
-plus dans `CLOUDFLARE_SEUL`. Quand une de ces familles manque au site (calcul de Météo-France pas prêt, serveur muet, échéance sans
-aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker sert encore, tant qu'il lui
-reste une heure à venir (sinon elle est retirée).
+**Entrée gardée quand le calcul manque** : `publier.CLOUDFLARE_SEUL = ("waves",)` (le nom date du temps où GitHub Pages ne recevait pas
+les vagues ; il est gardé pour les couloirs qui le citent). Quand une de ces familles manque au site (calcul de Météo-France pas prêt,
+serveur muet, échéance sans aucune heure faite), l'index de Cloudflare garde son entrée en ligne, marquée `"kept": true`, que son Worker
+sert encore, tant qu'il lui reste une heure à venir (sinon elle est retirée).
 
 **Houle et mer du vent** ne sont pas préparées : le pixel est plein. Au même format, la houle principale (`swell_wave_*`) pèse
 4,2 Mo par heure et la mer du vent (`wind_wave_*`) 4,0 Mo (mesures d'une heure) ; chacune serait une famille de plus, avec son
@@ -489,6 +489,129 @@ ligne sinon. Une app installée qui lit `layers` y trouve une famille sans `path
 obligerait à renvoyer à chaque fois les 800 Mo de tuiles, ou à les effacer ; et GitHub limite les mises en ligne de Pages à
 une dizaine par heure. Les Workers de Cloudflare sont indépendants : renvoyer `mawsim-stations` ne touche à aucun autre.
 
+## Le satellite (Meteosat 12, EUMETView et Data Store)
+
+Une image toutes les 10 minutes : l'opacité des nuages (rouge), la température de brillance à 10,5 µm (vert, le gris d'EUMETView
+tel quel) et la pluie estimée H40B du H SAF (bleu, racine jusqu'à 60 mm/h), en tuiles de 375 mailles (376 points), RVB sans
+alpha. Le contrat (zones, niveaux, codage, manifeste) est la note `format-tuiles-satellite.md`, tenue à côté de l'application.
+Modules : `satellite.py` (le passage), `satellite_lecture.py` (EUMETView), `satellite_calcul.py` (géométrie, recette, fond),
+`satellite_pluie.py` (fichier H40B, projection géostationnaire), `satellite_eumetsat.py` (connexion au Data Store),
+`satellite_envoi.py` (envoi direct sur Cloudflare). Essais : `test_satellite.py` et `minuteur.test.mjs`.
+
+**Le passage** (`.github/workflows/satellite.yml`, à part de `vent.yml`, un seul à la fois). Le minuteur le lance quand aucun
+passage n'attend ni ne tourne et qu'aucun n'a commencé depuis 8 minutes (`WORKFLOW_SATELLITE`) ; si le dernier passage a été
+sauté (Cloudflare pas allumé), il n'en relance qu'un par heure. EUMETView publie l'image de l'heure nominale H entre H + 17 min
+30 s et H + 24 min 20 s (dix images relevées le 2 décembre 2026, le plus souvent vers 19 à 20 min ; le visible paraît parfois
+avant l'infrarouge, parfois après). Le passage relit les capacités de `ir105_hrfi` et de `vis06_hrfi` toutes les 15 secondes
+(avec un paramètre qui évite le cache de 120 s du serveur), 9 minutes au plus, et prend la plus récente des heures présentes
+dans toutes les couches attendues. Le visible n'est attendu que s'il est encore produit : sa dernière image a moins de 20
+minutes de retard sur celle de l'infrarouge. La nuit, sa dernière image est celle du soir : il n'est ni attendu ni lu. Le
+soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se couche pas en décembre. Puis le passage :
+
+1. relit la légende de l'infrarouge (rampe 0 transparent, 1 `#FEFEFE`, 255 `#010101`) : si elle change, rien n'est publié ;
+2. lit chez EUMETView, en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les
+   points du niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,02° jusqu'à 81° (la Terre se voit jusqu'à 81,3°), le
+   visible sur les points du niveau 4 (zone fine, 0,005°) quand le soleil y passe 3° (son infrarouge est interpolé de la grille
+   de 0,01°, sa maille native). Fond noir demandé (`BGCOLOR=0x000000`) : hors du disque, le serveur peindrait sinon du blanc
+   (gris 255, +30 °C). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée n'existe
+   pas et le dit dans l'en-tête `Warning` ; une voisine n'est jamais prise. Une voisine du visible quand il est encore produit
+   veut dire "pas encore paru" : l'image est relue plus tard. Le premier point valide au bord du disque est retiré (anneau trop
+   froid) ;
+3. lit la pluie H40B au Data Store d'EUMETSAT (ci-dessous), avant la lecture d'EUMETView, et la redemande une fois après si
+   elle n'y était pas encore ; sans elle, l'image part sans pluie, absente de `rain_times` ;
+4. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris au visible, plus froide à
+   l'infrarouge, sur toutes les grilles lues) ;
+5. compose l'opacité sur trois grilles (niveau 4 ; niveau 3 ; disque à 0,04° jusqu'à 81°, moyenné depuis 0,02°), puis fait
+   le niveau 2 depuis le 3, le niveau 1 en découpant le disque à 75°, et les niveaux 0,08° (tuiles de 30°) et 0,16° par moyenne
+   des points fins (demi-poids aux bords de la maille) ;
+6. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3, 4 et 0,08°) puis
+   `mawsim-satellite` (niveaux 0 à 2, manifeste `satellite.json`, fond de ciel clair, état). Rien n'est envoyé quand rien n'a
+   changé ;
+7. rattrape une image manquée des 6 dernières heures si le temps qui reste avant la parution de l'image suivante suffit pour une
+   image comme celle qui vient d'être faite (avec une marge).
+
+Heures publiées : les 36 images à 10 minutes des 6 dernières heures à tous les niveaux (le niveau 4 seulement de jour, sa
+liste `times` est alors vide), puis les heures rondes jusqu'à 72 h aux niveaux 0, 0,08° et 1 (ces trois niveaux omettent
+`times` : toutes les images). Le manifeste range les niveaux du plus grossier au plus fin et donne la zone de la grille de
+H40B (`rain.zone`, 70° S à 70° N, 70° O à 70° E) : hors d'elle, la pluie est inconnue. Une image vraiment absente chez
+EUMETView (pas de réponse à l'heure, plus de 40 minutes après) ou rayée n'est pas remplacée : elle manque au manifeste et
+`etat.json` la note (`absentes`) pour ne pas la relire. Un échec passager (réseau, voisine, visible pas encore paru,
+température à 2 m absente) est compté (`echecs`) ; au troisième, l'image est notée absente. Le manifeste est tiré des
+fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tuiles y sont. Exemples :
+`format-tuiles-satellite-exemple.json` (deux vraies images de nuit) et `format-tuiles-satellite-exemple-72h.json` (102 images,
+synthétique), à côté de l'application.
+
+**Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
+minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
+sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
+de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
+`repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
+le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée
+`layers.satellite` retirée de l'index jusqu'à ce qu'il soit de nouveau nourri). Les deux états présents : rien n'est vidé.
+
+**La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
+(collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la
+politique des données d'EUMETSAT ; le fichier demande la mention "Copyright EUMETSAT". Connexion version 2 avec le compte de
+l'utilisateur (secrets `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD`) : le même échange que le client officiel EUMDAC 4.0.0
+(formulaire du CAS, code PKCE pris dans le fragment de l'adresse de retour, jeton d'accès), codé avec la bibliothèque standard
+dans `satellite_eumetsat.py`. Le jeton (8 h) est gardé d'un passage à l'autre dans le cache d'Actions (`jeton-eumetsat`),
+chiffré avec une clé tirée de `CLOUDFLARE_API_TOKEN` (jamais du mot de passe ; ce jeton changé, le cache devient illisible et l'atelier se reconnecte) : environ 3 connexions au CAS par jour au lieu de 144 ; illisible, expiré ou refusé, le
+passage se reconnecte, chaque fois avec une boîte à témoins vide. Un premier mot de passe refusé fait échouer un seul passage (un courriel), puis se
+note dans `etat.json` (`refus_compte`) : plus de connexion pendant 6 heures, pour ne pas faire verrouiller le compte. Le
+fichier n'est pas toujours au Data Store à la première demande (médiane de parution 17,7 min, 13 % entre 26 et 36 min,
+catalogue public) : il est redemandé une fois après la lecture d'EUMETView, 2 à 4 minutes plus tard. Le fichier (manuel PUM-40B,
+section 4.4) : netCDF 4, `rr` en dixièmes de mm/h (-990 sans donnée), sur la grille native de l'imageur (5 568 x 5 568 points)
+en projection géostationnaire ; `satellite_pluie.py` projette chaque point voulu dans cette grille (formules de PROJ) et
+interpole en bilinéaire. Garde : moins de 90 % de valeurs à moins de 60° du point sous le satellite, la pluie est illisible.
+Aucune réponse du Data Store n'est écrite dans les journaux, le jeton y est masqué, et une redirection vers un autre hôte est
+suivie sans l'en-tête `Authorization`. **Jamais essayé contre le vrai Data Store** (pas de compte sur l'ordinateur de
+développement) : au premier passage réel, `satellite_comparer_pluie.py --heure ...` compare la pluie décodée à celle du WCS
+d'EUMETView (même produit, en ligne vers H + 40 min) et dit si elle est conforme (orientation de la grille comprise).
+Dépendances figées avec leurs empreintes (`pip install --require-hashes`).
+
+**Le fond de ciel clair.** La recette compare chaque image à un fond (le sol vu sans nuage) : le visible à son fond, la
+température de brillance au fond de l'infrarouge. Le fond du contrat (deuxième plus sombre des 14 jours au même créneau de
+10 minutes) demanderait de garder 14 x 144 images aux trois grilles de calcul (environ 47 millions de points, deux canaux) :
+près de 180 Go. Il est remplacé par 24 nœuds par jour (un par heure, l'image lit le fond entre les deux nœuds qui l'encadrent,
+après une médiane 3 x 3 comme le prototype, et nourrit le plus proche), tenus à jour à chaque image par un suivi de quantile :
+vers une observation plus basse d'au plus 8 gris, vers une plus haute d'au plus 1 gris (équilibre au quantile 1/9, celui du
+deuxième plus sombre de 14). Le fond de l'infrarouge porte sur l'écart D = T - T2m entre la température de brillance et la
+température à 2 m d'ICON (famille `air`, lue dans l'index de Cloudflare ; en secours l'heure de l'air la plus proche, à 3 h au
+plus), suivi vers le haut : le fond du moment vaut T2m + D. C'est la correction de dérive voulue par le contrat. Au départ, un
+point inconnu prend D = 0 (le fond vaut T2m) et son visible ne prend une première valeur que là où l'infrarouge dit "clair" :
+un nuage présent aux premières images n'est pas appris comme du sol. Chaque nœud compte ses images (`etat.json`, `fond`) ;
+l'entrée `layers.satellite` de l'index n'est écrite qu'une fois chaque nœud nourri par 12 images (deux jours environ,
+`fond_pret`) : d'ici là, l'app garde les images d'EUMETView.
+
+Poids : deux octets par point et par nœud, environ 2,2 Go bruts pour les 24 nœuds, environ 0,8 Go en PNG (un nœud mesuré :
+32 Mo). Il vit dans `mawsim-satellite` sous `fond/` (264 fichiers, `no-store`) : pas dans le cache d'Actions (10 Go pour tout
+le dépôt, entrées figées : une entrée de 32 Mo par passage en évincerait les poids d'ICON, le feu et les vagues), et R2
+demanderait une action sur le compte. Chaque passage relit deux nœuds et renvoie le plus proche.
+
+**L'envoi sans wrangler.** wrangler décrit le dossier qu'on lui donne : il faudrait 1,8 Go de tuiles sur le disque à chaque
+passage pour en ajouter 411. `satellite_envoi.py` parle à l'API d'envoi direct des fichiers statiques
+(https://developers.cloudflare.com/workers/static-assets/direct-upload/) : session d'envoi avec le manifeste de tous les
+fichiers (chemin, empreinte, taille), Cloudflare ne réclame que les empreintes qu'il n'a pas, puis une version du Worker dont
+la partie `metadata` n'a que `assets` (pas de `main_module` : fichiers statiques seuls ; le paramètre `excludeScript=true`,
+repris de wrangler, demande seulement que la réponse ne renvoie pas le code). Empreinte : celle de wrangler 4.166.0, BLAKE3 du
+contenu en base64 suivi de l'extension, 32 caractères (vérifiée contre la vraie fonction de wrangler). Si Cloudflare demande un
+fichier par requête, ils partent à plusieurs à la fois comme dans wrangler (50 au plus) ; un plafond de 500 appels par 5
+minutes laisse de la place à `vent.yml` sous les 1 200 du compte. L'état des empreintes publiées (`etat.json`, servi par chaque
+Worker) est relu au passage suivant ; un ancien fichier que Cloudflare réclamerait est relu sur le Worker en ligne, et s'il n'y
+est plus, retiré de l'état (son heure sort du manifeste à ce niveau, le journal le dit). Le Worker fin garde les heures que cite
+encore le manifeste en ligne. Garde : pas plus de 15 000 fichiers par Worker (au plus 13 130 pour `mawsim-satellite`, 11 996
+pour `mawsim-satellite-fin`), rien n'est envoyé au-delà. L'adresse workers.dev d'un Worker est activée à son premier envoi.
+Le jeton est celui de `vent.yml` (droit "Workers Scripts Write").
+
+**L'index.** `publier.py` (fonction `add_satellite`) écrit l'entrée fixe `layers.satellite` (`kind`, `base`, `latest`,
+`source`, `kept`) quand `mawsim-satellite` répond et que son fond est prêt, sur le modèle des stations. Le passage du
+satellite ne touche jamais à `index.json`.
+
+**Essai sur son ordinateur.** `SATELLITE_INDEX=<adresse d'un index.json qui a la famille air> python satellite.py essai --dossier
+DOSSIER --heure 2026-12-02T12:30 [--fond DOSSIER]` lit une vraie image, écrit ses tuiles, le fond nourri, les valeurs
+(`valeurs-*.npz`) et le manifeste (`satellite.json`, tiré de toutes les tuiles du dossier), sans rien envoyer. La pluie se lit
+au Data Store si `EUMETSAT_USERNAME` et `EUMETSAT_PASSWORD` sont posés.
+
 ## Publication
 
 `prepare.py` ne publie rien : il écrit le site dans un dossier. `publier.py` le vérifie (index lisible, champs de la
@@ -497,7 +620,6 @@ site abîmé ou sans le vent n'est jamais publié.
 
 ```
 python publier.py site --verifier
-python publier.py site --cible github-pages
 python publier.py site --cible cloudflare --dossier envoi --sans-envoi   (range sans rien envoyer)
 python publier.py site --cible cloudflare --dossier envoi                (envoie, voir plus bas)
 ```
@@ -506,11 +628,12 @@ Dans `.github/workflows/vent.yml` :
 
 - `preparer` : vérifie s'il y a un nouveau calcul, prépare le site (`prepare.py site ...`) et le dépose en
   artefact `site` ;
-- `publier-pages` puis `deployer-pages` : reprend l'artefact, lance `publier.py`, puis publie sur GitHub Pages
-  (`upload-pages-artifact` et `deploy-pages`). Le site publié est celui de la préparation, octet pour octet, moins les familles que Cloudflare seul sert (`CLOUDFLARE_SEUL`, voir "Les vagues") ;
-- `publier-cloudflare` : reprend le même artefact et le publie sur Cloudflare. Il ne tourne que si la variable du
-  dépôt `CLOUDFLARE_ACTIF` vaut `oui`. Les deux hébergements tournent ensemble pendant la transition, et l'échec de
-  l'un ne retient pas l'autre.
+- `publier-cloudflare` : reprend l'artefact et le publie sur Cloudflare. Il ne tourne que si la variable du dépôt
+  `CLOUDFLARE_ACTIF` vaut `oui` ; sinon, le contrôle ne prépare rien (aucun hébergement).
+
+GitHub Pages n'est plus publié depuis décembre 2026 (jobs `publier-pages` et `deployer-pages` retirés, avec les droits
+`pages` et `id-token` du workflow) : l'app ne lit que Cloudflare. Les tuiles déjà en ligne sur Pages y restent tant que
+Pages n'est pas désactivé dans les réglages du dépôt.
 
 ### Cloudflare
 
@@ -523,7 +646,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | Worker | Contenu |
 |--------|---------|
 | `mawsim-index` | `index.json` |
-| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
 | `mawsim-relief`, `mawsim-relief-2` à `-6` | le relief de la terre seule (`relief.py`, `relief.yml`), fait une fois : tuiles `z/x/y.png` et manifeste `relief.json` |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
@@ -533,22 +656,27 @@ l'adresse `https://<worker>.<sous-domaine du compte>.workers.dev/`.
 
 L'index publié sur Cloudflare est celui de la préparation, plus deux champs par famille (à la racine pour le vent,
 dans chaque entrée de `layers` pour les autres) : `base`, l'adresse du Worker de la famille, et `fingerprint`,
-l'empreinte de ses tuiles. L'adresse d'une tuile est `base` suivi de `path` rempli. L'index de GitHub Pages ne change
-pas.
+l'empreinte de ses tuiles. Son `path` est celui du site précédé de cette empreinte (**chemins versionnés**,
+`"<empreinte>/t/{time}/{level}/{row}-{col}.png"`) : l'adresse d'une tuile est `base` suivi de `path` rempli, et l'app
+le remplit sans rien savoir de l'empreinte. Un nouveau calcul d'une famille change donc toutes ses adresses. Les
+entrées sans tuiles à elles (stations, satellite à manifeste, familles `kept` reprises de l'index en ligne) ne sont pas
+touchées.
 
 `publier.py --cible cloudflare` :
 
-1. vérifie le site comme pour Pages, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
+1. vérifie le site, puis range chaque famille dans `ENVOI/<worker>/public/` (liens durs vers les
    fichiers du site, ou copies) avec un `wrangler.json` à côté. Une famille de plus de 15 000 fichiers (la marge
    `MARGE_FICHIERS`, sous les 20 000 permis) ou avec un fichier de plus de 25 Mio n'est pas envoyée, elle seule : le journal la nomme
    ("NON ENVOYÉE"), l'index garde son entrée en ligne si elle en a une (sinon la retire), les autres familles et l'index partent, et
    le job finit en échec. Pour le vent, qui porte l'index, cela arrête tout avant le premier envoi ;
-2. envoie par `wrangler deploy` les familles qui ont changé, puis l'index, toujours en dernier. Chaque Worker de
+2. envoie par `wrangler deploy` les familles qui ont changé, les moins regardées d'abord et le vent en dernier
+   (`ORDRE_ENVOI`), puis l'index, toujours en dernier (deux envois de deux essais au plus). Chaque Worker de
    famille sert un fichier `empreinte.json` (ses tuiles, ses en-têtes et sa configuration) : une famille dont le Worker
    sert déjà la même empreinte n'est pas renvoyée (le feu, refait une fois par jour), et une empreinte illisible fait
    envoyer. La décision croit donc ce que sert le Worker, pas l'index ;
-3. si l'envoi d'une famille échoue (deux essais), l'index garde l'entrée en ligne de cette famille, que son Worker
-   sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
+3. si l'envoi d'une famille échoue (deux essais), son `empreinte.json` est relu : s'il dit déjà le nouvel envoi
+   (wrangler a dépassé son délai après la mise en ligne), la nouvelle entrée est gardée. Sinon l'index garde l'entrée
+   en ligne de cette famille, que son Worker sert toujours : c'est vrai aussi du vent, dont les champs de la racine restent alors ceux d'avant. Sans entrée en
    ligne, une couche est retirée de l'index ; pour le vent, l'index n'est pas renvoyé. Le job finit en échec. Si
    Cloudflare refuse le jeton, plus rien n'est envoyé dans ce passage, et l'index en ligne n'est pas touché.
 
@@ -564,13 +692,15 @@ on la découpera **par niveaux** : les niveaux 0 à 2 dans `mawsim-<famille>`, l
 (au besoin découpé par bandes de lignes), et l'entrée d'index gagnera un champ `level_bases` (`{"3": adresse}`) que
 l'app lira avant `base`. Une même tuile reste alors toujours dans le même Worker, d'un calcul à l'autre.
 
-Les chemins portent l'heure de validité, pas le calcul. Entre l'envoi des familles et celui de l'index (les minutes de
-l'envoi), un app qui tient l'index d'avant ne peut manquer que les heures que le nouveau calcul n'a plus : les 6
-premières heures de l'ancien calcul pour les familles d'ICON (et pour l'UV et la poussière, qui partent du même
-calcul), une heure de l'eau, deux des courants, la veille du feu au changement de jour. Toutes sont déjà passées à ce moment-là. L'index part toujours en dernier, il garde l'entrée en
-ligne d'une famille ratée, et une famille n'est sautée que si son Worker sert déjà l'empreinte voulue : l'index publié
-ne cite donc que des heures que les Workers servent, hors des minutes de l'envoi. Le trou ne persiste que si le job est
-coupé entre les deux, et seulement jusqu'au passage suivant.
+Les chemins portent l'empreinte des tuiles, donc le calcul. Entre l'envoi d'une famille et celui de l'index, une app qui tient l'index d'avant reçoit un 404
+net pour cette famille, au lieu de tuiles d'un autre calcul au même chemin (le vent de 12 h sous les heures de l'index
+de 6 h). Elle relit alors l'index au bout de 2 minutes et suit le nouveau. Le 2 décembre 2026 à 12 h, le vent, alors envoyé le
+premier, a eu 2 min 17 s de ce trou ; envoyé en dernier, il n'a plus que le temps de l'index (4 s mesurées, une
+vingtaine au plus avec les essais). L'index part toujours en dernier, il garde
+l'entrée en ligne d'une famille ratée (son `path` compris, que son Worker sert encore), et une famille n'est sautée que
+si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION` entre dans l'empreinte d'envoi : un
+Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des
+minutes de l'envoi. Le trou ne persiste que si le job est coupé entre les deux, et seulement jusqu'au passage suivant.
 
 Familles faites une fois (par exemple un relief) : elles auront leur propre Worker, envoyé seulement quand on les
 refait. Leur entrée d'index porte `"kept": true`, et chaque passage la reprend de l'index en ligne sans toucher à leur
@@ -578,9 +708,9 @@ Worker. Leur publication elle-même reste à écrire avec leur couloir.
 
 Rien de propre au compte n'est écrit dans ce dépôt. Le job lit trois secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_SOUS_DOMAINE`, ce dernier sous la forme `exemple.workers.dev`) et la variable
-`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est le plus ancien
-des index publiés (Pages, et Cloudflare quand il est allumé ; un index absent compte comme "aucun"), si bien qu'un
-hébergement resté en retard est rattrapé au passage suivant. Pour un passage forcé dont le calcul d'ICON est déjà en
+`CLOUDFLARE_ACTIF`. L'étape "Y a-t-il un nouveau calcul ?" lance `controle.py` : le calcul en ligne est celui de
+l'index de Cloudflare (un index absent compte comme "aucun", et le calcul est refait). Sans `CLOUDFLARE_ACTIF` à `oui`,
+l'étape ne lance pas le contrôle et ne prépare rien : il n'y a plus d'autre hébergement. Pour un passage forcé dont le calcul d'ICON est déjà en
 ligne (relancé pour CAMS), `received` reprend celui de l'index en ligne. Le libellé du sous-domaine est masqué dans
 les journaux. Essais : `test_controle.py` (il lance aussi le script de l'étape avec bash ; PyYAML est nécessaire).
 
@@ -598,8 +728,7 @@ Il ne lance rien si un passage de `vent.yml` est en attente ou en cours. Il ne l
 même calcul en 12 heures, succès compris, et attend 30 minutes entre deux essais : un échec ne tourne pas en boucle.
 Le titre de chaque passage porte la clé du calcul, ce qui lui permet de compter ses essais sans rien stocker. Ses
 secrets (`GITHUB_TOKEN`, un jeton limité à ce dépôt avec le droit Actions en écriture, et `DEPOT`) sont rangés dans
-le Worker, jamais ici. Il lit l'index de Cloudflare seulement : un Pages resté en retard est rattrapé par la tâche
-planifiée, dont le contrôle prend le plus ancien des deux index.
+le Worker, jamais ici. Il lit l'index de Cloudflare, comme le contrôle de la tâche planifiée.
 
 Le minuteur est envoyé par le workflow `.github/workflows/minuteur.yml`, lancé seulement à la main (onglet Actions,
 "Minuteur", "Run workflow") : au premier envoi, après un changement du minuteur, ou pour remplacer son jeton GitHub.
