@@ -169,9 +169,10 @@ class Nearest:
     tag: str = ""  # ETag du fichier des coordonnées d'une grille native, quand les indices ont été faits
     fresh: bool = False  # faits pendant ce passage (pas relus) : les fichiers gardés de la même grille sont à refaire
 
-    def apply(self, values, method=None):
+    def apply(self, values, method=None, peak=False):
         """La grandeur [values] (à plat, dans l'ordre du fichier) sur la fenêtre. [method] est accepté pour suivre
-        regrille.Weights.apply (lecture_natif.NativeReader le donne) : ici, toujours le plus proche voisin."""
+        regrille.Weights.apply (lecture_natif.NativeReader le donne), [peak] pour suivre Block.apply : ici, toujours le
+        plus proche voisin."""
         values = np.asarray(values, dtype=np.float32).reshape(-1)
         if values.size != self.cells:
             raise GridError(f"grandeur de {values.size} points, indices faits pour {self.cells}")
@@ -197,6 +198,62 @@ class Nearest:
             window = Window(float(data["step"]), row, rows, col, cols)
             tag = str(data["tag"]) if "tag" in data.files else ""
             return cls(data["index"], data["distance"].astype(np.float32), window, cells, str(data["grid_hash"]), tag)
+
+
+class Block:
+    """Pour une fenêtre plus large que la maille de la source : chaque point de la fenêtre prend la moyenne (ou le maximum,
+    [peak]) des points de la source qui tombent dans sa maille (± un demi-pas autour de lui, la même empreinte que la
+    moyenne des points d'une fenêtre fine, grilles.coarsen). Un point sans aucun point de la source (près des pôles) prend
+    le plus proche voisin. Sert aux niveaux larges d'un modèle à deux fenêtres (modeles.Modele.windows) : ECMWF au 0,25°
+    depuis ses 6,6 millions de points natifs, au lieu de 9,3 millions de points regrillés au 1/12° puis réduits.
+
+    Le tri des points par maille se fait une fois par passage (environ une seconde) ; chaque grandeur coûte ensuite une
+    lecture dans cet ordre et une somme (ou un maximum) par maille."""
+
+    def __init__(self, nearest, lat, lon):
+        window = nearest.window
+        lat = np.asarray(lat, dtype=np.float64).reshape(-1)
+        lon = (np.asarray(lon, dtype=np.float64).reshape(-1) + 180.0) % 360.0 - 180.0
+        if lat.size != nearest.cells:
+            raise GridError(f"{lat.size} points de source, indices faits pour {nearest.cells}")
+        row = np.rint((lat + 90.0) / window.step).astype(np.int64) - window.row
+        col = np.rint((lon + 180.0) / window.step).astype(np.int64)
+        col = col % window.cols if window.is_global else col - window.col
+        inside = np.flatnonzero((row >= 0) & (row < window.rows) & (col >= 0) & (col < window.cols))
+        flat = row[inside] * window.cols + col[inside]
+        # Moyennes par np.bincount (18 ms par grandeur pour ECMWF), maximums par np.maximum.reduceat dans l'ordre trié.
+        self.inside = None if inside.size == lat.size else inside
+        self.flat = flat
+        self.size = window.rows * window.cols
+        sort = np.argsort(flat, kind="stable")
+        self.order = inside[sort]
+        bins = flat[sort]
+        self.starts = np.flatnonzero(np.r_[True, bins[1:] != bins[:-1]]) if bins.size else np.zeros(0, dtype=np.int64)
+        self.present = bins[self.starts]
+        self.counts = np.diff(np.r_[self.starts, bins.size])
+        self.nearest = nearest
+        self.window, self.cells, self.fresh = window, nearest.cells, nearest.fresh
+
+    @property
+    def empty(self):
+        """Nombre de points de la fenêtre sans point de la source (pris au plus proche voisin)."""
+        return self.window.rows * self.window.cols - self.present.size
+
+    def apply(self, values, method=None, peak=False):
+        values = np.asarray(values, dtype=np.float32).reshape(-1)
+        if values.size != self.cells:
+            raise GridError(f"grandeur de {values.size} points, indices faits pour {self.cells}")
+        out = values[self.nearest.index]  # les mailles vides, puis les autres écrasées
+        if peak:
+            found = np.maximum.reduceat(values[self.order], self.starts)
+        else:
+            weights = values if self.inside is None else values[self.inside]
+            found = (np.bincount(self.flat, weights=weights, minlength=self.size)[self.present] / self.counts).astype(np.float32)
+        out.reshape(-1)[self.present] = found
+        return out
+
+    def covered(self, km):
+        return self.nearest.covered(km)
 
 
 def points_hash(lat, lon):

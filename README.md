@@ -200,6 +200,15 @@ python prepare.py sortie --entrees-modeles tous --altitude-icon
   du fichier des coordonnées est relu à chaque passage, comme pour ICON mondial : coordonnées changées, indices et altitude
   refaits. Hors de la zone d'un modèle régional, les tuiles prolongent le bord ; le manifeste donne la `zone` que l'app ne
   dépasse pas, et `margin`, la bande du bord qu'elle évite (ICON-2I).
+- **Deux fenêtres pour ECMWF** (`modeles.Modele.windows`, `split`, décision du 3 décembre 2026 : alléger GitHub Actions) :
+  son niveau 3 ne couvre qu'une zone, si bien que regriller toute la Terre au 1/12° (9,3 millions de points) ne servait qu'à
+  en tirer les niveaux 0 à 2 par moyennes. Les niveaux 0 à 2 viennent maintenant d'une fenêtre mondiale au 0,25° (1 million de
+  points) où chaque maille prend la **moyenne des points natifs qui y tombent** (`grilles.Block`, le maximum pour les rafales,
+  le plus proche voisin pour une maille vide près des pôles), et le niveau 3 d'une fenêtre au 1/12° sur sa seule zone
+  (1,8 million de points), au plus proche voisin comme avant. Chaque heure n'est lue qu'une fois (`source_modeles.View`).
+  Mesuré sur 3 heures réelles depuis le cache : calcul des tuiles 6,1 s au lieu de 11,2 s, soleil 0,36 s au lieu
+  de 1,2 ; niveau 3 identique octet pour octet ; niveaux 0 à 2 proches (au niveau 2 : 0,06 °C, 0,07 m/s, 1,2 % de nuages
+  bas d'écart moyen). Les autres modèles gardent une seule fenêtre.
 - **Lecture partielle** des fichiers horaires (`lecture_natif.py`) : seules les grandeurs utiles sont lues (49 Mo pour une
   heure d'ECMWF sur 129 Mo).
 - **Grandeurs absentes** tirées des autres : vent d'ICON-2I (vitesse et direction), rafales et pression de GFS (`ncep_gfs025`),

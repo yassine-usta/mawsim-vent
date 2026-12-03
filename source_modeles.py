@@ -124,12 +124,42 @@ def needed(model, variables, complement=()):
     return tuple(sorted(name for name in model.variables if name in variables and name not in complement))
 
 
+# Grandeurs dont une maille large prend le maximum des points natifs plutôt que leur moyenne (grilles.Block) : les
+# rafales, comme aux niveaux larges des tuiles (les "peaks" de write_family).
+PEAKS = ("wind_gusts_10m",)
+
+
+class View:
+    """Une heure native déjà ouverte (lecture_natif.NativeReader), regrillée sur une fenêtre : les grandeurs ne sont lues
+    qu'une fois, chaque fenêtre applique sa propre grille (grilles.Nearest ou grilles.Block) (modèle à deux fenêtres,
+    modeles.Modele.windows)."""
+
+    def __init__(self, reader, grid):
+        self.reader, self.grid, self.grids = reader, grid, {}
+
+    def get_child_by_name(self, name):
+        if name not in self.grids:
+            values = self.reader.values(name)
+            if values is None:
+                raise ValueError(f"variable absente : {name}")
+            self.grids[name] = self.grid.apply(values, regrille.method_of(name), peak=name in PEAKS)
+        return lecture_natif._Regridded(self.grids[name])
+
+    def close(self):
+        pass
+
+
 @dataclasses.dataclass
 class Layout:
-    """Où écrire : la fenêtre du modèle, ses niveaux et les tuiles de chaque niveau."""
+    """Où écrire : une fenêtre du modèle, les niveaux qu'elle porte et les tuiles de chaque niveau."""
     model: modeles.Modele
     window: grilles.Window
     zone: tuple
+    levels: tuple = None  # par défaut, tous les niveaux du modèle
+
+    def __post_init__(self):
+        if self.levels is None:
+            self.levels = self.model.levels
 
     def factor(self, level):
         return int(round(modeles.LEVELS[level] / self.window.step))
@@ -155,7 +185,7 @@ def write_family(layout, folder, fields, peaks, channels):
     window = layout.window
     jobs = []
     with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool:
-        for level in layout.model.levels:
+        for level in layout.levels:
             factor = layout.factor(level)
             if window.row % factor or window.col % factor:
                 raise grilles.GridError(f"fenêtre {window} mal alignée sur le niveau {level}")
@@ -320,13 +350,19 @@ def height_encoding():
             "tile": {"cells": outils.CELLS, "north_up": True}}
 
 
-def model_height(ctx, layout, nearest, folder, log=print):
-    """Les tuiles fixes de l'altitude d'un modèle fin (`<clé>/h/`) et leur entrée (manifeste, "height")."""
+def model_height(ctx, layouts, nearests, folder, log=print):
+    """Les tuiles fixes de l'altitude d'un modèle fin (`<clé>/h/`) et leur entrée (manifeste, "height"), fenêtre par
+    fenêtre (chacune ses niveaux)."""
+    layout = layouts[0]
     model = layout.model
-    values = fetch_hsurf(folder, model.dataset, ctx.tools.download, model.source.cells, log, refresh=nearest.fresh)
-    elevation, land = height_fields(nearest.apply(values))
-    write_family(layout, os.path.join(ctx.out, model.key, HEIGHT_FOLDER), [elevation * land, land], [False, False],
-                 height_channels)
+    values = fetch_hsurf(folder, model.dataset, ctx.tools.download, model.source.cells, log,
+                         refresh=any(nearest.fresh for nearest in nearests))
+    # Altitude et terre sur les points natifs d'abord (l'eau y vaut -999), puis sur chaque fenêtre : au plus proche voisin,
+    # c'est la même chose qu'après ; en moyenne par maille (grilles.Block), la moyenne de la terre seule et la part d'eau.
+    elevation, land = height_fields(np.asarray(values, dtype=np.float32).reshape(-1))
+    for each, grid in zip(layouts, nearests):
+        write_family(each, os.path.join(ctx.out, model.key, HEIGHT_FOLDER), [grid.apply(elevation * land), grid.apply(land)],
+                     [False, False], height_channels)
     return {"dataset": model.dataset, "path": f"{model.key}/{HEIGHT_FOLDER}/{{level}}/{{row}}-{{col}}.png",
             **height_encoding(), "levels": [level_entry(layout, level) for level in model.levels],
             "zone": zone_entry(layout.zone)}
@@ -555,31 +591,43 @@ def prepare_model(ctx, model, log=print):
         if name not in families:
             log(f"  Famille {name} laissée : le complément manque à ce calcul")
     folder = os.path.join(ctx.weights or ctx.work, "modeles")
-    window = model.window()
+    windows = model.windows()
 
     def coordinates(refresh=False):
         return regrille.coordinates(folder, model.dataset, model.source.cells, tools.download, refresh=refresh, log=log)
 
     tag = regrille.fetch_tag(regrille.STATIC.format(dataset=model.dataset)) if model.source.kind == "icosaedrique" else ""
-    nearest = grilles.load_or_build(folder, model.dataset, model.source, window, coordinates, log, tag=tag)
-    zone = coverage(model, nearest, window)
-    layout = Layout(model, window, zone)
+    nearests = [grilles.load_or_build(folder, model.dataset, model.source, window, coordinates, log, tag=tag)
+                for _, window in windows]
+    if model.split:
+        # Les niveaux larges : moyenne des points natifs de chaque maille (grilles.Block), plus le plus proche voisin.
+        block_started = time.time()
+        lat, lon = grilles.source_points(model.source, coordinates)
+        nearests[0] = grilles.Block(nearests[0], lat, lon)
+        del lat, lon
+        log(f"  Mailles des niveaux larges : {nearests[0].present.size} avec des points natifs, {nearests[0].empty} sans "
+            f"(plus proche voisin), en {time.time() - block_started:.1f} s.")
+    zone = coverage(model, nearests[0], windows[0][1])
+    layouts = [Layout(model, window, zone, levels) for levels, window in windows]
+    layout = layouts[0]
     try:
-        height = model_height(ctx, layout, nearest, folder, log)
+        height = model_height(ctx, layouts, nearests, folder, log)
     except Exception as error:  # l'altitude manque : les couches du modèle restent utiles
         log(f"  Altitude de {model.key} laissée ({type(error).__name__} : {error})")
         height = None
-    extra = None
+    extras = None
     if choice.complement:
         dataset, source, names, _ = model.complement
-        extra = (dataset, grilles.load_or_build(folder, dataset, source, window, None, log), names)
-    names = needed(model, calcul.variables, extra[2] if extra else ())
-    latitude = window.latitudes()[:, None]
-    longitude = window.longitudes()[None, :]
+        extras = (dataset, [grilles.load_or_build(folder, dataset, source, window, None, log) for _, window in windows],
+                  names)
+    names = needed(model, calcul.variables, extras[2] if extras else ())
+    places = [(window.latitudes()[:, None], window.longitudes()[None, :]) for _, window in windows]
     log(f"Modèle {model.key} ({model.dataset}), calcul du {calcul.run:%d/%m/%Y à %H h} UTC, {len(planned)} heures"
         + (f" (dont {sum(1 for _, o in planned if o != calcul.run)} du calcul de {choice.previous.run:%H} h)"
            if choice.previous else "")
-        + f", fenêtre {window.rows} x {window.cols} au pas de {window.step:.4g}°, zone {zone_entry(zone)}.")
+        + ", " + " ; ".join(f"niveaux {','.join(map(str, levels))} : fenêtre {window.rows} x {window.cols} au pas de "
+                            f"{window.step:.4g}°" for levels, window in windows)
+        + f", zone {zone_entry(zone)}.")
     done = {name: [] for name in families}
     tiles = weight = downloaded = 0
     for valid, origin in planned:
@@ -588,28 +636,35 @@ def prepare_model(ctx, model, log=print):
         local = stem + ".blocs.npz" if ctx.keep_files else None
         readers = []
         try:
-            main = lecture_natif.NativeReader(tools.source_url(model.dataset, origin, valid), lambda cells: nearest,
+            main = lecture_natif.NativeReader(tools.source_url(model.dataset, origin, valid), lambda cells: nearests[0],
                                               names, local)
-            readers.append((main, set(calcul.variables)))
-            if extra and origin == calcul.run:
-                dataset, other, other_names = extra
+            readers.append((main, set(calcul.variables), nearests))
+            if extras and origin == calcul.run:
+                dataset, others, other_names = extras
                 stem2 = os.path.join(ctx.work, f"{dataset}-{origin:%Y%m%d%H}-{valid:%Y%m%d%H}")
-                second = lecture_natif.NativeReader(tools.source_url(dataset, origin, valid), lambda cells: other,
+                second = lecture_natif.NativeReader(tools.source_url(dataset, origin, valid), lambda cells: others[0],
                                                     other_names, stem2 + ".blocs.npz" if ctx.keep_files else None)
-                readers.append((second, set(other_names)))
+                readers.append((second, set(other_names), others))
         except Exception as error:
-            for reader, _ in readers:
+            for reader, _, _ in readers:
                 reader.close()
             if valid == planned[0][0]:
                 raise
             log(f"  {valid:%d/%m %H h} : heure illisible ({error}), laissée")
             continue
-        hour = Hour(readers, calcul.variables)
+        # Une heure par fenêtre : la première lit et regrille (NativeReader), les autres reprennent les mêmes valeurs
+        # natives avec leurs indices (View) ; rien n'est lu deux fois.
+        hours = [Hour([(reader if i == 0 and not model.split else View(reader, grids[i]), kinds)
+                       for reader, kinds, grids in readers], calcul.variables) for i in range(len(layouts))]
         try:
-            written = write_hour(ctx, layout, hour, valid, steps[origin].get(valid), (latitude, longitude), families)
+            parts = [write_hour(ctx, each, hour, valid, steps[origin].get(valid), place, families)
+                     for each, hour, place in zip(layouts, hours, places)]
+            written = {name: (sum(p[name][0] for p in parts), sum(p[name][1] for p in parts))
+                       for name in parts[0] if all(name in p for p in parts)}
         finally:
-            got = sum(reader.downloaded for reader, _ in readers)
-            hour.close()
+            got = sum(reader.downloaded for reader, _, _ in readers)
+            for hour in hours:
+                hour.close()
         downloaded += got
         for name, (count, size) in written.items():
             done[name].append(valid)

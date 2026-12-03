@@ -942,6 +942,92 @@ class TestModeleMondial:
         assert -90.0 + (fine[0] * 256 + fine[1]) * 0.1 == pytest.approx(10.0 * np.cos(np.radians(135.0)) + 4.5, abs=0.1)
 
 
+    def test_two_windows_keep_the_fine_level_and_read_each_hour_once(self, tmp_path, monkeypatch):
+        """Deux fenêtres (modeles.Modele.windows) : le niveau fin identique, octet pour octet, à celui d'une seule fenêtre
+        mondiale ; chaque heure lue une seule fois (mêmes octets téléchargés) ; les niveaux larges regrillés sur leur
+        propre fenêtre (au plus proche voisin, plus des moyennes de la fenêtre fine)."""
+        source = grilles.Source("reguliere", (361, 720), -90.0, 90.0, -180.0, 179.5)
+        lat, lon = grilles.regular_points(source)
+
+        def fields(la, lo, lead, run):
+            values = essai_fields(la, lo, lead)
+            values["temperature_2m"] = 10.0 * np.cos(np.radians(3 * lo)) + la / 10.0
+            return values
+
+        model = modeles.Modele("monde", "essai_monde", "Essai mondial", 50.0, source, levels=(0, 1), every=6, delay=4,
+                               variables=ESSAI_FIELDS, crs=("bbox", (-90.0, -180.0, 90.0, 179.5)),
+                               fine_zone=(0.0, 90.0, 0.0, 180.0))
+        assert model.split and [w.step for _, w in model.windows()] == [1.0, 0.5]
+        sites, read = {}, {}
+        original = lecture_natif.read_native
+        for split in (True, False):
+            calls = []
+            monkeypatch.setattr(lecture_natif, "read_native", lambda *a, calls=calls: calls.append(a[1]) or original(*a))
+            folder = tmp_path / ("deux" if split else "une")
+            folder.mkdir()
+            jeu = Jeu(str(folder), "essai_monde", lat, lon, source.shape, fields, 'BBOX[-90.0,-180.0,90.0,179.5]',
+                      ESSAI_FIELDS, np.full(lat.size, 100.0))
+            jeu.add_run(RUN, range(2))
+            Monde(monkeypatch, jeu)
+            monkeypatch.setitem(modeles.MODELS, "monde", model)
+            if not split:
+                monkeypatch.setattr(modeles.Modele, "split", property(lambda self: False))
+            code, site = run_models(folder, ["monde"])
+            assert code == 0
+            sites[split] = site
+            read[split] = sorted(calls)
+        assert read[True] == read[False] and read[True]  # chaque grandeur de chaque heure lue une fois
+        stamp = "2026120212"
+        for family in ("t", "a", "s", "n", "h"):
+            fine = sorted(os.listdir(os.path.join(sites[True], "monde", family, stamp, "1") if family != "h"
+                                     else os.path.join(sites[True], "monde", "h", "1")))
+            assert fine == ["1-2.png", "1-3.png"], family
+            for name in fine:
+                parts = (family, stamp, "1", name) if family != "h" else ("h", "1", name)
+                with open(os.path.join(sites[True], "monde", *parts), "rb") as a_file, \
+                        open(os.path.join(sites[False], "monde", *parts), "rb") as b_file:
+                    assert a_file.read() == b_file.read(), (family, name)
+        # Les niveaux larges existent et restent proches (plus proche voisin au lieu de moyennes de quatre points).
+        coarse = pixel(sites[True], "monde", "a", stamp, "0", "0-1.png").astype(float)
+        mean = pixel(sites[False], "monde", "a", stamp, "0", "0-1.png").astype(float)
+        degrees = lambda p: -90.0 + (p[..., 0] * 256 + p[..., 1]) * 0.1  # noqa: E731
+        assert np.abs(degrees(coarse) - degrees(mean)).max() < 1.0
+        assert not np.array_equal(coarse, mean)
+
+    def test_a_block_takes_the_mean_or_the_peak_of_the_points_in_each_cell(self):
+        """grilles.Block : chaque point de la fenêtre prend la moyenne (rafales : le maximum) des points de la source à
+        moins d'un demi-pas ; le méridien 180 fait le tour ; une maille sans point prend le plus proche voisin."""
+        window = grilles.Window(1.0, 0, 181, 0, 360)  # la Terre au degré
+        lat = np.array([10.2, 9.8, 10.4, 10.0, -89.6, 50.0, 10.6], dtype=np.float32)
+        lon = np.array([20.1, 19.7, 20.4, 179.9, 0.0, -179.8, 20.0], dtype=np.float32)
+        values = np.array([1.0, 3.0, 8.0, 5.0, 7.0, 6.0, 100.0], dtype=np.float32)
+        nearest = grilles.build(lat, lon, window, log=lambda text: None)
+        block = grilles.Block(nearest, lat, lon)
+        mean, peak = block.apply(values), block.apply(values, peak=True)
+        at = lambda field, la, lo: field[la + 90, (lo + 180) % 360]  # noqa: E731
+        # (10 N, 20 E) : les trois points à moins d'un demi-degré ; celui de 10,6 N est dans la maille de 11 N.
+        assert at(mean, 10, 20) == pytest.approx((1.0 + 3.0 + 8.0) / 3) and at(peak, 10, 20) == 8.0
+        assert at(mean, 11, 20) == pytest.approx(100.0)
+        assert at(mean, 10, 180) == pytest.approx(5.0)  # 179,9 E tombe sur le point du méridien 180 (colonne -180)
+        assert at(mean, 50, -180) == pytest.approx(6.0)
+        assert at(mean, -90, 0) == pytest.approx(7.0)
+        # Une maille sans point (0 N, 0 E) : le plus proche voisin.
+        assert at(mean, 0, 0) == values[nearest.index[90, 180]]
+        assert block.empty == 181 * 360 - 5  # cinq mailles ont des points
+
+    def test_only_ecmwf_is_split_and_its_windows_are_small(self):
+        ifs = modeles.MODELS["ifs"]
+        (coarse_levels, coarse), (fine_levels, fine) = ifs.windows()
+        assert coarse_levels == (0, 1, 2) and fine_levels == (3,)
+        assert (coarse.step, coarse.rows, coarse.cols, coarse.is_global) == (0.25, 721, 1440, True)
+        assert (fine.rows, fine.cols) == (8 * 180 + 1, 7 * 180 + 1)
+        assert coarse.rows * coarse.cols + fine.rows * fine.cols < 0.32 * ifs.window().rows * ifs.window().cols
+        for key, model in modeles.MODELS.items():
+            assert model.split == (key == "ifs"), key
+            if key != "ifs":
+                assert model.windows() == ((model.levels, model.window()),)
+
+
 @needs_writer
 class TestGrilleIcosaedrique:
     """Une grille native (centres en désordre, comme ICON-EU) de bout en bout : coordonnées téléchargées, indices, zone

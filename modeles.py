@@ -111,6 +111,25 @@ class Modele:
         touchent son domaine."""
         return grilles.window_for(self.step, span(self.coarse), self.zone)
 
+    @property
+    def split(self):
+        """Vrai pour un modèle mondial dont le niveau le plus fin ne couvre qu'une zone (fine_zone : ECMWF) : deux
+        fenêtres au lieu d'une (windows)."""
+        return self.zone is None and self.fine_zone is not None and len(self.levels) > 1
+
+    def windows(self):
+        """((niveaux, fenêtre), ...) : où regriller chaque niveau. Une seule fenêtre, au pas du niveau le plus fin, pour
+        la plupart des modèles : les niveaux larges en sont des moyennes. Pour un modèle partagé (split), une fenêtre
+        mondiale au pas de l'avant-dernier niveau pour les niveaux larges, et une au pas le plus fin sur les seules tuiles
+        de fine_zone pour le dernier : ECMWF, 1 million de points plus 1,8 million au lieu de 9,3 millions sur la Terre
+        au 1/12° (décision du 3 décembre 2026 : alléger GitHub Actions)."""
+        if not self.split:
+            return ((self.levels, self.window()),)
+        coarse = self.levels[:-1]
+        fine = self.levels[-1]
+        return ((coarse, grilles.window_for(LEVELS[coarse[-1]], span(self.coarse), None)),
+                ((fine,), grilles.window_for(self.step, span(fine), self.fine_zone)))
+
     def tiles(self, level, zone=None):
         """(première ligne, dernière ligne, première colonne, dernière colonne) des tuiles écrites au niveau [level]."""
         area = self.fine_zone if (level == self.levels[-1] and self.fine_zone) else (zone or self.zone)
