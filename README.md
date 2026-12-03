@@ -395,6 +395,12 @@ vérifie son compte de fichiers contre le plan et la règle de partage, refuse u
 Un passage d'essai sur une petite zone, sans rien envoyer : `python relief.py essai --sortie S --bornes OUEST SUD EST NORD --zooms 0 10 --simplifies DOSSIER`.
 Dépendances : `requirements-relief.txt` (shapely, pyshp). Essais sans réseau : `python -m pytest test_relief.py`.
 
+**Reprendre quelques parties** : l'entrée `parties` de `relief.yml` ("3,1" : la partie 3 puis la première ; vide : toutes) ne refait que celles-là, les autres Workers restent
+tels quels ; "1" seule refait la première et le manifeste, sans matrice. Un numéro hors du plan arrête le plan. **Le plan et la fabrication suivent la même règle** : les polygones sont lus
+avec une marge d'une tuile (`coast_for`), car une tuile dont le centre est dans la bande déborde d'une demi-tuile et sa terre peut n'être que dans ce débord (lancement du 3 décembre 2026 : la partie 3
+a produit 8 283 tuiles pour 8 284 annoncées, la fabrication ne lisant que les polygones de sa bande). Une partie qui a **moins** de tuiles que le plan (sans terre à la fabrication) est publiée avec
+un avertissement dans le journal et `"ecart"` dans son `empreinte.json` : une tuile absente est de la mer ; une partie qui en a **plus** est refusée.
+
 **À savoir** : un trou d'AWS (des zéros là où la côte dit de la terre) est signalé dans le journal ("suspectes") sans arrêter la partie ; une tuile
 qu'AWS n'a pas (404) n'est pas publiée et est comptée ; les polygones d'OpenStreetMap sont ceux du jour du lancement (la côte bouge peu, un nouveau lancement refait tout).
 Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évités par un verrou autour des opérations de géométrie.

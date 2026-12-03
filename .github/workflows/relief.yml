@@ -23,6 +23,10 @@ on:
         description: Fabriquer et ranger sans rien envoyer à Cloudflare
         type: boolean
         default: false
+      parties:
+        description: "Ne refaire que ces parties, par exemple 3,1 (vide : toutes). 1 : la première, avec le manifeste, à refaire en dernier"
+        type: string
+        default: ""
 
 permissions:
   contents: read
@@ -40,6 +44,7 @@ jobs:
     timeout-minutes: 120
     outputs:
       matrice: ${{ steps.matrice.outputs.matrice }}
+      premiere: ${{ steps.matrice.outputs.premiere }}
     steps:
       - uses: actions/checkout@v7
         with:
@@ -60,9 +65,14 @@ jobs:
       - name: Planifier les parties
         run: python relief.py plan --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --sortie plan.json
 
+      # Toutes les parties, ou seulement celles de l'entrée "parties" (une reprise ne refait pas celles qui sont déjà en ligne).
       - name: Matrice des parties
         id: matrice
-        run: echo "matrice=$(python relief.py matrice plan.json)" >> "$GITHUB_OUTPUT"
+        env:
+          PARTIES: ${{ inputs.parties }}
+        run: |
+          echo "matrice=$(python relief.py matrice plan.json --parties "$PARTIES")" >> "$GITHUB_OUTPUT"
+          echo "premiere=$(python relief.py premiere plan.json --parties "$PARTIES")" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
         with:
@@ -122,7 +132,7 @@ jobs:
   premiere:
     needs: [plan, fabriquer]
     # Après toutes les autres parties (réussies, ou aucune à faire) : le manifeste ne cite que des Workers en ligne.
-    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.fabriquer.result == 'success' || needs.fabriquer.result == 'skipped') }}
+    if: ${{ !cancelled() && needs.plan.result == 'success' && needs.plan.outputs.premiere == 'oui' && (needs.fabriquer.result == 'success' || needs.fabriquer.result == 'skipped') }}
     runs-on: ubuntu-latest
     timeout-minutes: 330
     steps:
