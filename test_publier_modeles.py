@@ -2,6 +2,7 @@
 commune, manifeste renvoyé après chaque famille, échecs), l'entrée fixe des modèles et l'altitude d'ICON dans publier.py,
 le workflow modeles.yml, vent.yml, et la table des modèles du minuteur face au catalogue de l'atelier."""
 import argparse
+import base64
 import datetime as dt
 import json
 import os
@@ -86,8 +87,10 @@ class FakeCloudflare:
     activate() le fait servir. [ops] : chaque opération, dans l'ordre ("upload" ou "activate", Worker). [read] lit ce que
     servent les Workers, et lève un 404 pour le reste."""
 
-    def __init__(self, failing_upload=(), failing_activate=(), refused=(), served=None):
+    def __init__(self, failing_upload=(), failing_activate=(), refused=(), served=None, late=()):
+        """[late] : le PUT réussit, mais la réponse se perd (erreur rendue après la mise en ligne)."""
         self.ops, self.failing_upload, self.failing_activate = [], set(failing_upload), set(failing_activate)
+        self.late = set(late)
         self.refused = set(refused)
         self.served = {} if served is None else served
         self.manifests, self.new_flags, self._staged = [], {}, {}
@@ -117,6 +120,8 @@ class FakeCloudflare:
             self.served[publier.base_url(name, SUFFIX) + file] = value
             if file == pm.MANIFESTE:
                 self.manifests.append(value)
+        if name in self.late:
+            raise satellite_envoi.ErreurCloudflare(f"{name} : réponse perdue")
 
     def read(self, url):
         if url not in self.served:
@@ -308,6 +313,33 @@ def test_the_real_module_sends_every_file_but_headers_and_puts_the_headers_in_th
     assert "fin.e30.c" in put[2].decode() and "max-age=600" in put[2].decode()
 
 
+def test_the_log_gives_the_calls_and_the_upload_mode(tmp_path, suffix, capsys):
+    """Par paquets, puis fichier par fichier (jeton marqué wrangler_single_asset_uploads) : le mode, les appels avant et après,
+    et un avertissement d'Actions dans le second cas. Fichier par fichier, les envois partent en parallèle (satellite_envoi)."""
+    site = make_site(tmp_path / "site")
+    pm.publish(site, "ifs", options(tmp_path, sans_envoi=True), now=NOW)
+    folder = os.path.join(str(tmp_path / "envoi"), "mawsim-ifs-vent-fin1")
+    for single in (False, True):
+        claims = base64.urlsafe_b64encode(json.dumps({"wrangler_single_asset_uploads": single}).encode()).decode().rstrip("=")
+
+        def ouvrir(methode, url, entetes, corps, claims=claims):
+            if url.endswith("/assets-upload-session"):
+                hashes = [v["hash"] for v in json.loads(corps)["manifest"].values()]
+                return 200, json.dumps({"success": True, "result": {"jwt": f"a.{claims}.b", "buckets": [hashes[:7], hashes[7:]]}}).encode(), {}
+            return 201, json.dumps({"success": True, "result": {"jwt": "fin.e30.c"}}).encode(), {}
+        api = satellite_envoi.Api("jeton", "compte", ouvrir, pause=lambda s: None)
+        pm.Cloud(api).upload(folder, "mawsim-ifs-vent-fin1")
+        out = capsys.readouterr().out
+        assert "appels à l'API avant : 0" in out
+        if single:
+            assert "envoi fichier par fichier" in out and "::warning title=Envoi fichier par fichier::" in out
+            assert api.appels == 1 + 13  # la session, puis un appel par fichier
+            assert f"14 appels (total 14)" in out
+        else:
+            assert "envoi par paquets (2 paquets)" in out and "::warning" not in out
+            assert api.appels == 3 and "3 appels (total 3)" in out
+
+
 def test_families_not_yet_sent_keep_their_online_entry(tmp_path, suffix):
     old = make_site(tmp_path / "old", times=["2026-12-03T05:00Z", "2026-12-03T11:00Z"], run="2026-12-02T18:00Z", stamp=b"ancien")
     first = FakeCloudflare()
@@ -364,6 +396,26 @@ def test_an_activation_that_fails_after_another_takes_the_family_out(tmp_path, s
     assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=first.manifests[-1]) == 1
     assert "wind" not in second.manifests[-1]["layers"]
     assert "retirée du manifeste" in capsys.readouterr().out
+
+
+def test_a_lost_answer_after_every_put_keeps_the_new_family(tmp_path, suffix):
+    """Règle de H : l'erreur arrive, mais tous les Workers de la famille servent déjà la nouvelle empreinte : envoi gardé."""
+    old = make_site(tmp_path / "old", run="2026-12-02T18:00Z", stamp=b"ancien")
+    first = FakeCloudflare()
+    publish(old, tmp_path / "a", first)
+    second = FakeCloudflare(late={"mawsim-ifs-soleil-fin2"}, served=first.served)
+    assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=first.manifests[-1]) == 0
+    assert second.manifests[-1]["layers"]["sun"]["run"] == "2026-12-03T00:00Z"
+
+
+def test_a_lost_answer_on_a_first_put_takes_the_family_out(tmp_path, suffix):
+    """Le premier PUT a réussi malgré l'erreur, les autres n'ont pas été tentés : la famille mêlerait deux calculs."""
+    old = make_site(tmp_path / "old", run="2026-12-02T18:00Z", stamp=b"ancien")
+    first = FakeCloudflare()
+    publish(old, tmp_path / "a", first)
+    second = FakeCloudflare(late={"mawsim-ifs-soleil"}, served=first.served)
+    assert publish(make_site(tmp_path / "new"), tmp_path / "b", second, live=first.manifests[-1]) == 1
+    assert "sun" not in second.manifests[-1]["layers"]
 
 
 def test_a_first_activation_that_fails_keeps_the_online_entry(tmp_path, suffix):
@@ -533,6 +585,8 @@ def test_the_models_workflow_runs_one_model_alone_within_90_minutes():
     assert "inputs.calcul" in flow["run-name"]
     publish_step = next(step for step in job["steps"] if "publier_modeles.py" in step.get("run", ""))
     assert set(publish_step["env"]) == {"CLOUDFLARE_API_TOKEN", "CLOUDFLARE_ACCOUNT_ID", "CLOUDFLARE_SOUS_DOMAINE"}
+    # blake3 figé, installé ici seulement (vent.yml ne s'en sert pas).
+    assert '"blake3==1.0.8"' in scripts and "blake3" not in read("requirements.txt")
 
 
 def test_the_wind_workflow_writes_the_model_entries_and_the_icon_height():

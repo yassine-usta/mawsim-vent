@@ -301,9 +301,18 @@ class Cloud:
         def content(path):
             with open(paths[path], "rb") as data:
                 return data.read()
+        before, started = self.api.appels, time.time()
+        print(f"  {name} : {len(manifest)} fichiers décrits ; appels à l'API avant : {before}", flush=True)
         result = satellite_envoi.envoyer_fichiers(self.api, name, manifest, content)
-        print(f"  {name} : {len(manifest)} fichiers décrits, {result['envoyes']} envoyés ({result['octets'] / 1048576:.0f} Mio)",
-              flush=True)
+        # Envoi fichier par fichier (le jeton porte wrangler_single_asset_uploads) : satellite_envoi envoie alors en parallèle
+        # sous le plafond de 500 appels par 5 minutes, mais une famille de milliers de fichiers peut dépasser la durée du job.
+        # Le journal le montre dès le premier Worker.
+        mode = result["mode"] if result["mode"] == "fichier par fichier" else f"{result['mode']} ({result['paquets']} paquets)"
+        print(f"  {name} : {result['envoyes']} envoyés ({result['octets'] / 1048576:.0f} Mio), envoi {mode}, "
+              f"{self.api.appels - before} appels (total {self.api.appels}), {time.time() - started:.0f} s", flush=True)
+        if result["mode"] == "fichier par fichier":
+            print(f"::warning title=Envoi fichier par fichier::{name} : Cloudflare impose l'envoi fichier par fichier ; au plafond "
+                  "de 500 appels par 5 minutes, un modèle entier peut dépasser la durée du job.", flush=True)
         return result["jwt"]
 
     def activate(self, folder, name, token, nouveau):
@@ -456,15 +465,22 @@ def publish(site, key, options=None, cloud=None, live=None, read=publier.read_js
             except satellite_envoi.RefusJeton:
                 raise
             except satellite_envoi.ErreurCloudflare as error:
-                failures.append(family["layer"])
-                if switched or len(pending) < len(family["workers"]):
-                    print(f"{family['label']} : mise en ligne interrompue ({error}) après {switched} Worker(s) : retirée du "
-                          "manifeste (ses niveaux mêleraient deux calculs)", flush=True)
-                    current["layers"].pop(family["layer"], None)
-                    send_manifest(current)
+                # Comme pour le vent (couloir H) : un PUT a pu réussir malgré l'erreur (réponse perdue). Les empreintes que
+                # servent les Workers le disent.
+                now_served = [served(worker, read) for worker in pending]
+                if all(now_served) and len(pending) == len(family["workers"]):
+                    print(f"{family['label']} : erreur de mise en ligne ({error}), mais tous ses Workers servent déjà la "
+                          "nouvelle empreinte : envoi gardé", flush=True)
                 else:
-                    print(f"{family['label']} : mise en ligne refusée ({error}), rien n'a changé en ligne", flush=True)
-                continue
+                    failures.append(family["layer"])
+                    if switched or any(now_served) or len(pending) < len(family["workers"]):
+                        print(f"{family['label']} : mise en ligne interrompue ({error}) après {switched} Worker(s) : retirée "
+                              "du manifeste (ses niveaux mêleraient deux calculs)", flush=True)
+                        current["layers"].pop(family["layer"], None)
+                        send_manifest(current)
+                    else:
+                        print(f"{family['label']} : mise en ligne refusée ({error}), rien n'a changé en ligne", flush=True)
+                    continue
             activate_manifest(following, staged)
             current = following
             print(f"{family['label']} : en ligne, manifeste compris, en {time.time() - window:.1f} s", flush=True)

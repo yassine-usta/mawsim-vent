@@ -55,7 +55,8 @@ jobs:
 
       # Pas de wrangler : l'envoi passe par l'API de Cloudflare (satellite_envoi.py), octets puis mise en ligne.
       - name: Installer les dépendances
-        run: pip install --quiet -r requirements.txt
+        # blake3 (empreintes de l'envoi direct) seulement ici : vent.yml ne s'en sert pas. Même version que le satellite.
+        run: pip install --quiet -r requirements.txt "blake3==1.0.8"
 
       # Les indices du plus proche voisin et l'altitude du modèle (poids-modeles/modeles/) : calculés une fois, en quelques
       # secondes, puis gardés. Une nouvelle clé seulement quand leur contenu change (ICON-EU : coordonnées republiées,

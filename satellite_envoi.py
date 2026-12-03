@@ -248,6 +248,7 @@ def envoyer_fichiers(api, nom, manifeste, contenu):
     envoyes = octets = 0
     fin = jeton if not paquets else None
     seul = _jwt_claims(jeton or "").get("wrangler_single_asset_uploads") is True
+    nb_paquets = len(paquets)
     if seul:
         # Cloudflare demande un fichier par requête : comme wrangler, plusieurs à la fois (le nombre que dit le jeton, 50 au
         # plus), sous le plafond d'appels de l'Api.
@@ -285,4 +286,5 @@ def envoyer_fichiers(api, nom, manifeste, contenu):
         fin = resultat.get("jwt") or fin
     if not fin:
         raise ErreurCloudflare(f"{nom} : envoi fini sans jeton de fin")
-    return {"jwt": fin, "envoyes": envoyes, "octets": octets}
+    return {"jwt": fin, "envoyes": envoyes, "octets": octets,
+            "mode": "fichier par fichier" if seul else "par paquets", "paquets": nb_paquets}
