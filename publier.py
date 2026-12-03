@@ -37,9 +37,13 @@ Cloudflare (fichiers statiques des Workers, offre gratuite) : un Worker par fami
     fait envoyer. Si l'envoi d'une famille échoue (le vent
     compris), l'index publié garde son entrée en ligne, que son Worker sert encore : l'index ne cite jamais une heure
     absente, sauf pendant les minutes de l'envoi, et seulement des heures déjà passées.
-  - Familles faites une fois (par exemple un relief, dans son propre Worker, envoyé seulement quand on le refait) : leur
-    entrée d'index porte "kept": true, et chaque passage la reprend de l'index en ligne sans toucher à leur Worker.
-    Leur publication elle-même reste à écrire.
+  - Familles faites une fois : leur entrée d'index porte "kept": true, et un passage qui ne les a pas la reprend de
+    l'index en ligne sans toucher à leur Worker. L'altitude d'ICON (layers.height, "kind": "height", sans heure, Worker
+    mawsim-altitude) en est une : vent.yml la prépare à chaque passage (--altitude-icon, 42 tuiles), elle est vérifiée
+    sans heure (check_height), et son Worker n'est renvoyé que si elle a changé (même empreinte : pas d'envoi).
+  - Modèles fins (index["models"], entrées fixes de prepare.py --entrees-modeles) : publiés par leur propre passage
+    (publier_modeles.py, modeles.yml), jamais par celui-ci. Il leur ajoute seulement l'adresse de leur Worker d'index
+    ("base") quand leur manifeste répond avec une heure à venir, et retire les autres (add_models).
   - Variables d'environnement : CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID (lues par wrangler), et
     CLOUDFLARE_SOUS_DOMAINE (par exemple "exemple.workers.dev") pour les adresses des Workers. Aucune n'est écrite
     dans ce dépôt public.
@@ -92,6 +96,19 @@ def read_index(site):
         return None, f"index.json illisible ({error})"
 
 
+def check_height(site, label, entry, problems):
+    """Une famille sans heure (l'altitude, "kind": "height") : la première tuile de chaque niveau."""
+    template, levels = entry.get("path"), entry.get("levels")
+    if not template or not levels:
+        problems.append(f"{label} : chemin ou niveaux absents de l'index")
+        return
+    for level in levels:
+        path = os.path.join(site, *template.format(level=level["id"], row=level.get("first_row", 0),
+                                                   col=level.get("first_col", 0)).split("/"))
+        if not os.path.isfile(path):
+            problems.append(f"{label} : tuile absente au niveau {level['id']} ({os.path.relpath(path, site)})")
+
+
 def check_site(site):
     """Les défauts du site, en phrases ; liste vide s'il peut être publié."""
     index, problem = read_index(site)
@@ -104,7 +121,10 @@ def check_site(site):
         return ["index.json : layers n'est pas un objet"]
     check_family(site, "vent", index, problems)
     for key, entry in index["layers"].items():
-        check_family(site, key, entry, problems, index["levels"])
+        if isinstance(entry, dict) and entry.get("kind") == "height":
+            check_height(site, key, entry, problems)
+        else:
+            check_family(site, key, entry, problems, index["levels"])
     return problems
 
 
@@ -114,7 +134,8 @@ def check_site(site):
 # Le Worker de chaque famille, d'après sa place dans l'index (None : la racine, le vent). Les noms sont ceux des modules
 # de familles/ (test_publier.py vérifie que la table les suit). Une famille absente de la table prend sa clé d'index.
 WORKERS = {None: "vent", "air": "air", "sky": "ciel", "clouds": "nuages", "precipitation": "precipitations", "sun": "soleil",
-           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu"}
+           "dust": "poussiere", "uv": "uv", "sea": "eau", "current": "courants", "waves": "vagues", "fire": "feu",
+           "height": "altitude"}
 # Les familles d'un autre calcul que celui d'ICON (clés d'index), dont l'entrée en ligne est gardée quand le site ne les a
 # pas (carry_kept). Le nom vient du temps où GitHub Pages ne les recevait pas.
 CLOUDFLARE_SEUL = ("waves",)
@@ -123,7 +144,7 @@ CLOUDFLARE_SEUL = ("waves",)
 # les anciens : ses tuiles pas encore sur le téléphone rendent 404 jusqu'à l'index. Le vent, couche d'ouverture de la
 # carte, n'a plus que le temps de l'envoi de l'index (une vingtaine de secondes). Une famille absente de la liste (un
 # modèle ajouté) part la première.
-ORDRE_ENVOI = ("fire", "dust", "uv", "sun", "current", "sea", "waves", "sky", "clouds", "precipitation", "air", None)
+ORDRE_ENVOI = ("height", "fire", "dust", "uv", "sun", "current", "sea", "waves", "sky", "clouds", "precipitation", "air", None)
 ESSAIS_INDEX = 2  # envois de l'index après un échec, de deux essais de wrangler chacun : quatre essais en tout
 PREFIXE = "mawsim-"
 INDEX_WORKER = PREFIXE + "index"
@@ -388,6 +409,48 @@ def add_satellite(index, live, suffix, read=read_json):
         index.get("layers", {}).pop("satellite", None)
 
 
+MODELES_MANIFESTE = "manifeste.json"
+
+
+def model_has_future(manifest, now):
+    """Vrai si une famille du manifeste d'un modèle a encore une heure à venir."""
+    for entry in ((manifest or {}).get("layers") or {}).values():
+        try:
+            if not expired(entry, now):
+                return True
+        except AttributeError:
+            continue
+    return False
+
+
+def add_models(index, suffix, read=read_json, now=None, check=True):
+    """Les entrées fixes des modèles fins (index["models"], écrites par prepare.py --entrees-modeles) : chacune reçoit
+    l'adresse de son Worker d'index ("base", où l'app lit "latest" : manifeste.json), que publier_modeles.py tient à jour
+    à chaque passage du modèle (modeles.yml). Une entrée dont le manifeste ne répond pas (modèle jamais publié, Worker
+    injoignable) ou n'a plus d'heure à venir est retirée de l'index publié, et le journal le dit. [check] faux (essai sans
+    envoi) : l'adresse est écrite sans lire le manifeste."""
+    now = now or dt.datetime.now(dt.timezone.utc)
+    models = index.get("models")
+    if not isinstance(models, dict):
+        return
+    for key in list(models):
+        base = base_url(f"{PREFIXE}{key}-index", suffix)
+        if check:
+            try:
+                manifest = read(base + models[key].get("latest", MODELES_MANIFESTE))
+            except Exception as error:
+                print(f"Modèle {key} : manifeste illisible ({type(error).__name__}), entrée retirée de l'index", flush=True)
+                del models[key]
+                continue
+            if not model_has_future(manifest, now):
+                print(f"Modèle {key} : plus aucune heure à venir dans son manifeste, entrée retirée de l'index", flush=True)
+                del models[key]
+                continue
+        models[key] = {**models[key], "base": base}
+    if not models:
+        del index["models"]
+
+
 def wrangler_command(folder):
     name = "wrangler.cmd" if os.name == "nt" else "wrangler"
     return [os.path.join(DOSSIER_OUTILS, "node_modules", ".bin", name), "deploy", "--config", os.path.join(folder, "wrangler.json")]
@@ -527,6 +590,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
         add_satellite(index, live, suffix, read)
+    add_models(index, suffix, read, now, check=not options.sans_envoi)
     print_report(families, carried)
 
     if options.sans_envoi:

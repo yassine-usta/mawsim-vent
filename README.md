@@ -223,8 +223,33 @@ python prepare.py sortie --entrees-modeles tous --altitude-icon
 - Les tuiles sont encodées par plusieurs fils (`WRITERS`, au plus 8) : Pillow lâche le verrou de Python pendant l'encodage.
 
 Le format, les niveaux, le manifeste et la règle de l'API sont décrits dans la note du couloir A4 (`format-tuiles-a4.md`,
-hors du dépôt). Leur publication (un Worker `mawsim-<clé>-index` pour le manifeste et l'altitude, un par famille, deux de
-plus pour le niveau fin d'ECMWF et un pour celui de GFS) et leur lancement par le minuteur restent à brancher.
+hors du dépôt).
+
+**Publication** (`publier_modeles.py`, lancé par `.github/workflows/modeles.yml`, un passage par modèle qui prépare et
+publie dans le même job ; jamais par `vent.yml`) :
+
+- `mawsim-<clé>-index` sert le manifeste (une minute de cache) et l'altitude du modèle ; `mawsim-<clé>-<famille>` chaque
+  famille, et `mawsim-<clé>-<famille>-<suffixe>` un niveau servi à part (`"worker": "fin"`, niveau 4 de GFS) ou découpé
+  par lignes de tuiles (`"parts"`, `fin1` et `fin2` : niveau 3 d'ECMWF). 52 Workers en tout, chacun sous la garde de
+  15 000 fichiers au pas horaire de 78 h (essai `test_every_worker_stays_under_the_guard_at_78_hours`).
+- Chemins versionnés : une empreinte par famille, sur les fichiers de tous ses Workers ; ses tuiles sont rangées sous
+  `<empreinte>/` dans chacun, et la `base` de chaque niveau ou part se termine par l'empreinte. Adresse d'une tuile :
+  `base` (de la part qui contient sa ligne, sinon du niveau) suivie du `path` rempli, qui ne change pas.
+- Ordre : une famille (tous ses Workers), puis le manifeste renvoyé aussitôt ; le soleil d'abord, le vent en dernier.
+  L'empreinte précédente n'est pas gardée (elle doublerait les fichiers de chaque Worker) : entre l'envoi d'une famille et
+  celui du manifeste, une vingtaine de secondes plus la minute de cache, ses anciennes tuiles répondent 404, et l'app relit
+  le manifeste. Les familles pas encore envoyées gardent leur entrée en ligne (si elle a une heure à venir).
+- Échecs : une famille au-delà de la garde n'est pas envoyée, elle seule ; une famille dont l'envoi échoue garde son entrée
+  en ligne, sauf si une partie de ses Workers sert déjà la nouvelle empreinte (elle sort alors du manifeste) ; un
+  manifeste qui ne part pas arrête le passage. Toute famille en échec fait finir le passage en échec.
+- Une famille dont tous les Workers servent déjà l'empreinte (`empreinte.json`) n'est pas renvoyée.
+- Envoi par wrangler, comme le vent : chaque passage remplace toutes les tuiles d'un modèle, l'envoi direct du satellite
+  (qui n'envoie que les fichiers neufs) n'y gagnerait rien.
+- `index.json` n'est jamais écrit par ces passages : son entrée fixe `models.<clé>` reçoit sa `base` (l'adresse de
+  `mawsim-<clé>-index`) au passage du vent, par `publier.add_models`, seulement si le manifeste répond avec une heure à venir.
+
+Essai à blanc : `python publier_modeles.py SITE --modele ifs --sans-envoi` range les Workers dans `cloudflare-envoi/` et
+écrit le nombre de fichiers de chacun face à la garde. Essais : `test_publier_modeles.py`.
 
 ## Lire une tuile
 
@@ -695,9 +720,10 @@ si son Worker sert déjà l'empreinte voulue, disposition comprise (`DISPOSITION
 Worker rangé à l'ancienne est renvoyé) : l'index publié ne cite donc que des tuiles que les Workers servent, hors des
 minutes de l'envoi. Le trou ne persiste que si le job est coupé entre les deux, et seulement jusqu'au passage suivant.
 
-Familles faites une fois (par exemple un relief) : elles auront leur propre Worker, envoyé seulement quand on les
-refait. Leur entrée d'index porte `"kept": true`, et chaque passage la reprend de l'index en ligne sans toucher à leur
-Worker. Leur publication elle-même reste à écrire avec leur couloir.
+Familles faites une fois : leur entrée d'index porte `"kept": true`, et un passage qui ne les a pas la reprend de l'index
+en ligne sans toucher à leur Worker. L'altitude d'ICON (`layers.height`, `"kind": "height"`, Worker `mawsim-altitude`) en
+est une : `vent.yml` la prépare à chaque passage (`--altitude-icon`, 42 tuiles), `check_height` la vérifie sans heure, et
+son Worker n'est renvoyé que si elle a changé (même empreinte, pas d'envoi).
 
 Rien de propre au compte n'est écrit dans ce dépôt. Le job lit trois secrets (`CLOUDFLARE_API_TOKEN`,
 `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_SOUS_DOMAINE`, ce dernier sous la forme `exemple.workers.dev`) et la variable
@@ -750,6 +776,20 @@ l'un ne retient pas l'autre ; le tour la relance à la fin pour qu'elle reste da
 attente ou en cours et qu'aucun n'a commencé depuis 25 minutes, **quel que soit son déclencheur** (la planification de GitHub, gardée telle quelle en
 secours, comprise) : les deux voies ne se doublent pas. Hors fenêtre, aucune requête n'est faite. Sans `WORKFLOW_STATIONS`, le minuteur ne touche
 pas aux stations. Le lancement n'a pas d'entrée (`{"ref": "main"}`) ; le jeton est le même que celui de `vent.yml`. Essais : `minuteur.test.mjs`.
+
+**Les modèles fins** : le minuteur lance aussi `modeles.yml` (variable `WORKFLOW_MODELES`), une décision par modèle
+(`deciderModele`), séparée de celles de `vent.yml`, `stations.yml` et `satellite.yml` et d'un modèle à l'autre. Il lit le
+`latest.json` de chaque jeu (six, avec le complément de GFS) et les passages de `modeles.yml` des 30 dernières heures (40 au
+plus, en une requête). Un modèle part quand le dernier de ses calculs pris qui soit complet (ICON-EU : ses calculs
+principaux ; un calcul en cours : celui d'avant) est plus récent que celui de son dernier passage réussi, lu dans le titre
+(`Modèles, ifs 2026-12-03T00:00Z`) : un passage ne réussit que si toutes ses familles et son manifeste sont en ligne. Le
+manifeste lui-même n'est pas lu : un Worker ne lit pas un autre Worker par workers.dev (erreur 1042), et une liaison de
+service vers un Worker de modèle pas encore créé ferait échouer l'envoi du minuteur. Mêmes garde-fous que le vent (pas de
+second passage du même modèle en cours, deux essais par calcul, 30 minutes entre deux), un calcul figé (plus vieux que deux
+cycles plus son délai de parution) n'est pas lancé, et un passage sauté (Cloudflare pas allumé) n'est relancé qu'une fois
+par heure. GFS dont le complément (`ncep_gfs025`) est en retard part avec la clé `gfs <calcul> sans complément`, puis repart
+en entier quand le complément est complet. Un tour où tout part à la fois (vent, stations, satellite, cinq modèles) fait 21
+sous-requêtes sur les 50 permises (essai).
 
 ## Essayer sur son ordinateur
 
