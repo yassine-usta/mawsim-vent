@@ -474,6 +474,10 @@ de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en lign
 `repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
 le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée
 `layers.satellite` retirée de l'index jusqu'à ce qu'il soit de nouveau nourri). Les deux états présents : rien n'est vidé.
+L'entrée `diagnostic` (fausse par défaut) écrit au journal la structure seule du premier fichier H40B téléchargé : dimensions,
+variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` les valeurs manquantes, le minimum, le maximum
+et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
+Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.
 
 **La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
 (collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la

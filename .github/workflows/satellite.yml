@@ -18,6 +18,10 @@ on:
         description: Repartir de zéro le Worker dont etat.json manque (l'autre garde tout ; sans l'état du principal, le fond de ciel clair repart aussi de zéro)
         type: boolean
         default: false
+      diagnostic:
+        description: Écrire au journal la structure seule du premier fichier de pluie H40B téléchargé (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis continuer normalement
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -65,10 +69,12 @@ jobs:
         run: |
           echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
           set --
-          if [ "$REPARTIR" = "true" ]; then set -- --repartir; fi
+          if [ "$REPARTIR" = "true" ]; then set -- "$@" --repartir; fi
+          if [ "$DIAGNOSTIC" = "true" ]; then set -- "$@" --diagnostic; fi
           python satellite.py passage --dossier satellite-envoi --jeton jeton-eumetsat/jeton.bin "$@"
         env:
           REPARTIR: ${{ inputs.repartir }}
+          DIAGNOSTIC: ${{ inputs.diagnostic }}
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}

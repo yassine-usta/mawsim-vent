@@ -43,6 +43,7 @@ import satellite_calcul as calc
 import satellite_envoi as envoi
 import satellite_eumetsat as eumetsat
 import satellite_lecture as lecture
+import satellite_pluie as pluie
 
 WORKER_PRINCIPAL = "mawsim-satellite"
 WORKER_FIN = "mawsim-satellite-fin"
@@ -779,6 +780,19 @@ def write_output(name, value):
             out.write(f"{name}={value}\n")
 
 
+def once_describe(log):
+    """Le diagnostic de structure du premier fichier H40B téléchargé dans ce passage (entrée diagnostic de satellite.yml),
+    pas des suivants (images rattrapées)."""
+    done = [False]
+
+    def describe(data):
+        if not done[0]:
+            done[0] = True
+            pluie.describe(data, log)
+
+    return describe
+
+
 def run_pass(args, log=print, clock=utc_now):
     """Un passage. [clock] : l'heure UTC (datetime), passée jusqu'au calcul du temps qui reste avant l'image suivante."""
     now = clock()
@@ -843,7 +857,8 @@ def run_pass(args, log=print, clock=utc_now):
         rain_reader = None
     else:
         connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
-        rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last)  # noqa: E731
+        describe = once_describe(log) if getattr(args, "diagnostic", False) else None
+        rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last, describe=describe)  # noqa: E731
     t2m_url = index_url(suffix)
     image_started = time.time()
     done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available))
@@ -976,7 +991,8 @@ def run_trial(args, log=print):
     started = time.time()
     latest = {layer: lecture.latest_time(layer=layer) for layer in (lecture.INFRAROUGE, lecture.VISIBLE)}
     visible = visible_state(moment, lecture.VISIBLE in lecture.expected_layers(latest), latest[lecture.VISIBLE])
-    rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log)
+    rain = eumetsat.read_rain(moment, eumetsat.Connexion.from_env(), log,
+                              describe=once_describe(log) if getattr(args, "diagnostic", False) else None)
     levels, rain_ok, new_knots, durations = compute_image(moment, t2m, read_knot, rain=rain, visible=visible, log=log)
     files, writing = write_tiles(moment, levels, os.path.join(args.dossier, "tuiles"))
     for (name, knot), values in new_knots.items():
@@ -1003,6 +1019,9 @@ def main(argv=None):
                         "sans l'état de ses Workers (entrée repartir de satellite.yml)")
     parser.add_argument("--jeton", help="passage : fichier du jeton du Data Store gardé d'un passage à l'autre (chiffré, cache "
                         "d'Actions) ; hors du dossier de travail, qui est vidé")
+    parser.add_argument("--diagnostic", action="store_true", help="écrire au journal la structure seule du premier fichier "
+                        "H40B téléchargé (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis "
+                        "continuer normalement (entrée diagnostic de satellite.yml)")
     parser.add_argument("--attente", type=float, default=ATTENTE)
     parser.add_argument("--heure", help="essai : l'heure nominale de l'image (UTC)")
     parser.add_argument("--fond", help="essai : dossier du fond de ciel clair (gardé d'un essai à l'autre)")
