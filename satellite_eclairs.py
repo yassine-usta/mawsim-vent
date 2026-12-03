@@ -210,6 +210,12 @@ def red_of(counts):
 def read_lightning(moment, connexion, log=print, opener=_open):
     """Les éclairs de l'image [moment], somme des fenêtres [H - 10, H] et [H, H + 10] : {niveau : nombre de flashs} ou None
     (un des deux fichiers pas encore au Data Store, ou illisible ; l'image attend un passage suivant). Jamais d'exception."""
+    counts = read_lightning_counts(moment, connexion, log, opener)
+    return lightning_levels(counts) if counts is not None else None
+
+
+def read_lightning_counts(moment, connexion, log=print, opener=_open):
+    """Comme read_lightning, mais les nombres par pixel de FCI (avant le report sur les niveaux), ou None."""
     if connexion is None:
         return None
     parts = []
@@ -227,7 +233,31 @@ def read_lightning(moment, connexion, log=print, opener=_open):
         except ProduitIllisible as error:
             log(f"  éclairs : {error}")
             return None
-    return lightning_levels(add_counts(*parts))
+    return add_counts(*parts)
+
+
+def flip_counts(counts, east_west=False, north_south=False):
+    """Les mêmes éclairs retournés sur la grille de FCI (contrôle de l'orientation)."""
+    out = {}
+    for key, value in counts.items():
+        row, col = divmod(key, FCI_N)
+        row = FCI_N - 1 - row if north_south else row
+        col = FCI_N - 1 - col if east_west else col
+        out[row * FCI_N + col] = value
+    return out
+
+
+def lightning_orientation(counts, temperature, threshold=-30.0, level=1):
+    """L'accord des éclairs avec les sommets froids de l'infrarouge (passage diagnostic), dans les quatre orientations : part
+    des points du niveau [level] où il y a des éclairs et dont la température de brillance (°C, grille du niveau) est sous
+    [threshold]. Les éclairs naissent sous les nuages d'orage, aux sommets froids : la bonne orientation l'emporte."""
+    out = {}
+    for label, ew, ns in (("tel quel", False, False), ("est-ouest retourné", True, False),
+                          ("nord-sud retourné", False, True), ("les deux retournés", True, True)):
+        field = lightning_levels(flip_counts(counts, ew, ns), levels=(level,))[level]
+        lit = (field > 0) & np.isfinite(temperature)
+        out[label] = float((temperature[lit] < threshold).mean()) if lit.any() else float("nan")
+    return out
 
 
 # ---------------------------------------------------------------------------------------------------------------------
