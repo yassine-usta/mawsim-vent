@@ -325,6 +325,80 @@ Worker de 14 190 fichiers.
 Essai : `python prepare.py sortie --limit 2 --familles vagues` (deux heures, une demi-minute plus le téléchargement) ; essais sans réseau :
 `python -m pytest test_vagues.py`.
 
+## Le relief
+
+`relief.py` fabrique **une fois** les tuiles d'altitude de la **terre seule** que l'application ombre (couche "hillshade" de MapLibre) :
+les Terrain Tiles d'AWS qu'elle lisait jusqu'ici contiennent aussi les fonds marins (ETOPO1 et d'autres), ombrés comme des montagnes, et la
+mer paraissait en relief. Ce n'est pas une famille de tuiles du calcul d'ICON : elle ne change pas d'un passage à l'autre, se fait par le
+workflow `relief.yml` (lancé à la main, sans calendrier) et vit dans ses propres Workers.
+
+**Comment, tuile par tuile** (même grille qu'AWS : `z/x/y`, 256 pixels, Mercator, codage Terrarium `altitude = R x 256 + G + B / 256 - 32768`) :
+
+1. la tuile d'AWS ;
+2. la part de terre de chaque pixel, dans les polygones de terre d'OpenStreetMap (osmdata.openstreetmap.de, licence ODbL, mention
+   "(c) contributeurs OpenStreetMap"), les mêmes côtes que le fond de carte (OpenFreeMap) : dessinés à 4 x 4 fois la taille puis moyennés, le
+   bord de côte est fondu au pixel près ;
+3. altitude publiée = part de terre x altitude d'AWS : la **mer à 0 m** (plate : l'ombrage n'y trace rien), la terre telle quelle, **y compris
+   sous le niveau de la mer** (une dépression intérieure vers -17 m, la mer Morte vers -430 m). Une terre plus basse que `LOWEST_LAND` (-450 m,
+   sous la rive de la mer Morte) est un fond marin qui a débordé sur un pixel côtier : elle passe à 0 m.
+
+Une tuile qui n'a que de la mer **n'est pas publiée**. Pourquoi 0 m plutôt qu'un trou : MapLibre ne sait pas ombrer un pixel "absent" ; 0 m est
+plat, sans ombre. Planches (couloirs/planches/a8-relief/) : AWS tel quel contre mer à 0 m avec masque dur, puis avec bord fondu (retenu), sur une
+côte basse et une île montagneuse ; une dépression intérieure reste telle quelle.
+
+**Le trait de côte** (mesuré le 2 décembre 2026, 10 côtes du monde, aux zooms 8, 9 et 10 ; écart moyen de la côte à celle des polygones complets
+d'OpenStreetMap, en pixels de tuile, médiane et pire cas) :
+
+| Source | Zoom 8 | Zoom 9 | Zoom 10 |
+|---|---|---|---|
+| OpenStreetMap simplifié (24 Mo, pour les zooms 0 à 9) | 0,16 px (74 m), pire 0,27 | 0,26 px (62 m), pire 0,33 | 0,43 px (53 m), pire 0,52 |
+| Natural Earth 10 m | 0,84 px (401 m), pire 2,2 | 1,6 px (386 m), pire 6,8 | 2,8 px (315 m), pire 7,6 |
+| masque au douzième de degré (`masque-mer.png`) | 3,2 px (1,6 km), pire 12 | 5,4 px (1,2 km), pire 60 | 6,0 px (0,7 km), pire 41 |
+
+Natural Earth et le masque de `masque_mer.py` sont trop grossiers dès le zoom 8. Les polygones **simplifiés** d'OpenStreetMap suffisent aux zooms 0 à 9
+(moins d'un tiers de pixel d'écart) ; le zoom 10 lit les polygones **complets** (950 Mo, 850 000 polygones, lus en 15 s).
+**Les lacs** : pour OpenStreetMap un lac est de la terre (seule la côte compte) et AWS les donne plats, à leur altitude (vérifié sur les dix plus grands :
+Supérieur 179 m, Michigan et Huron 175 m, Baïkal 449 m, Victoria 1134 m...), sans fonds : ils restent tels quels. La mer Noire, la mer d'Azov, la mer
+Baltique et la **mer Caspienne** sont des côtes pour OpenStreetMap : de la mer, à 0 m (la Caspienne est à -28 m, la côte y fait une marche de 28 m).
+
+**La couverture** (`LAYERS`, de la plus grossière à la plus fine ; une tuile n'est publiée que si elle touche de la terre) :
+
+| Couche | Zooms | Zone | Tuiles de terre | Workers |
+|---|---|---|---|---|
+| monde | 0 à 7 | monde | 11 664 | 1 |
+| monde sauf l'Antarctique | 8 | de 60 S à 85 N | 16 688 (30 574 avec la glace) | 2 |
+| europe, Afrique du Nord, Moyen-Orient | 9 | de 25 O à 65 E, de 10 à 72 N | 11 466 | 1 |
+| Méditerranée, Maghreb, Proche-Orient | 10 | de 18 O à 62 E, de 14 à 48 N | 20 316 | 2 |
+
+Soit **60 134 fichiers dans 6 Workers**, au plus 14 500 chacun (garde de 15 000, `MAX_FILES`) : `mawsim-relief` (zooms 0 à 7, et le manifeste),
+`mawsim-relief-2` et `-3` (zoom 8, deux bandes de latitude), `-4` (zoom 9), `-5` et `-6` (zoom 10, deux bandes). Une vingtaine de Workers sont déjà pris sur
+les 100 du compte. Tailles mesurées sur des tuiles prises au hasard : 42 Ko au zoom 2, 22 au 5, 35 au 7, 50 au 8, 69 au 9, 53 au 10 ; soit environ
+**3,2 Go** en tout. Une tuile prend 0,75 s à lire chez AWS (douze fils en parallèle) et 13 à 22 ms de calcul : une partie de 10 000 tuiles, environ un quart d'heure.
+Le monde entier au zoom 9 coûterait 116 150 tuiles (8 Workers de plus), au zoom 10 des centaines de milliers : ces zooms ne sont publiés que pour des zones
+(une ligne de `LAYERS` de plus). **Au-delà de ce qui est publié**, l'app agrandit : hors de toute partie (zoom plus fin, région non couverte), elle lit la tuile
+du zoom plus grossier qui la couvre et en agrandit un morceau en interpolant les altitudes ; dans la zone d'une partie, une tuile absente est de la mer, plate.
+
+**Les parties** : `python relief.py plan` compte les tuiles de terre de chaque couche et les range en parties d'au plus `MAX_FILES` fichiers, par zooms puis
+par bandes de latitude aux bords de tuiles. Une tuile est de la partie dont les zooms contiennent le sien et dont les bornes contiennent **son centre**
+(ouest et sud inclus, est et nord exclus) : la même règle côté atelier (`in_part`) et côté application, essayée sur 7 101 tuiles qui lui sont données
+(`python relief.py partage`, `app/src/test/resources/relief/partage.json`).
+
+**Le manifeste** `relief.json`, servi par `mawsim-relief` : le codage, la taille des tuiles, les zooms, et pour chaque partie son adresse, ses zooms et ses bornes.
+L'index n'en porte qu'une **entrée fixe**, `layers.relief` (`kind`, `base`, `latest`, `source`, `kept`), que `publier.py` (`add_relief`) écrit quand le manifeste répond et
+reprend de l'index en ligne sinon, comme `layers.stations` : aucun calcul d'ICON ne refait le relief, et l'app garde les tuiles d'AWS tant que l'entrée manque.
+Contrat pour l'app : `couloirs/format-relief-a8.md`.
+
+**Le workflow** `relief.yml` (à la main) : `plan` lit les polygones et écrit `plan.json` ; `fabriquer` fabrique et publie chaque partie sauf la première, en parallèle ;
+`premiere` fabrique et publie `mawsim-relief` et son manifeste **en dernier** : l'app ne voit le manifeste qu'une fois toutes les autres parties en ligne.
+`relief_publier.py` range une partie comme les autres familles (liens durs, `_headers`, `empreinte.json` : une partie déjà servie à l'identique n'est pas renvoyée),
+vérifie son compte de fichiers contre le plan et la règle de partage, refuse une partie hors de la garde de fichiers ou de taille.
+Un passage d'essai sur une petite zone, sans rien envoyer : `python relief.py essai --sortie S --bornes OUEST SUD EST NORD --zooms 0 10 --simplifies DOSSIER`.
+Dépendances : `requirements-relief.txt` (shapely, pyshp). Essais sans réseau : `python -m pytest test_relief.py`.
+
+**À savoir** : un trou d'AWS (des zéros là où la côte dit de la terre) est signalé dans le journal ("suspectes") sans arrêter la partie ; une tuile
+qu'AWS n'a pas (404) n'est pas publiée et est comptée ; les polygones d'OpenStreetMap sont ceux du jour du lancement (la côte bouge peu, un nouveau lancement refait tout).
+Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évités par un verrou autour des opérations de géométrie.
+
 ## Le feu
 
 `feu.py` ajoute la famille `f/` : le danger de feu, donné par l'indice forêt-météo (FWI, "Fire Weather
@@ -450,6 +524,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 |--------|---------|
 | `mawsim-index` | `index.json` |
 | `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, aux mêmes chemins que sur Pages (`t/...`, `a/...`) |
+| `mawsim-relief`, `mawsim-relief-2` à `-6` | le relief de la terre seule (`relief.py`, `relief.yml`), fait une fois : tuiles `z/x/y.png` et manifeste `relief.json` |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
