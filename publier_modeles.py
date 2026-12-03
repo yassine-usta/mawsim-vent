@@ -273,6 +273,11 @@ def fetch_live(key, suffix, read=publier.read_json, tries=2, pause=time.sleep):
     raise ManifesteIllisible(f"manifeste en ligne de {key} illisible après {tries} lectures")
 
 
+# Paquets envoyés à la fois pour un Worker (satellite_envoi.envoyer_fichiers) : comme wrangler. Les premiers envois réels (3
+# décembre 2026) passaient un paquet après l'autre à 2 à 5 Mio/s : 10 minutes d'envoi pour GFS, 8 pour ECMWF.
+PAQUETS_SIMULTANES = 3
+
+
 class Cloud:
     """L'envoi en deux temps d'un Worker de fichiers statiques, par satellite_envoi : [upload] envoie les octets d'un dossier
     d'envoi (public/, sans _headers, qui va dans la configuration) et rend le jeton de fin ; [activate] met en ligne."""
@@ -303,7 +308,7 @@ class Cloud:
                 return data.read()
         before, started = self.api.appels, time.time()
         print(f"  {name} : {len(manifest)} fichiers décrits ; appels à l'API avant : {before}", flush=True)
-        result = satellite_envoi.envoyer_fichiers(self.api, name, manifest, content)
+        result = satellite_envoi.envoyer_fichiers(self.api, name, manifest, content, PAQUETS_SIMULTANES)
         # Envoi fichier par fichier (le jeton porte wrangler_single_asset_uploads) : satellite_envoi envoie alors en parallèle
         # sous le plafond de 500 appels par 5 minutes, mais une famille de milliers de fichiers peut dépasser la durée du job.
         # Le journal le montre dès le premier Worker.

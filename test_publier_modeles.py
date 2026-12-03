@@ -340,6 +340,40 @@ def test_the_log_gives_the_calls_and_the_upload_mode(tmp_path, suffix, capsys):
             assert api.appels == 3 and "3 appels (total 3)" in out
 
 
+def test_buckets_go_three_at_a_time_and_the_final_token_comes_from_the_201(tmp_path, suffix):
+    """Paquets simultanés (PAQUETS_SIMULTANES, comme wrangler) : chaque fichier part une fois, et le jeton de fin est celui
+    de la réponse 201, même si une réponse 202 arrive après elle."""
+    import threading
+    import time as clock
+    site = make_site(tmp_path / "site")
+    pm.publish(site, "ifs", options(tmp_path, sans_envoi=True), now=NOW)
+    folder = os.path.join(str(tmp_path / "envoi"), "mawsim-ifs-vent")
+    sent, lock, busy = [], threading.Lock(), {"now": 0, "max": 0}
+
+    def ouvrir(methode, url, entetes, corps):
+        if url.endswith("/assets-upload-session"):
+            hashes = [v["hash"] for v in json.loads(corps)["manifest"].values()]
+            return 200, json.dumps({"success": True, "result": {"jwt": "a.e30.b", "buckets": [hashes[i::4] for i in range(4)]}}).encode(), {}
+        with lock:
+            busy["now"] += 1
+            busy["max"] = max(busy["max"], busy["now"])
+            sent.append(corps)
+            order = len(sent)
+        clock.sleep(0.05)
+        with lock:
+            busy["now"] -= 1
+        if order == 1:  # le premier paquet servi rend le 201 (dans ce faux serveur), les autres un 202 avec un autre jeton
+            return 201, json.dumps({"success": True, "result": {"jwt": "fin.e30.vrai"}}).encode(), {}
+        return 202, json.dumps({"success": True, "result": {"jwt": "intermediaire.e30.x"}}).encode(), {}
+    api = satellite_envoi.Api("jeton", "compte", ouvrir, pause=lambda s: None)
+    token = pm.Cloud(api).upload(folder, "mawsim-ifs-vent")
+    assert token == "fin.e30.vrai"
+    assert len(sent) == 4 and busy["max"] == pm.PAQUETS_SIMULTANES
+    listed = pm.Cloud.listing(folder)
+    names = sum(body.count(b'filename="') for body in sent)
+    assert names == len(listed)  # chaque fichier dans un seul paquet
+
+
 def test_families_not_yet_sent_keep_their_online_entry(tmp_path, suffix):
     old = make_site(tmp_path / "old", times=["2026-12-03T05:00Z", "2026-12-03T11:00Z"], run="2026-12-02T18:00Z", stamp=b"ancien")
     first = FakeCloudflare()

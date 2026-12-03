@@ -13,6 +13,7 @@ rayonnement) est laissée et notée au journal ; un modèle qui échoue ne retie
 import concurrent.futures
 import dataclasses
 import datetime as dt
+import itertools
 import json
 import math
 import os
@@ -20,7 +21,6 @@ import shutil
 import time
 
 import numpy as np
-from PIL import Image
 
 import grilles
 import lecture_natif
@@ -168,12 +168,14 @@ class Layout:
         return self.model.tiles(level, self.zone)
 
 
-WRITERS = min(8, os.cpu_count() or 2)  # fils qui encodent les PNG : Pillow lâche le verrou de Python pendant l'encodage
+WRITERS = outils.WRITERS  # fils qui encodent les PNG, partagés avec ICON (outils.writer_pool)
+# Heures en cours à la fois : pendant qu'une heure encode ses tuiles, la suivante se lit (téléchargement, décodage) et se
+# regrille. La première heure passe seule (indices, caches) ; les tuiles sont les mêmes octets. Mesuré le 3 décembre 2026.
+HOURS_IN_FLIGHT = 2
 
 
 def save_tile(rgb, path):
-    Image.fromarray(rgb[::-1], "RGB").save(path, optimize=True)  # ligne 0 : le sud ; le nord en haut
-    return os.path.getsize(path)
+    return outils.save_png(rgb, path)
 
 
 def write_family(layout, folder, fields, peaks, channels):
@@ -181,32 +183,32 @@ def write_family(layout, folder, fields, peaks, channels):
     moyenne aux niveaux larges, pour les rafales), [channels(*champs)] rend les trois octets par point (la fonction de
     la famille, appelée au facteur 1 : les champs sont déjà à la maille du niveau). Rend (tuiles, octets).
 
-    Les PNG sont encodés par WRITERS fils (les mêmes octets qu'un seul : l'encodage ne dépend que de l'image)."""
+    Les PNG sont encodés par les fils partagés du passage (outils.writer_pool), les mêmes octets qu'un seul fil."""
     window = layout.window
     jobs = []
-    with concurrent.futures.ThreadPoolExecutor(WRITERS) as pool:
-        for level in layout.levels:
-            factor = layout.factor(level)
-            if window.row % factor or window.col % factor:
-                raise grilles.GridError(f"fenêtre {window} mal alignée sur le niveau {level}")
-            level_fields = [grilles.coarsen(field, factor, peak, periodic=window.is_global)
-                            for field, peak in zip(fields, peaks)]
-            layers = channels(*level_fields)
-            if window.is_global:  # la colonne du méridien 180, égale à celle du -180
-                layers = [np.concatenate([a, a[:, :1]], axis=1) for a in layers]
-            row0, col0 = window.row // factor, window.col // factor
-            height, width = layers[0].shape
-            first_row, last_row, first_col, last_col = layout.tiles(level)
-            os.makedirs(os.path.join(folder, str(level)), exist_ok=True)
-            for row in range(first_row, last_row + 1):
-                for col in range(first_col, last_col + 1):
-                    r, c = row * modeles.CELLS - row0, col * modeles.CELLS - col0
-                    if r < 0 or c < 0 or r + modeles.CELLS >= height or c + modeles.CELLS >= width:
-                        raise grilles.GridError(f"tuile {level}/{row}-{col} hors de la fenêtre {window}")
-                    part = (slice(r, r + modeles.CELLS + 1), slice(c, c + modeles.CELLS + 1))
-                    rgb = np.dstack([layer[part] for layer in layers])
-                    jobs.append(pool.submit(save_tile, rgb, os.path.join(folder, str(level), f"{row}-{col}.png")))
-        sizes = [job.result() for job in jobs]
+    pool = outils.writer_pool()
+    for level in layout.levels:
+        factor = layout.factor(level)
+        if window.row % factor or window.col % factor:
+            raise grilles.GridError(f"fenêtre {window} mal alignée sur le niveau {level}")
+        level_fields = [grilles.coarsen(field, factor, peak, periodic=window.is_global)
+                        for field, peak in zip(fields, peaks)]
+        layers = channels(*level_fields)
+        if window.is_global:  # la colonne du méridien 180, égale à celle du -180
+            layers = [np.concatenate([a, a[:, :1]], axis=1) for a in layers]
+        row0, col0 = window.row // factor, window.col // factor
+        height, width = layers[0].shape
+        first_row, last_row, first_col, last_col = layout.tiles(level)
+        os.makedirs(os.path.join(folder, str(level)), exist_ok=True)
+        for row in range(first_row, last_row + 1):
+            for col in range(first_col, last_col + 1):
+                r, c = row * modeles.CELLS - row0, col * modeles.CELLS - col0
+                if r < 0 or c < 0 or r + modeles.CELLS >= height or c + modeles.CELLS >= width:
+                    raise grilles.GridError(f"tuile {level}/{row}-{col} hors de la fenêtre {window}")
+                part = (slice(r, r + modeles.CELLS + 1), slice(c, c + modeles.CELLS + 1))
+                rgb = np.dstack([layer[part] for layer in layers])
+                jobs.append(pool.submit(save_tile, rgb, os.path.join(folder, str(level), f"{row}-{col}.png")))
+    sizes = [job.result() for job in jobs]
     return len(sizes), sum(sizes)
 
 
@@ -630,7 +632,10 @@ def prepare_model(ctx, model, log=print):
         + f", zone {zone_entry(zone)}.")
     done = {name: [] for name in families}
     tiles = weight = downloaded = 0
-    for valid, origin in planned:
+
+    def one_hour(valid, origin):
+        """Une heure : (familles écrites {nom: (tuiles, octets)}, octets lus, secondes), ou None si elle est illisible
+        (sauf la première, qui arrête le modèle)."""
         hour_started = time.time()
         stem = os.path.join(ctx.work, f"{model.dataset}-{origin:%Y%m%d%H}-{valid:%Y%m%d%H}")
         local = stem + ".blocs.npz" if ctx.keep_files else None
@@ -651,7 +656,7 @@ def prepare_model(ctx, model, log=print):
             if valid == planned[0][0]:
                 raise
             log(f"  {valid:%d/%m %H h} : heure illisible ({error}), laissée")
-            continue
+            return None
         # Une heure par fenêtre : la première lit et regrille (NativeReader), les autres reprennent les mêmes valeurs
         # natives avec leurs indices (View) ; rien n'est lu deux fois.
         hours = [Hour([(reader if i == 0 and not model.split else View(reader, grids[i]), kinds)
@@ -665,15 +670,26 @@ def prepare_model(ctx, model, log=print):
             got = sum(reader.downloaded for reader, _, _ in readers)
             for hour in hours:
                 hour.close()
-        downloaded += got
-        for name, (count, size) in written.items():
-            done[name].append(valid)
-            tiles, weight = tiles + count, weight + size
-        left = [name for name in families if name not in written]
-        log(f"  {valid:%d/%m %H h} : {sum(c for c, _ in written.values())} tuiles, "
-            f"{sum(s for _, s in written.values()) / 1024:.0f} Ko, {got / 1048576:.1f} Mo lus, "
-            f"{time.time() - hour_started:.0f} s ({time.time() - started:.0f} s en tout)"
-            + (f", laissées : {', '.join(left)}" if left else ""))
+        return written, got, time.time() - hour_started
+
+    # La première heure seule (elle arrête le modèle si elle est illisible), puis HOURS_IN_FLIGHT heures à la fois :
+    # pendant qu'une heure encode ses tuiles, la suivante se lit et se regrille. Les résultats arrivent dans l'ordre.
+    first = [one_hour(*planned[0])] if planned else []
+    with concurrent.futures.ThreadPoolExecutor(max(1, HOURS_IN_FLIGHT), thread_name_prefix="heure") as pool:
+        results = itertools.chain(first, pool.map(lambda item: one_hour(*item), planned[1:]))
+        for (valid, origin), result in zip(planned, results):
+            if result is None:
+                continue
+            written, got, seconds = result
+            downloaded += got
+            for name, (count, size) in written.items():
+                done[name].append(valid)
+                tiles, weight = tiles + count, weight + size
+            left = [name for name in families if name not in written]
+            log(f"  {valid:%d/%m %H h} : {sum(c for c, _ in written.values())} tuiles, "
+                f"{sum(s for _, s in written.values()) / 1024:.0f} Ko, {got / 1048576:.1f} Mo lus, "
+                f"{seconds:.0f} s ({time.time() - started:.0f} s en tout)"
+                + (f", laissées : {', '.join(left)}" if left else ""))
     ctx.shared.setdefault("models_stats", {})[model.key] = {"tiles": tiles, "weight": weight, "downloaded": downloaded,
                                                             "seconds": round(time.time() - started)}
     check_threshold(model, calcul.run, [valid for valid, _ in planned], done, log)

@@ -167,7 +167,8 @@ class Api:
                 wait = FENETRE_APPELS - (now - self._moments[0]) + 0.1
             self.pause(wait)
 
-    def appel(self, methode, chemin, corps=None, type_corps=None, jeton=None, requete=None):
+    def appel(self, methode, chemin, corps=None, type_corps=None, jeton=None, requete=None, statut_aussi=False):
+        """Le "result" de la réponse ; avec [statut_aussi], (statut HTTP, result)."""
         url = API + chemin + ("?" + urllib.parse.urlencode(requete) if requete else "")
         entetes = {"Authorization": f"Bearer {jeton or self.jeton}", "User-Agent": AGENT}
         if type_corps:
@@ -192,7 +193,7 @@ class Api:
                 raise ErreurCloudflare(f"{methode} : réponse illisible") from error
             if donnees.get("success") is False:
                 raise ErreurCloudflare(f"{methode} {chemin.split('/')[-1]} : {_errors(texte)}")
-            return donnees.get("result") or {}
+            return (statut, donnees.get("result") or {}) if statut_aussi else donnees.get("result") or {}
         raise ErreurCloudflare(f"{methode} {chemin.split('/')[-1]} : {statut} après {ESSAIS} essais")
 
 
@@ -221,9 +222,11 @@ def mettre_en_ligne(api, nom, fin, en_tetes, date_compatibilite, nouveau=False):
                   json.dumps({"enabled": True, "previews_enabled": False}).encode(), "application/json")
 
 
-def envoyer_fichiers(api, nom, manifeste, contenu):
+def envoyer_fichiers(api, nom, manifeste, contenu, paquets_simultanes=1):
     """Les deux premiers temps : session d'envoi, puis les fichiers que Cloudflare n'a pas. Rien n'est encore en ligne. Rend
-    {"jwt": jeton de fin, "envoyes": n, "octets": n}."""
+    {"jwt": jeton de fin, "envoyes": n, "octets": n}. [paquets_simultanes] : paquets envoyés à la fois (1 : l'un après
+    l'autre, comme le satellite ; les modèles fins en envoient 3, comme wrangler) ; le jeton de fin est alors celui de la
+    réponse 201 (Cloudflare la rend quand le dernier paquet est arrivé)."""
     compte = urllib.parse.quote(api.compte)
     session = api.appel("POST", f"/accounts/{compte}/workers/scripts/{nom}/assets-upload-session",
                         json.dumps({"manifest": {p: {"hash": h, "size": s} for p, (h, s) in manifeste.items()}}).encode(),
@@ -279,17 +282,38 @@ def envoyer_fichiers(api, nom, manifeste, contenu):
         envoyes, octets = len(hashes), sum(len(d) for d in datas.values())
         paquets = []
     for paquet in paquets:
-        parts = []
         for h in paquet:
             if h not in par_empreinte:
                 raise ErreurCloudflare(f"{nom} : Cloudflare réclame une empreinte absente du manifeste")
+
+    def un_paquet(paquet, statut_aussi=True):
+        """(statut, jeton rendu, fichiers, octets) d'un paquet : ses fichiers en base64 dans un formulaire multipart. Sans
+        [statut_aussi] (un paquet après l'autre, l'appel d'avant), le statut est None."""
+        parts, taille = [], 0
+        for h in paquet:
             data = octets_de(h)
             parts.append((h, h, content_type(par_empreinte[h]), base64.b64encode(data)))
-            envoyes, octets = envoyes + 1, octets + len(data)
+            taille += len(data)
         corps, type_corps = multipart(parts)
-        resultat = api.appel("POST", f"/accounts/{compte}/workers/assets/upload", corps, type_corps, jeton=jeton,
-                             requete={"base64": "true"})
-        fin = resultat.get("jwt") or fin
+        if statut_aussi:
+            statut, resultat = api.appel("POST", f"/accounts/{compte}/workers/assets/upload", corps, type_corps,
+                                         jeton=jeton, requete={"base64": "true"}, statut_aussi=True)
+        else:
+            statut, resultat = None, api.appel("POST", f"/accounts/{compte}/workers/assets/upload", corps, type_corps,
+                                               jeton=jeton, requete={"base64": "true"})
+        return statut, resultat.get("jwt"), len(paquet), taille
+
+    if paquets_simultanes > 1 and len(paquets) > 1:
+        with ThreadPoolExecutor(min(paquets_simultanes, len(paquets))) as pool:
+            rendus = list(pool.map(un_paquet, paquets))
+        envoyes += sum(r[2] for r in rendus)
+        octets += sum(r[3] for r in rendus)
+        fin = next((r[1] for r in rendus if r[0] == 201 and r[1]), None) or next((r[1] for r in reversed(rendus) if r[1]), fin)
+    else:
+        for paquet in paquets:
+            _, rendu, n, taille = un_paquet(paquet, statut_aussi=False)
+            envoyes, octets = envoyes + n, octets + taille
+            fin = rendu or fin
     if not fin:
         raise ErreurCloudflare(f"{nom} : envoi fini sans jeton de fin")
     return {"jwt": fin, "envoyes": envoyes, "octets": octets,
