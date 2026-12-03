@@ -474,6 +474,8 @@ def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inp
             masked = eclairs.apply_mask(op, eclairs.mask_on(mask, lats, lons))
             if mask_check is not None:
                 record_mask_check(mask_check, name, grid, op, masked)
+                if name == "g1":  # le disque entier : orientation du masque contrôlée sur l'image
+                    mask_check["orientation"] = eclairs.orientation_agreement(mask, op, lats, lons)
             if mask_check is None or mask_check.get("appliquer"):
                 op = masked
         values = rain_on(rain, lats, lons) if rain is not None else np.full(grid.shape, np.nan, dtype=np.float32)
@@ -588,6 +590,9 @@ def write_mask_boards(check, folder, moment, log=print, width=900):
 
 
 def log_mask_check(check, log=print):
+    if check.get("orientation"):
+        log("  contrôle du masque, orientation (accord nuage du masque et opacité > 0,3, disque) : "
+            + ", ".join(f"{k} {v:.1%}" for k, v in check["orientation"].items()))
     for zone, z in check.get("zones", {}).items():
         log(f"  contrôle du masque, {zone} : opacité en baisse sur {z['baisse']:.1%} de {z['points']} points, baisse moyenne "
             f"{z['baisse_moyenne']:.3f} (opacité moyenne sans masque {z['opacite_moyenne']:.3f})")
@@ -1298,10 +1303,17 @@ def run_pass(args, log=print, clock=utc_now):
             diagnose_latest(connexion, now, log, describe)
             eclairs.diagnose(connexion, now, log)  # B' : structure de LI AFA et du masque de nuages
             # Contrôle des éclairs, sans rien publier : la tuile du niveau 1 qui en a le plus, décodée, en artefact.
-            moment_l = floor10(now - dt.timedelta(minutes=1)) - eclairs.FENETRE
-            lightning = eclairs.read_lightning(moment_l, connexion, log)
+            # Les deux dernières fenêtres parues (la plus récente et celle d'avant), pas celles de l'heure de l'image.
+            try:
+                latest = eclairs.latest_window(eclairs.ECLAIRS, now)
+            except Exception as error:  # noqa: BLE001
+                log(f"  contrôle des éclairs : recherche en échec ({type(error).__name__})")
+                latest = None
+            lightning = eclairs.read_lightning(latest, connexion, log) if latest else None
             if lightning:
-                write_lightning_tile(lightning, diagnostic_folder(folder), moment_l, log)
+                write_lightning_tile(lightning, diagnostic_folder(folder), latest, log)
+            else:
+                log("  contrôle des éclairs : pas de fenêtres parues à décoder")
             note_connexion(passage, connexion, clock())
     # L'heure de la cadence qui suit la dernière publiée (une image à :10, :30 ou :50 d'avant le passage à 20 minutes compte
     # pour son créneau).
