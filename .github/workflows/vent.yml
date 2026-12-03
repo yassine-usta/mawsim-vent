@@ -143,13 +143,17 @@ jobs:
           path: vagues-cache
           key: vagues-${{ steps.vagues-calcul.outputs.calcul }}
 
+      # Les modèles fins ne sont pas préparés ici (modeles.yml, un passage par modèle) : --entrees-modeles écrit seulement leur
+      # entrée fixe dans l'index (publier.py y ajoute l'adresse de leur manifeste, ou la retire s'il ne répond pas).
+      # --altitude-icon : l'altitude d'ICON et sa part d'eau (h/, layers.height, 42 tuiles), famille faite une fois que
+      # publier.py ne renvoie que si elle a changé.
       # L'étape des vagues a une échéance de 20 minutes (vagues.DEADLINE) : passée, elle n'ouvre plus d'heure, et le vent est
       # publié même si le serveur de Météo-France ralentit.
       - name: Préparer les tuiles
         if: steps.nouveau.outputs.publier == 'oui'
         run: |
           pip install --quiet -r requirements.txt
-          python prepare.py site --model "$MODELE" --poids poids-icon --fire-cache feu-cache --vagues-cache vagues-cache --received "${{ steps.nouveau.outputs.vu }}"
+          python prepare.py site --model "$MODELE" --poids poids-icon --fire-cache feu-cache --vagues-cache vagues-cache --received "${{ steps.nouveau.outputs.vu }}" --entrees-modeles tous --altitude-icon
 
       # Des poids calculés dans ce passage sont gardés, même si la préparation a échoué plus loin (ils sont écrits en
       # entier ou pas du tout).

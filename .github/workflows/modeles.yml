@@ -1,0 +1,101 @@
+# Modèles fins de la carte de Mawsim (ECMWF IFS, GFS, ARPEGE Europe, ICON-EU, ICON-2I) : un passage par modèle, qui
+# prépare ses tuiles et son manifeste (prepare.py --seulement-modeles) puis les publie sur ses Workers de Cloudflare
+# (publier_modeles.py), dans le même job : pas d'artefact de plusieurs gigaoctets entre deux jobs.
+#
+# À part de vent.yml (comme stations.yml et satellite.yml) : un passage d'ECMWF dure jusqu'à 35 minutes, et chaque modèle
+# part dès que son calcul est complet, sans attendre ni retarder les autres. index.json n'est jamais écrit ici : il porte
+# l'entrée fixe de chaque modèle (models.<clé>), et publier.py (vent.yml) y ajoute l'adresse de son Worker d'index.
+#
+# Lancé par le minuteur (cloudflare/minuteur, WORKFLOW_MODELES), une décision par modèle : quand le latest.json du modèle
+# dit un calcul complet plus récent que celui du dernier passage réussi de ce modèle (lu dans le titre des passages, pas dans
+# le manifeste en ligne). Il donne le modèle et la clé du calcul ("ifs 2026-12-03T00:00Z"), reprise dans le titre du passage
+# pour qu'il compte ses essais. Ou à la main (Actions, Modèles) : un passage sans calcul dans son titre ne compte pas comme
+# publié pour le minuteur.
+name: Modèles
+run-name: ${{ format('Modèles, {0}', inputs.calcul || inputs.modele) }}
+
+on:
+  workflow_dispatch:
+    inputs:
+      modele:
+        description: Le modèle à préparer et publier
+        type: choice
+        options: [ifs, gfs, arpege, iconeu, icon2i]
+      calcul:
+        description: Calcul que le minuteur a vu (titre du passage, pour compter ses essais)
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+# Un seul passage à la fois par modèle ; celui qui tourne va à son terme. Deux modèles différents tournent en même temps.
+concurrency:
+  group: modeles-${{ inputs.modele }}
+  cancel-in-progress: false
+
+jobs:
+  modele:
+    # Comme satellite.yml : tant que Cloudflare n'est pas allumé, rien à publier.
+    if: vars.CLOUDFLARE_ACTIF == 'oui'
+    runs-on: ubuntu-latest
+    # ECMWF : 25 à 35 minutes estimées (préparation, soleil compris, et envoi) ; ICON-2I : moins de 10.
+    timeout-minutes: 90
+    env:
+      MODELE: ${{ inputs.modele }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      # Pas de wrangler : l'envoi passe par l'API de Cloudflare (satellite_envoi.py), octets puis mise en ligne.
+      - name: Installer les dépendances
+        # blake3 (empreintes de l'envoi direct) seulement ici : vent.yml ne s'en sert pas. Même version que le satellite.
+        run: pip install --quiet -r requirements.txt "blake3==1.0.8"
+
+      # Les indices du plus proche voisin et l'altitude du modèle (poids-modeles/modeles/) : calculés une fois, en quelques
+      # secondes, puis gardés. Une nouvelle clé seulement quand leur contenu change (ICON-EU : coordonnées republiées,
+      # relevées par leur ETag à chaque passage ; ou une méthode changée dans grilles.py, modeles.py ou source_modeles.py).
+      - uses: actions/cache/restore@v6
+        id: poids-avant
+        with:
+          path: poids-modeles
+          key: modeles-${{ inputs.modele }}-${{ hashFiles('grilles.py', 'modeles.py', 'source_modeles.py') }}-
+          restore-keys: modeles-${{ inputs.modele }}-${{ hashFiles('grilles.py', 'modeles.py', 'source_modeles.py') }}-
+
+      # Sortie 0 : préparé ; 1 : le modèle a échoué (source figée ou changée, heures trop peu nombreuses), son manifeste en
+      # ligne reste ; 2 : aucun calcul complet. 1 et 2 font échouer le passage : le minuteur le compte comme un essai.
+      - name: Préparer le modèle
+        run: python prepare.py site --modeles "$MODELE" --seulement-modeles --poids poids-modeles
+
+      - name: Clé des indices
+        id: poids-apres
+        if: "!cancelled()"
+        run: |
+          if [ -d poids-modeles ]; then
+            echo "cle=modeles-${MODELE}-${{ hashFiles('grilles.py', 'modeles.py', 'source_modeles.py') }}-${{ hashFiles('poids-modeles/**') }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      # Gardés même si la publication échoue ensuite (ils sont écrits en entier ou pas du tout).
+      - uses: actions/cache/save@v6
+        if: "!cancelled() && steps.poids-apres.outputs.cle != '' && steps.poids-apres.outputs.cle != steps.poids-avant.outputs.cache-matched-key"
+        with:
+          path: poids-modeles
+          key: ${{ steps.poids-apres.outputs.cle }}
+
+      # Vérifie le site, range chaque famille dans ses Workers (chemins versionnés par son empreinte), puis, famille par famille :
+      # les octets de tous ses Workers et du manifeste, puis leurs mises en ligne à la suite (quelques secondes de 404 sur
+      # l'ancienne empreinte). Une famille déjà servie telle quelle n'est pas renvoyée.
+      - name: Publier sur Cloudflare
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          python publier_modeles.py site --modele "$MODELE" --dossier cloudflare-envoi
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}

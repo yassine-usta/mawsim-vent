@@ -199,8 +199,31 @@ class Api:
 def publier_worker(api, nom, manifeste, contenu, en_tetes, date_compatibilite, nouveau=False):
     """Publie une version du Worker [nom] : [manifeste] = {"/chemin": (empreinte, taille)} (tous ses fichiers),
     [contenu](chemin) rend les octets d'un fichier que Cloudflare réclame (fichier neuf, ou ancien qu'il aurait oublié).
-    Rend {"envoyes": n, "octets": n, "appels": n}. [nouveau] : rend aussi l'adresse workers.dev active (premier envoi)."""
+    Rend {"envoyes": n, "octets": n, "appels": n}. [nouveau] : rend aussi l'adresse workers.dev active (premier envoi).
+    Les deux temps (envoyer_fichiers, puis mettre_en_ligne) peuvent aussi se faire séparément : les modèles fins envoient
+    les octets de tous les Workers d'une famille avant de les mettre en ligne à la suite (publier_modeles.py)."""
     appels = api.appels
+    envoi = envoyer_fichiers(api, nom, manifeste, contenu)
+    mettre_en_ligne(api, nom, envoi["jwt"], en_tetes, date_compatibilite, nouveau)
+    return {"envoyes": envoi["envoyes"], "octets": envoi["octets"], "appels": api.appels - appels}
+
+
+def mettre_en_ligne(api, nom, fin, en_tetes, date_compatibilite, nouveau=False):
+    """Crée la version du Worker [nom] avec les fichiers d'un envoi fini ([fin] : son jeton de fin, valable une heure) : un
+    PUT sans fichier, de quelques secondes. [nouveau] : active aussi l'adresse workers.dev (premier envoi)."""
+    compte = urllib.parse.quote(api.compte)
+    metadata = {"assets": {"jwt": fin, "config": {"_headers": en_tetes}}, "compatibility_date": date_compatibilite}
+    corps, type_corps = multipart([("metadata", None, "application/json", json.dumps(metadata).encode())])
+    api.appel("PUT", f"/accounts/{compte}/workers/scripts/{nom}", corps, type_corps,
+              requete={"excludeScript": "true", "bindings_inherit": "strict"})
+    if nouveau:
+        api.appel("POST", f"/accounts/{compte}/workers/scripts/{nom}/subdomain",
+                  json.dumps({"enabled": True, "previews_enabled": False}).encode(), "application/json")
+
+
+def envoyer_fichiers(api, nom, manifeste, contenu):
+    """Les deux premiers temps : session d'envoi, puis les fichiers que Cloudflare n'a pas. Rien n'est encore en ligne. Rend
+    {"jwt": jeton de fin, "envoyes": n, "octets": n}."""
     compte = urllib.parse.quote(api.compte)
     session = api.appel("POST", f"/accounts/{compte}/workers/scripts/{nom}/assets-upload-session",
                         json.dumps({"manifest": {p: {"hash": h, "size": s} for p, (h, s) in manifeste.items()}}).encode(),
@@ -225,6 +248,7 @@ def publier_worker(api, nom, manifeste, contenu, en_tetes, date_compatibilite, n
     envoyes = octets = 0
     fin = jeton if not paquets else None
     seul = _jwt_claims(jeton or "").get("wrangler_single_asset_uploads") is True
+    nb_paquets = len(paquets)
     if seul:
         # Cloudflare demande un fichier par requête : comme wrangler, plusieurs à la fois (le nombre que dit le jeton, 50 au
         # plus), sous le plafond d'appels de l'Api.
@@ -262,11 +286,5 @@ def publier_worker(api, nom, manifeste, contenu, en_tetes, date_compatibilite, n
         fin = resultat.get("jwt") or fin
     if not fin:
         raise ErreurCloudflare(f"{nom} : envoi fini sans jeton de fin")
-    metadata = {"assets": {"jwt": fin, "config": {"_headers": en_tetes}}, "compatibility_date": date_compatibilite}
-    corps, type_corps = multipart([("metadata", None, "application/json", json.dumps(metadata).encode())])
-    api.appel("PUT", f"/accounts/{compte}/workers/scripts/{nom}", corps, type_corps,
-              requete={"excludeScript": "true", "bindings_inherit": "strict"})
-    if nouveau:
-        api.appel("POST", f"/accounts/{compte}/workers/scripts/{nom}/subdomain",
-                  json.dumps({"enabled": True, "previews_enabled": False}).encode(), "application/json")
-    return {"envoyes": envoyes, "octets": octets, "appels": api.appels - appels}
+    return {"jwt": fin, "envoyes": envoyes, "octets": octets,
+            "mode": "fichier par fichier" if seul else "par paquets", "paquets": nb_paquets}

@@ -23,6 +23,15 @@ dossier SORTIE, et publier.py le publie (README.md, "Publication").
 
 Usage : python prepare.py SORTIE [--model dwd_icon] [--cache DOSSIER] [--limit N] [--published URL] [--no-sea]
         [--no-fire] [--fire-cache DOSSIER] [--vagues-cache DOSSIER] [--familles vent,air] [--received AAAA-MM-JJThh:mmZ]
+        [--modeles ifs,gfs,arpege,iconeu,icon2i|tous] [--seulement-modeles] [--entrees-modeles LISTE|tous]
+        [--altitude-icon]
+
+Les modèles fins (--modeles, modeles.py et source_modeles.py) écrivent chacun leur dossier et leur manifeste
+(`<clé>/manifeste.json`) ; l'index n'en porte que l'entrée fixe (index["models"][clé], modeles.index_entry). Avec
+--seulement-modeles, ICON mondial et les autres familles ne sont pas préparés, et il n'y a pas d'index.json : chaque
+modèle se publie avec son manifeste, dans ses Workers (README.md, "Les modèles fins"). --entrees-modeles ajoute à
+l'index les entrées fixes des modèles nommés sans les préparer ; --altitude-icon prépare l'altitude d'ICON mondial (h/,
+layers.height, une famille faite une fois).
 """
 import argparse
 import datetime as dt
@@ -34,8 +43,10 @@ import sys
 import tempfile
 import time
 
+import modeles
 import outils
 import source_icon
+import source_modeles
 from contexte import Contexte
 # Les outils communs restent disponibles sous le nom `prepare.xxx` : les anciens modules (mer.py, feu.py,
 # masque_mer.py, test_feu.py) reçoivent ce module comme boîte à outils.
@@ -160,11 +171,61 @@ def parse_args(argv=None):
                                            + ", ".join(FAMILIES) + ". Un site sans le vent n'est pas publiable.")
     parser.add_argument("--received", help="heure à laquelle le calcul a été vu complet chez Open-Meteo (AAAA-MM-JJThh:mmZ), "
                                            "quand celui qui lance l'atelier la connaît mieux que lui ; par défaut, maintenant")
+    parser.add_argument("--modeles", help="les modèles fins à préparer, séparés par des virgules, ou \"tous\" : "
+                                          + ", ".join(modeles.MODELS) + " (un manifeste par modèle)")
+    parser.add_argument("--seulement-modeles", action="store_true",
+                        help="ne préparer que les modèles fins de --modeles (ni ICON mondial ni les autres familles, pas "
+                             "d'index.json)")
+    parser.add_argument("--entrees-modeles", help="ajouter à l'index les entrées fixes de ces modèles fins (virgules, ou "
+                                                  "\"tous\"), sans les préparer")
+    parser.add_argument("--altitude-icon", action="store_true",
+                        help="préparer l'altitude d'ICON mondial (h/, layers.height, une famille faite une fois)")
     return parser.parse_args(argv)
+
+
+def prepare_models_only(args, chosen):
+    """Les modèles fins seuls : leurs tuiles et leurs manifestes. 0 : tous préparés ; 1 : un modèle a échoué (figé,
+    source changée, heures trop peu nombreuses...), pour que le minuteur relance ; 2 : aucun calcul complet, rien à
+    faire."""
+    started = time.time()
+    if os.path.isdir(args.out):
+        shutil.rmtree(args.out)
+    os.makedirs(args.out)
+    work = args.cache or tempfile.mkdtemp(prefix="vent-")
+    os.makedirs(work, exist_ok=True)
+    ctx = Contexte(out=args.out, work=work, model=None, limit=args.limit, keep_files=bool(args.cache), weights=args.poids,
+                   received=parse_time(args.received) if args.received else None)
+    entries, failures = source_modeles.prepare_models(ctx, chosen, log=lambda text: print(text, flush=True))
+    print_models(ctx, started)
+    if failures:
+        print(f"Échec : {', '.join(failures)}. Leurs manifestes en ligne restent.", flush=True)
+        return 1
+    return 0 if entries else 2
+
+
+def prepare_icon_height(ctx):
+    """L'altitude d'ICON mondial (h/, layers.height) : None si elle n'a pu être faite."""
+    try:
+        return source_modeles.icon_height(ctx, log=lambda text: print(text, flush=True))
+    except Exception as error:
+        print(f"Altitude d'ICON mondial laissée ({type(error).__name__} : {error})", flush=True)
+        return None
+
+
+def print_models(ctx, started):
+    for key, stats in ctx.shared.get("models_stats", {}).items():
+        print(f"Modèle {key} : {stats['tiles']} tuiles, {stats['weight'] / 1048576:.1f} Mo, {stats['downloaded'] / 1048576:.0f} Mo "
+              f"lus, {stats['seconds']} s.", flush=True)
+    print(f"Modèles fins terminés en {time.time() - started:.0f} s.", flush=True)
 
 
 def main(argv=None):
     args = parse_args(argv)
+    chosen = modeles.choose(args.modeles)
+    if args.seulement_modeles:
+        if not chosen:
+            raise SystemExit("--seulement-modeles demande --modeles")
+        return prepare_models_only(args, chosen)
     modules = load_families(choose_families(args.familles, args.no_sea, args.no_fire))
     started = time.time()
     latest = fetch_json(f"{SOURCE}/{args.model}/latest.json")
@@ -194,6 +255,27 @@ def main(argv=None):
                    weights=args.poids, waves_cache=args.vagues_cache)
     entries = run_families(ctx, modules)
     index = build_index(ctx, modules, entries)
+    fixed = [model.key for model in modeles.choose(args.entrees_modeles)]
+    if chosen:
+        # Les modèles fins, chacun dans son dossier avec son manifeste (essais : un passage par modèle en production).
+        models_started = time.time()
+        sub = Contexte(out=ctx.out, work=ctx.work, model=None, limit=ctx.limit, keep_files=ctx.keep_files,
+                       weights=ctx.weights)
+        prepared, failures = source_modeles.prepare_models(sub, chosen, log=lambda text: print(text, flush=True))
+        fixed += [key for key in prepared if key not in fixed]
+        print_models(sub, models_started)
+        if failures:
+            print(f"Attention : modèles laissés : {', '.join(failures)}.", flush=True)
+    if fixed:
+        # Champ ajouté le 2 décembre 2026 (couloir A4) : l'entrée fixe de chaque modèle fin, qui dit où lire son
+        # manifeste (la publication y ajoute "base").
+        index["models"] = modeles.index_entries([key for key in modeles.MODELS if key in fixed])
+    if args.altitude_icon:
+        # Famille ajoutée le 2 décembre 2026 (couloir A4) : l'altitude d'ICON mondial et sa part d'eau (h/), faite une
+        # fois ("kept").
+        height = prepare_icon_height(ctx)
+        if height:
+            index["layers"]["height"] = height
     if "vent" not in entries:
         print("Attention : ce site n'a pas le vent, il ne doit pas être publié.", flush=True)
     with open(os.path.join(args.out, "index.json"), "w", encoding="utf-8") as out:

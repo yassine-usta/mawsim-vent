@@ -28,6 +28,8 @@ WORKFLOW_STATIONS = "stations.yml"
 # (minutes :00, :05, :20, :25, :40, :45), quand l'image doit être là chez EUMETView, si aucun passage ne tourne et aucun n'a
 # commencé depuis 8 minutes ; le passage l'attend 4 minutes au plus.
 WORKFLOW_SATELLITE = "satellite.yml"
+# Les modèles fins (modeles.yml) : une décision par modèle, quand son calcul complet est plus récent que son dernier passage réussi.
+WORKFLOW_MODELES = "modeles.yml"
 
 # L'index publié, lu par une liaison de service : pas d'adresse en workers.dev à connaître ni à écrire ici.
 [[services]]
