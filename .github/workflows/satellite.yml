@@ -1,7 +1,8 @@
 # Satellite composé de la carte de Mawsim : une image de Meteosat 12 toutes les 20 minutes (:00, :20, :40), lue chez EUMETView sans compte
 # (visible, infrarouge) et au Data Store d'EUMETSAT avec le compte de l'utilisateur (pluie H40B du H SAF), composée en tuiles
-# de valeurs (opacité des nuages, température de brillance, pluie) et publiée sur deux Workers de Cloudflare,
-# `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste satellite.json dans la même version que ses tuiles). Contrat des
+# de valeurs (opacité des nuages, température de brillance, pluie) et publiée sur trois Workers de Cloudflare,
+# `mawsim-satellite-fin`, `mawsim-satellite-eclairs` (éclairs LI AFA, B') puis `mawsim-satellite` (manifeste satellite.json
+# dans la même version que ses tuiles). Le masque de nuages (CLM, B') sert au calcul seul. Contrat des
 # tuiles : format-tuiles-satellite.md, tenu à côté de l'application.
 #
 # À part de vent.yml (comme stations.yml) : rien sur GitHub Pages, index.json jamais réécrit ici (son entrée layers.satellite

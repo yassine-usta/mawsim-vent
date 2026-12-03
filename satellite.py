@@ -44,6 +44,7 @@ import numpy as np
 from PIL import Image
 
 import satellite_calcul as calc
+import satellite_eclairs as eclairs
 import satellite_envoi as envoi
 import satellite_eumetsat as eumetsat
 import satellite_lecture as lecture
@@ -51,8 +52,10 @@ import satellite_pluie as pluie
 
 WORKER_PRINCIPAL = "mawsim-satellite"
 WORKER_FIN = "mawsim-satellite-fin"
+WORKER_ECLAIRS = "mawsim-satellite-eclairs"  # B' : tuiles e/ des éclairs, niveaux 0 et 1, 6 heures (choix du 3 décembre 2026)
 WORKERS = {"principal": WORKER_PRINCIPAL, "fin": WORKER_FIN}
-ORDRE_ENVOI = (WORKER_FIN, WORKER_PRINCIPAL)  # le manifeste en dernier, avec ses tuiles
+ORDRE_ENVOI = (WORKER_FIN, WORKER_ECLAIRS, WORKER_PRINCIPAL)  # le manifeste en dernier, avec ses tuiles
+WORKERS_IMAGE = (WORKER_FIN, WORKER_PRINCIPAL)  # ceux des tuiles s/ (le manifeste ne peut citer une image sans eux)
 MANIFESTE = "satellite.json"
 ETAT = "etat.json"
 DATE_COMPATIBILITE = "2026-11-01"
@@ -89,6 +92,7 @@ EN_TETES = {
     WORKER_PRINCIPAL: ("/s/*\n" + IMMUABLE + "/r/*\n" + IMMUABLE + "/satellite.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
                        "/etat.json\n" + SANS_CACHE + "/fond/*\n" + SANS_CACHE),
     WORKER_FIN: "/s/*\n" + IMMUABLE + "/r/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
+    WORKER_ECLAIRS: "/e/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
 }
 # Le Worker de chaque niveau.
 WORKER_DU_NIVEAU = {lv["id"]: WORKERS[lv["worker"]] for lv in calc.LEVELS}
@@ -159,21 +163,21 @@ def prune(state, newest, keep=None):
     out = {}
     for path, value in state.items():
         parts = path.strip("/").split("/")
-        if len(parts) == 4 and parts[0] in ("s", "r"):
+        if len(parts) == 4 and parts[0] in ("s", "r", "e"):
             moment = dt.datetime.strptime(parts[1], "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
             coarse, fine = kept(moment, newest)
             level = int(parts[2])
             # Les tuiles à pluie rattrapée (r/) ne restent que les 6 dernières heures, à tous les niveaux : au-delà, l'heure
             # ronde garde ses tuiles s/ et sa pluie redevient inconnue (le compte de fichiers reste sous la garde).
-            normal = fine if (level in calc.LEVEL_FINE or parts[0] == "r") else coarse
-            cited = keep.get(level, ()) if parts[0] == "s" else keep.get(("r", level), ())
+            normal = fine if (level in calc.LEVEL_FINE or parts[0] in ("r", "e")) else coarse
+            cited = keep.get(level, ()) if parts[0] == "s" else keep.get((parts[0], level), ())
             if not (normal or moment in cited):
                 continue
         out[path] = value
     return out
 
 
-def manifest(states, rain_times, received, created, bases):
+def manifest(states, rain_times, received, created, bases, mask_times=()):
     """Le manifeste (2), tiré des fichiers eux-mêmes ([states] : {Worker: état}, [bases] : {Worker: adresse}) : une heure n'est
     listée à un niveau que si toutes ses tuiles y sont, et seulement si elle a au moins les niveaux 0 et 1 ; les niveaux fins
     ne listent que les heures des 6 dernières heures. "times" d'un niveau (contrat, 2) : absent quand le niveau a toutes les
@@ -204,6 +208,13 @@ def manifest(states, rain_times, received, created, bases):
                      and (lv["id"] not in calc.LEVEL_FINE or kept(m, newest)[1])} for m in times}
     filled = [m for m in times if m in filled_counts and fmt(m) not in set(rain_times)
               and listed_at[m] <= complete_levels(filled_counts[m]) and kept(m, newest)[1]]
+    # Éclairs (contrat, 7) : une heure des 6 dernières heures dont les tuiles e/ sont complètes aux niveaux 0 et 1.
+    e_counts = {}
+    for state in states.values():
+        for moment, levels in files_by_time(state, "e").items():
+            e_counts.setdefault(moment, {}).update(levels)
+    lightning = [m for m in times if m in e_counts and set(eclairs.NIVEAUX_ECLAIRS) <= complete_levels(e_counts[m])
+                 and kept(m, newest)[1]]
     year = (newest or created).year
     return {
         "version": 1, "kind": "satellite", "created": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -212,6 +223,10 @@ def manifest(states, rain_times, received, created, bases):
         "cells": calc.CELLS, "north_up": True, "times": [fmt(m) for m in times],
         "rain_times": [fmt(m) for m in times if fmt(m) in set(rain_times)],
         "rain_fill": {"path": TUILES_PLUIE, "times": [fmt(m) for m in filled]},
+        "lightning": {"base": bases.get(WORKER_ECLAIRS), "path": eclairs.TUILES_ECLAIRS, "levels": list(eclairs.NIVEAUX_ECLAIRS),
+                      "times": [fmt(m) for m in lightning],
+                      "flashes": {"channel": "red", "kind": "sqrt", "max": eclairs.ECLAIRS_MAX, "unit": "éclairs en 20 min"}},
+        "cloud_mask_times": [fmt(m) for m in times if fmt(m) in set(mask_times)],
         "levels": levels_out,
         "opacity": {"channel": "red", "scale": 255, "unit": "1"},
         "brightness": {"channel": "green", "kind": "linear", "min": calc.IR_LOW, "max": calc.IR_HIGH, "nodata": 0, "unit": "°C"},
@@ -394,7 +409,7 @@ def read_inputs(moment, visible=True, read_piece=lecture.read_piece, flux=lectur
     return out
 
 
-def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inputs, log=print):
+def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inputs, log=print, mask=None):
     """Lit et compose une image. [rain] : la pluie H40B (satellite_pluie.Pluie), None, ou une fonction sans argument qui la
     rend, appelée après la lecture d'EUMETView (seconde demande au Data Store, 2 à 4 minutes après la première). [visible] :
     le visible est encore produit (read_inputs). Rend (niveaux {id: (opacité, gris, pluie)}, pluie connue, nœuds mis à jour
@@ -405,6 +420,8 @@ def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inp
     data = read(moment, visible=visible, log=log)
     if callable(rain):
         rain = rain()
+    if callable(mask):
+        mask = mask()  # masque de nuages (B'), lu après EUMETView comme la pluie
     # Garde de l'image rayée, sur toutes les grilles lues, dans le sens qui ferait des nuages (6.4).
     for key, sens, name in (("vis3", 1, "visible"), ("visD", 1, "visible du disque"), ("vis4", 1, "visible fin"),
                             ("ir3", -1, "infrarouge"), ("irD", -1, "infrarouge du disque")):
@@ -441,6 +458,8 @@ def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inp
         fond_vis, fond_d = calc.fond_at(before, after, weight)
         t2 = calc.field_on(*t2m, lats, lons)
         op, g = calc.compose(vis, gray, elevation, fond_vis, fond_d, t2)
+        if mask is not None:
+            op = eclairs.apply_mask(op, eclairs.mask_on(mask, lats, lons))
         values = rain_on(rain, lats, lons) if rain is not None else np.full(grid.shape, np.nan, dtype=np.float32)
         out[name] = (op, g, values)
         current = before if nearest == k0 else after
@@ -484,6 +503,56 @@ def rain_on(rain, lats, lons, rows_per_block=500):
         values[(block < zone["south"]) | (block > zone["north"]), :] = np.nan
         out[start:start + len(block)] = values
     return out
+
+
+def add_lightning(passage, moment, reader, log=print):
+    """Les tuiles e/ des éclairs de l'image [moment] (niveaux 0 et 1) au Worker des éclairs ; rend leur nombre, 0 si les
+    fichiers de LI AFA ne sont pas encore au Data Store (rattrapés aux passages suivants, fill_lightning)."""
+    try:
+        levels = reader(moment)
+    except Exception as error:  # noqa: BLE001 (les éclairs n'arrêtent jamais une image)
+        log(f"  éclairs : erreur imprévue ({type(error).__name__})")
+        return 0
+    if not levels:
+        return 0
+    folder = os.path.join(passage.folder, "eclairs")
+    files, payload = {}, {}
+    for level, counts in sorted(levels.items()):
+        red_all = eclairs.red_of(counts)
+        for row, col in calc.tiles_of(level):
+            ys, xs = calc.tile_slice(level, row, col)
+            rgb = np.zeros(red_all[ys, xs].shape + (3,), dtype=np.uint8)
+            rgb[..., 0] = red_all[ys, xs]
+            path = tile_path(moment, level, row, col, eclairs.TUILES_ECLAIRS)
+            target = os.path.join(folder, *path.strip("/").split("/"))
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            calc.save_tile(rgb, target)
+            with open(target, "rb") as source:
+                data = source.read()
+            files[path] = (envoi.empreinte(data, path), len(data))
+            payload[path] = target
+    passage.add(WORKER_ECLAIRS, files, payload)
+    flashes = int(sum(float(v.max()) > 0 for v in levels.values()))
+    log(f"  éclairs : {len(files)} tuiles e/ ({'des éclairs' if flashes else 'aucun éclair'} sur le disque)")
+    return len(files)
+
+
+def fill_lightning(passage, reader, now, log=print, budget=None, most=3):
+    """Les éclairs des images publiées sans eux depuis moins de RATTRAPAGE_PLUIE (fichiers de LI AFA en retard au Data
+    Store), la plus récente d'abord, [most] au plus. Rend le nombre d'images complétées."""
+    if reader is None or not passage.manifest:
+        return 0
+    have = set((passage.manifest.get("lightning") or {}).get("times", []))
+    have |= {fmt(m) for m in files_by_time(passage.state[WORKER_ECLAIRS]["fichiers"], "e")}
+    done = 0
+    for moment in [m for m in sorted(passage.published_times(), reverse=True)
+                   if dt.timedelta(0) <= now - m <= RATTRAPAGE_PLUIE and fmt(m) not in have][:most]:
+        if budget is not None and budget() < 60:
+            break
+        if add_lightning(passage, moment, reader, log):
+            done += 1
+            log(f"Éclairs de {fmt(moment)} rattrapés")
+    return done
 
 
 def blue_of(rain):
@@ -605,6 +674,8 @@ class EtatManquant(Exception):
 def owner(path):
     """Le Worker d'un chemin de l'état : une tuile, celui de son niveau ; le fond, le principal ; autre chose, None."""
     parts = path.strip("/").split("/")
+    if len(parts) == 4 and parts[0] == "e":
+        return WORKER_ECLAIRS
     if len(parts) == 4 and parts[0] in ("s", "r"):
         try:
             return WORKER_DU_NIVEAU.get(int(parts[2]))
@@ -651,13 +722,14 @@ class Passage:
                     raise EtatManquant(f"{worker} : le manifeste cite des heures à ses niveaux mais etat.json manque")
         self.rain_times = set(self.manifest.get("rain_times", [])) if self.manifest else set()
         self.rain_filled = set()  # images dont la pluie a été rattrapée dans ce passage (r/)
+        self.mask_times = set(self.manifest.get("cloud_mask_times", [])) if self.manifest else set()
         # Repartir : seul le Worker dont l'état manque est vidé (l'autre garde ses tuiles et son état). Sans l'état du
         # principal, les fichiers du fond de ciel clair et leurs comptes sont inconnus : le fond repart de zéro (comptes à 0,
         # fond_pret faux, nœuds plus relus chez le Worker) et l'entrée de l'index attend qu'il soit de nouveau nourri.
         self.fond_vide = False
         if repartir:
             emptied = [worker for worker in ORDRE_ENVOI if not self.served[worker]]
-            if emptied:
+            if set(emptied) & set(WORKERS_IMAGE):
                 self.manifest = None  # les heures se relisent dans les états ; le rattrapage refait les images manquantes
             for worker in emptied:
                 self.state[worker] = {"version": 1, "fichiers": {}}
@@ -718,7 +790,7 @@ class Passage:
         la même heure au même niveau (l'heure sort du manifeste à ce niveau)."""
         parts = path.strip("/").split("/")
         state = self.state[worker]["fichiers"]
-        if len(parts) == 4 and parts[0] in ("s", "r"):
+        if len(parts) == 4 and parts[0] in ("s", "r", "e"):
             prefix = f"/{parts[0]}/{parts[1]}/{parts[2]}/"
             for key in [k for k in state if k.startswith(prefix)]:
                 del state[key]
@@ -757,14 +829,18 @@ class Passage:
             filled_online = {parse(t) for t in (self.manifest.get("rain_fill") or {}).get("times", [])}
             for level_id in [k for k in online if isinstance(k, int)]:
                 online[("r", level_id)] = online[level_id] & filled_online
+            lightning_online = {parse(t) for t in (self.manifest.get("lightning") or {}).get("times", [])}
+            for level_id in eclairs.NIVEAUX_ECLAIRS:
+                online[("e", level_id)] = lightning_online
         states = {}
         for worker in ORDRE_ENVOI:
             kept_online = None if worker == WORKER_PRINCIPAL else online
             states[worker] = prune(self.state[worker]["fichiers"], newest, keep=kept_online)
         states[WORKER_PRINCIPAL] = {p: v for p, v in states[WORKER_PRINCIPAL].items() if p not in (f"/{MANIFESTE}", f"/{ETAT}")}
-        app = manifest(states, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base)
+        app = manifest(states, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base, self.mask_times)
         listed = set(app["times"])
         self.rain_times &= listed
+        self.mask_times &= listed
         files = {}
         for worker in ORDRE_ENVOI:
             state = states[worker]
@@ -806,7 +882,8 @@ def safe_rain(reader, moment, log, last):
     return None if (last and value is eumetsat.PAS_ENCORE) else value
 
 
-def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None, now=None, visible=True):
+def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None, now=None, visible=True,
+            mask_reader=None, lightning_reader=None):
     """Lit, compose et range une image dans le passage ; rend un résumé, ou None si l'image manque, est rayée ou a échoué.
     Une image vraiment absente chez EUMETView (pas de réponse à l'heure) est notée absente si elle a plus de ABSENTE_APRES ;
     une rayée tout de suite ; un échec passager (réseau, voisine, visible pas encore paru, pas de température à 2 m) est compté,
@@ -823,7 +900,15 @@ def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None,
         rain = safe_rain(rain_reader, moment, log, last=False) if rain_reader else None
         if rain is eumetsat.PAS_ENCORE:
             rain = lambda: safe_rain(rain_reader, moment, log, last=True)  # noqa: E731
-        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, rain=rain, visible=visible, log=log)
+        mask_used = []
+        extra = {}
+        if mask_reader is not None:
+            def mask():
+                found = mask_reader(moment)
+                mask_used.append(found is not None)
+                return found
+            extra["mask"] = mask
+        levels, rain_ok, knots, durations = compute(moment, t2m, passage.read_knot, rain=rain, visible=visible, log=log, **extra)
     except lecture.Voisine as error:
         log(f"{fmt(moment)} : voisine rendue à sa place ({error}), pas de voisine publiée ; image laissée pour plus tard")
         passage.note_failure(moment, log)
@@ -848,8 +933,12 @@ def process(passage, moment, t2m_url, rain_reader=None, log=print, compute=None,
         log(f"{fmt(moment)} : image rayée, sautée ({error})")
         passage.absent.add(fmt(moment))
         return None
+    if any(mask_used):
+        passage.mask_times.add(fmt(moment))
     folder = os.path.join(passage.folder, "tuiles")
     files, writing = write_tiles(moment, levels, folder)
+    if lightning_reader is not None:
+        add_lightning(passage, moment, lightning_reader, log)
     for worker in ORDRE_ENVOI:
         mine = {p: v for p, v in files.items() if WORKER_DU_NIVEAU[int(p.split("/")[3])] == worker}
         passage.add(worker, mine, {p: os.path.join(folder, *p.strip("/").split("/")) for p in mine})
@@ -1075,6 +1164,7 @@ def run_pass(args, log=print, clock=utc_now):
         else:
             connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
             diagnose_latest(connexion, now, log, describe)
+            eclairs.diagnose(connexion, now, log)  # B' : structure de LI AFA et du masque de nuages
             note_connexion(passage, connexion, clock())
     # L'heure de la cadence qui suit la dernière publiée (une image à :10, :30 ou :50 d'avant le passage à 20 minutes compte
     # pour son créneau).
@@ -1128,9 +1218,11 @@ def run_pass(args, log=print, clock=utc_now):
         if connexion is None:
             connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
         rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last, describe=describe)  # noqa: E731
+    mask_reader, lightning_reader = b_readers(connexion, log)
     t2m_url = index_url(suffix)
     image_started = time.time()
-    done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available))
+    done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available),
+                   mask_reader=mask_reader, lightning_reader=lightning_reader)
     image_duration = time.time() - image_started
     note_connexion(passage, connexion, clock())
     newest_published = available if done else last
@@ -1149,6 +1241,7 @@ def run_pass(args, log=print, clock=utc_now):
         if connexion is not None:
             fill_rain(passage, quiet_rain(connexion, log), clock(), log,
                       budget=budget)
+            fill_lightning(passage, lightning_reader, clock(), log, budget=budget)
             note_connexion(passage, connexion, clock())
             if passage.dirty():
                 send(passage, newest_published, passage_received(passage), api, log)
@@ -1161,7 +1254,8 @@ def run_pass(args, log=print, clock=utc_now):
                        if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
             if missing:
                 log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s restantes dans ce passage)")
-                process(passage, missing[0], t2m_url, rain_reader, log, now=clock(), visible=visible_for(missing[0]))
+                process(passage, missing[0], t2m_url, rain_reader, log, now=clock(), visible=visible_for(missing[0]),
+                        mask_reader=mask_reader, lightning_reader=lightning_reader)
                 note_connexion(passage, connexion, clock())
                 if passage.dirty():
                     send(passage, newest_published, passage_received(passage), api, log)
@@ -1180,10 +1274,20 @@ def quiet_rain(connexion, log):
     return lambda moment: eumetsat.read_rain(moment, connexion, log, last=True, quiet_missing=True)
 
 
+def b_readers(connexion, log):
+    """Les lectures de B' (masque de nuages, éclairs) au Data Store, ou (None, None) sans connexion."""
+    if connexion is None:
+        return None, None
+    return (lambda moment: eclairs.read_mask(moment, connexion, log),
+            lambda moment: eclairs.read_lightning(moment, connexion, log))
+
+
 def fill_and_send(passage, connexion, newest, clock, api, log, budget):
-    """Rattrapage de la pluie dans un passage sans image nouvelle, puis envoi. Rend un code de sortie (1 : jeton de
+    """Rattrapage de la pluie et des éclairs dans un passage sans image nouvelle, puis envoi. Rend un code de sortie (1 : jeton de
     Cloudflare refusé), ou None."""
-    if not fill_rain(passage, quiet_rain(connexion, log), clock(), log, budget=budget) or not passage.dirty():
+    rain = fill_rain(passage, quiet_rain(connexion, log), clock(), log, budget=budget)
+    lightning = fill_lightning(passage, b_readers(connexion, log)[1], clock(), log, budget=budget)
+    if not (rain or lightning) or not passage.dirty():
         return None
     try:
         send(passage, newest, passage_received(passage), api, log)

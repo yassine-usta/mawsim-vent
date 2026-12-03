@@ -674,10 +674,21 @@ variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` le
 et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
 Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.
 
+**Éclairs et masque de nuages (B').** Choix de l'utilisateur du 3 décembre 2026. Les deux produits du Data Store (sur la
+grille de 2 km de FCI) se trouvent par la recherche publique, à la fenêtre exacte (leur nom porte l'heure de création), puis
+se téléchargent avec le compte (`satellite_eclairs.py`). Éclairs LI AFA (`EO:EUM:DAT:0687`, environ 0,5 Mo par 10 minutes,
+en ligne vers H + 10 min 45 s) : somme des deux fichiers de H - 10 à H + 10 (éclairs en 20 min), chaque pixel au point le
+plus proche des niveaux 0 et 1 (le plus grand nombre), tuiles `e/` sur un troisième Worker, `mawsim-satellite-eclairs`,
+gardées 6 heures, rouge en racine jusqu'à 200 ; fichiers en retard : rattrapés aux passages suivants tant que l'image a
+moins de 3 heures. Masque de nuages CLM (`EO:EUM:DAT:0678`, 5,6 Mo, en ligne vers H + 17 min 50 s) : classes lues dans
+`flag_meanings`, opacité fermée là où il dit ciel clair ou neige, sur toute la grille ; le manifeste liste les images
+calculées avec lui (`cloud_mask_times`). La structure de LI AFA vient de satpy ; l'entrée `diagnostic` décrit les vrais
+fichiers pour la confirmer.
+
 **Pluie rattrapée.** H40B paraît au Data Store 22 à 29 minutes après l'heure nominale (36 à 54 minutes certains jours,
 recherche publique du Data Store du 3 décembre 2026), souvent après le passage de l'image, qui part alors sans pluie. Chaque
 passage suivant, avec ou sans image nouvelle, complète d'abord (`fill_rain`, trois images au plus, la plus récente d'abord,
-s'il reste 90 s avec une marge) les images parties sans pluie depuis moins de 90 minutes dont H40B a paru : il relit ses
+s'il reste au passage 90 s avec une marge, sur ses 15 minutes) les images parties sans pluie depuis moins de 3 heures dont H40B a paru : il relit ses
 propres tuiles `s/` de l'image chez les deux Workers (huit à la fois), garde le rouge et le vert à l'octet, met le bleu de
 H40B (calculé comme pour une image), et publie le tout sous `r/{time}/{level}/{row}-{col}.png` (les tuiles `s/` sont
 servies immuables, elles ne changent jamais à leur chemin ; `r/` l'est aussi), sans relire EUMETView. Le manifeste liste
