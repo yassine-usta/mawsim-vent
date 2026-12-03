@@ -468,13 +468,14 @@ fichiers eux-mêmes : une heure n'est listée à un niveau que si toutes ses tui
 synthétique), à côté de l'application.
 
 **Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 9
-minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
+minutes, EUMETView lui-même en retard de plus de 45 minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
 sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
 de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
 `repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
 le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée
 `layers.satellite` retirée de l'index jusqu'à ce qu'il soit de nouveau nourri). Les deux états présents : rien n'est vidé.
-L'entrée `diagnostic` (fausse par défaut) écrit au journal la structure seule du premier fichier H40B téléchargé : dimensions,
+L'entrée `diagnostic` (fausse par défaut) écrit au journal, au début du passage et même sans image nouvelle chez EUMETView, la
+structure seule du dernier fichier H40B paru au Data Store (heures essayées en remontant sur 2 heures) : dimensions,
 variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` les valeurs manquantes, le minimum, le maximum
 et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
 Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.

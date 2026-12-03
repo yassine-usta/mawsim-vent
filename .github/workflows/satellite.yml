@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       diagnostic:
-        description: Écrire au journal la structure seule du premier fichier de pluie H40B téléchargé (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis continuer normalement
+        description: Écrire au journal, au début du passage et même sans image nouvelle, la structure seule du dernier fichier de pluie H40B paru au Data Store (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis continuer normalement
         type: boolean
         default: false
 

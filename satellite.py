@@ -780,9 +780,57 @@ def write_output(name, value):
             out.write(f"{name}={value}\n")
 
 
+RETARD_EUMETVIEW = dt.timedelta(minutes=45)  # parution relevée de 17 à 24 min ; au-delà de 45, une image au moins manque
+DIAGNOSTIC_ESSAIS = 12  # heures nominales essayées en remontant, pour le dernier fichier H40B paru (2 heures)
+
+
+def no_new_image(last, seen, now, log=print):
+    """Pas d'image nouvelle : ce que disent les capacités d'EUMETView. Une dernière image vieille de plus de RETARD_EUMETVIEW
+    est un retard d'EUMETView lui-même (vu le 3 décembre 2026 : toutes ses couches arrêtées à 7 h 40 ou 7 h 45, Meteosat 12
+    comme MSG) : avertissement, pour qu'on ne cherche pas la faute ici."""
+    detail = ", ".join(f"{layer} {fmt(moment)}" for layer, moment in sorted(seen.items()))
+    newest = max(seen.values()) if seen else None
+    if newest is not None and now - newest > RETARD_EUMETVIEW:
+        annonce("warning", f"EUMETView en retard : sa dernière image date de {fmt(newest)}, il y a "
+                f"{(now - newest).total_seconds() / 60:.0f} minutes ({detail}) ; rien de neuf à publier.")
+    else:
+        seen_text = f" (capacités d'EUMETView : {detail})" if detail else ""
+        log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire{seen_text}.")
+
+
+def diagnose_latest(connexion, now, log=print, describe=None, tries=DIAGNOSTIC_ESSAIS):
+    """Le diagnostic de structure (entrée diagnostic) sur le dernier fichier H40B paru au Data Store : heures nominales essayées
+    en remontant depuis 15 minutes avant [now] (le fichier paraît vers H + 18 min), jusqu'à [tries] ; un 404 passe à l'heure
+    d'avant. Rien n'est gardé ni décodé pour une image. Jamais d'exception : d'une erreur, le type seul."""
+    if connexion is None:
+        log("  diagnostic H40B : secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents, pas de fichier à décrire")
+        return None
+    start = floor10(now - dt.timedelta(minutes=15))
+    for k in range(tries):
+        moment = start - k * PAS
+        name = pluie.file_name(moment)
+        try:
+            data = connexion.download(pluie.COLLECTION, name, entry=name)
+        except eumetsat.RefusCompte as error:
+            log(f"  diagnostic H40B : {error}")
+            return None
+        except Exception as error:  # noqa: BLE001 (réseau ou imprévu : le type seulement)
+            log(f"  diagnostic H40B : Data Store en échec ({type(error).__name__})")
+            return None
+        if data is not None:
+            log(f"  diagnostic H40B : dernier fichier paru, image de {fmt(moment)} ({k} heure(s) plus récente(s) absente(s))")
+            try:
+                describe(data)
+            except Exception as error:  # noqa: BLE001
+                log(f"  diagnostic H40B en échec ({type(error).__name__})")
+            return moment
+    log(f"  diagnostic H40B : aucun fichier de {fmt(start - (tries - 1) * PAS)} à {fmt(start)} au Data Store")
+    return None
+
+
 def once_describe(log):
-    """Le diagnostic de structure du premier fichier H40B téléchargé dans ce passage (entrée diagnostic de satellite.yml),
-    pas des suivants (images rattrapées)."""
+    """Le diagnostic de structure (entrée diagnostic de satellite.yml), une seule fois par passage : sur le dernier fichier
+    H40B paru, au début du passage (diagnose_latest) ; pas sur les fichiers lus ensuite pour les images."""
     done = [False]
 
     def describe(data):
@@ -832,6 +880,16 @@ def run_pass(args, log=print, clock=utc_now):
     except (OSError, ValueError, lecture.Passagere) as error:
         annonce("warning", f"Légende de l'infrarouge illisible ({type(error).__name__}) : rien n'est publié.")
         return stale_exit(passage, now)
+    connexion = None
+    describe = once_describe(log) if getattr(args, "diagnostic", False) else None
+    if describe is not None:
+        # Diagnostic d'abord, sur le dernier fichier H40B paru : il tourne même sans image nouvelle chez EUMETView.
+        if passage.rain_paused(now):
+            log(f"  diagnostic H40B : compte EUMETSAT refusé à {passage.refus}, pas de connexion")
+        else:
+            connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
+            diagnose_latest(connexion, now, log, describe)
+            note_connexion(passage, connexion, clock())
     wanted = last + PAS if last else floor10(now - dt.timedelta(minutes=21))
     # Le visible n'est attendu que s'il est encore produit (ses capacités, lecture.expected_layers), pas d'après le soleil.
     report = {}
@@ -841,8 +899,8 @@ def run_pass(args, log=print, clock=utc_now):
         if report.get("lectures") and report.get("illisibles") == report.get("lectures"):
             annonce("warning", f"capacités d'EUMETView illisibles pendant {args.attente / 60:.0f} minutes")
         else:
-            log(f"Pas d'image nouvelle après {fmt(last) if last else 'rien'} : rien à faire.")
-        return stale_exit(passage, clock())
+            no_new_image(last, report.get("dernieres") or {}, clock(), log)
+        return refusal_exit(passage, stale_exit(passage, clock()))
     produced = lecture.VISIBLE in report.get("attendues", (lecture.VISIBLE,))
     last_visible = report.get("dernieres", {}).get(lecture.VISIBLE)
 
@@ -856,8 +914,8 @@ def run_pass(args, log=print, clock=utc_now):
         connexion = None
         rain_reader = None
     else:
-        connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
-        describe = once_describe(log) if getattr(args, "diagnostic", False) else None
+        if connexion is None:
+            connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
         rain_reader = lambda moment, last=True: eumetsat.read_rain(moment, connexion, log, last=last, describe=describe)  # noqa: E731
     t2m_url = index_url(suffix)
     image_started = time.time()
@@ -1019,9 +1077,9 @@ def main(argv=None):
                         "sans l'état de ses Workers (entrée repartir de satellite.yml)")
     parser.add_argument("--jeton", help="passage : fichier du jeton du Data Store gardé d'un passage à l'autre (chiffré, cache "
                         "d'Actions) ; hors du dossier de travail, qui est vidé")
-    parser.add_argument("--diagnostic", action="store_true", help="écrire au journal la structure seule du premier fichier "
-                        "H40B téléchargé (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis "
-                        "continuer normalement (entrée diagnostic de satellite.yml)")
+    parser.add_argument("--diagnostic", action="store_true", help="écrire au journal, au début du passage et même sans image "
+                        "nouvelle, la structure seule du dernier fichier H40B paru (dimensions, variables, attributs, bornes "
+                        "de nx et ny, valeurs brutes de rr), puis continuer normalement (entrée diagnostic de satellite.yml)")
     parser.add_argument("--attente", type=float, default=ATTENTE)
     parser.add_argument("--heure", help="essai : l'heure nominale de l'image (UTC)")
     parser.add_argument("--fond", help="essai : dossier du fond de ciel clair (gardé d'un essai à l'autre)")
