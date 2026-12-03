@@ -2248,38 +2248,77 @@ def test_eclairs_trouves_par_la_recherche_et_lus_sur_deux_fenetres(monkeypatch):
     assert ecl.read_lightning(t("2026-12-03T09:40"), None) is None
 
 
-def clm_file(codes, meanings="clear_sky cloudy snow_ice undefined", values=(0, 1, 2, 3), axes="radians"):
+CLM_SENS = {"pas_de_donnee": 0, "clear_sky": 1, "cloudy": 2, "clear_snow_ice": 3, "dust": 4}  # inventés : les vrais
+# sens viendront du type énuméré du vrai fichier (journal du passage diagnostic)
+
+
+def clm_file(codes, meanings=None, enum=True, axes="fichier"):
+    """Un faux CLM à la structure du vrai (passage diagnostic du 3 décembre 2026) : cloud_state int8 à type énuméré (comme
+    l'attend satpy, import_enum_information), remplissage -127, x et y int16 en radians avec scale_factor négatif et
+    add_offset positif (colonne 0 à l'ouest une fois x pris en -x, ligne 0 au nord). [codes] : valeurs du fichier, colonne 0
+    à l'ouest, ligne 0 au nord. [enum] faux : flag_values et flag_meanings à la place."""
     import h5py
     n = codes.shape[0]
+    meanings = meanings or CLM_SENS
     buffer = io.BytesIO()
     with h5py.File(buffer, "w") as f:
-        var = f.create_dataset("cloud_state", data=codes.astype(np.uint8))
-        var.attrs["flag_values"] = np.array(values, np.uint8)
-        var.attrs["flag_meanings"] = np.bytes_(meanings)
-        if axes == "radians":
-            f["x"] = np.linspace(-ecl.FCI_BORD, ecl.FCI_BORD, n).astype(np.float32)
-            f["y"] = np.linspace(ecl.FCI_BORD, -ecl.FCI_BORD, n).astype(np.float32)
+        if enum:
+            var = f.create_dataset("cloud_state", data=codes.astype(np.int8), dtype=h5py.enum_dtype(meanings, basetype="i1"))
+        else:
+            var = f.create_dataset("cloud_state", data=codes.astype(np.int8))
+            var.attrs["flag_values"] = np.array(sorted(meanings.values()), np.int8)
+            var.attrs["flag_meanings"] = np.bytes_(" ".join(k for k, _ in sorted(meanings.items(), key=lambda kv: kv[1])))
+        var.attrs["long_name"] = np.bytes_("Cloud Mask")
+        var.attrs["_FillValue"] = np.int8(-127)
+        if axes == "fichier":
+            scale = -2 * ecl.FCI_BORD / (n - 1)
+            for name in ("x", "y"):
+                axis = f.create_dataset(name, data=np.arange(n, dtype=np.int16))
+                axis.attrs["scale_factor"], axis.attrs["add_offset"] = scale, ecl.FCI_BORD
     return buffer.getvalue()
 
 
-def test_masque_de_nuages_lu_par_ses_drapeaux_et_applique():
+def test_masque_de_nuages_lu_par_son_type_enumere_et_applique():
+    """CLM à la structure du vrai fichier : les sens viennent du type énuméré (sinon de flag_values et flag_meanings), une
+    valeur sans sens (-127) est inconnue, x pris en -x (colonne 0 à l'ouest) et y tel quel (ligne 0 au nord)."""
     n = 201
-    codes = np.full((n, n), 1, np.uint8)  # nuage partout
-    codes[:, :100] = 0  # ciel clair à l'ouest
-    codes[:20, :] = 2  # neige au nord
-    mask = ecl.decode_clm(clm_file(codes))
-    got = ecl.mask_on(mask, np.array([70.0, 0.0]), np.array([0.0, -20.0, 20.0]))
-    assert got[1, 1] == ecl.CLAIR and got[1, 2] == ecl.NUAGE and got[0, 0] == ecl.NEIGE
+    codes = np.full((n, n), 2, np.int8)  # cloudy partout
+    codes[:, :100] = 1  # clear_sky à l'ouest
+    codes[:20, :] = 3  # clear_snow_ice au nord
+    codes[100, 150] = -127  # remplissage
+    codes[150, 150] = 4  # poussière : inconnu, l'opacité est gardée
+    for enum in (True, False):
+        mask = ecl.decode_clm(clm_file(codes, enum=enum))
+        assert mask.sens == {0: "pas_de_donnee", 1: "clear_sky", 2: "cloudy", 3: "clear_snow_ice", 4: "dust"}
+        got = ecl.mask_on(mask, np.array([70.0, 0.0]), np.array([0.0, -20.0, 20.0]))
+        assert got[1, 1] == ecl.CLAIR and got[1, 2] == ecl.NUAGE and got[0, 0] == ecl.CLAIR, enum  # neige au sol : fermé
+        assert mask.codes[100, 150] == ecl.INCONNU and mask.codes[150, 150] == ecl.INCONNU
     assert ecl.mask_on(mask, np.array([0.0]), np.array([100.0]))[0, 0] == ecl.INCONNU  # hors du disque
+    assert [ecl.class_of(m) for m in ("clear_sky", "cloud_free", "Cloudy", "cloud over snow", "clear_snow_ice", "snow",
+                                       "space", "no_data", "dust", "Not processed")] == [
+        ecl.CLAIR, ecl.CLAIR, ecl.NUAGE, ecl.NUAGE, ecl.CLAIR, ecl.NEIGE, ecl.INCONNU, ecl.INCONNU, ecl.INCONNU, ecl.INCONNU]
     opacity = np.array([[0.8, 0.8, np.nan]], np.float32)
     closed = ecl.apply_mask(opacity, np.array([[ecl.CLAIR, ecl.NUAGE, ecl.CLAIR]], np.uint8))
     assert closed[0, 0] == 0 and closed[0, 1] == pytest.approx(0.8) and np.isnan(closed[0, 2])
+    # Orientation contrôlée sur l'image : l'accord du masque avec l'opacité est le meilleur tel quel.
+    lats, lons = np.arange(60.0, -60.0, -0.5), np.arange(-60.0, 60.0, 0.5)
+    lat_g, lon_g = np.meshgrid(lats, lons, indexing="ij")
+    op = np.where((lon_g > 0) & (lat_g < 60), 0.9, 0.0).astype(np.float32)  # nuages à l'est, comme le masque
+    agreement = ecl.orientation_agreement(mask, op, lats, lons, step=1)
+    assert max(agreement, key=agreement.get) == "tel quel" and agreement["tel quel"] > 0.95
+    assert agreement["est-ouest retourné"] < 0.2
     # Sans axes dans le fichier : la grille de 2 km de FCI, à la taille du vrai.
-    full = ecl.decode_clm(clm_file(np.zeros((ecl.FCI_N, ecl.FCI_N), np.uint8), axes=None))
+    full = ecl.decode_clm(clm_file(np.zeros((ecl.FCI_N, ecl.FCI_N), np.int8), axes=None))
     assert full.nx[0] == pytest.approx(-ecl.FCI_BORD * ecl.GEOS_H)
-    # Classes non reconnues : illisible, rien n'est supposé.
+    # Sans aucun sens, ou sans clair ni nuage reconnus : illisible, rien n'est supposé.
+    import h5py
+    buffer = io.BytesIO()
+    with h5py.File(buffer, "w") as f:
+        f["cloud_state"] = codes
+    with pytest.raises(ecl.ProduitIllisible, match="ni type énuméré"):
+        ecl.decode_clm(buffer.getvalue())
     with pytest.raises(ecl.ProduitIllisible, match="classes non reconnues"):
-        ecl.decode_clm(clm_file(codes, meanings="a b c d"))
+        ecl.decode_clm(clm_file(codes, meanings={"a": 0, "b": 1, "c": 2, "d": 3, "e": 4}))
 
 
 def test_passage_avec_eclairs_et_masque(tmp_path, monkeypatch):
@@ -2437,3 +2476,21 @@ def test_controle_des_eclairs_tuile_decodee(tmp_path):
     assert os.path.basename(path) == "eclairs-202612031240.png" and "25 points" in logs[-1]
     ys, xs = calc.tile_slice(1, *[int(v) for v in logs[-1].split("tuile 1/")[1].split(",")[0].split("-")])
     assert levels[1][ys, xs].max() == 30.0  # la tuile qui a le plus d'éclairs
+
+
+def test_diagnostic_decrit_le_type_enumere_et_prend_la_derniere_fenetre(monkeypatch):
+    """Le diagnostic écrit les sens du type énuméré de CLM et ce que la recette en fait ; les éclairs du contrôle prennent
+    les deux dernières fenêtres parues (le 3 décembre 2026, LI AFA paraissait une heure après sa fenêtre)."""
+    monkeypatch.setattr(ecl, "search", REAL_SEARCH)
+    n = 201
+    codes = np.full((n, n), 2, np.int8)
+    products = {("2026-12-03T12:50:00Z", "2026-12-03T13:00:00Z"): ("p-clm", ["FCI-2-CLM--FD.nc"])}
+    store = FichiersDataStore({"FCI-2-CLM--FD.nc": clm_file(codes)})
+    logs = []
+    ecl.diagnose(store, t("2026-12-03T13:09"), logs.append, opener=Ouvreur(products, collection=ecl.MASQUE), tries=2)
+    text = "\n".join(logs)
+    assert "type énuméré : 0=pas_de_donnee, 1=clear_sky, 2=cloudy, 3=clear_snow_ice, 4=dust" in text
+    assert "sens lus : 0=pas_de_donnee (0), 1=clear_sky (1), 2=cloudy (2), 3=clear_snow_ice (1), 4=dust (0)" in text
+    windows = {("2026-12-03T12:00:00Z", "2026-12-03T12:10:00Z"): ("p", ["LI-2-AFA--FD--CHK-BODY--x.nc"])}
+    assert ecl.latest_window(ecl.ECLAIRS, t("2026-12-03T13:09"), opener=Ouvreur(windows)) == t("2026-12-03T12:00")
+    assert ecl.latest_window(ecl.ECLAIRS, t("2026-12-03T13:09"), opener=Ouvreur({}), tries=3) is None

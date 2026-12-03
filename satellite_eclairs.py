@@ -16,6 +16,14 @@ fichier BODY porte une liste creuse de pixels, x et y entiers bruts (origine au 
 nord = 5568 - y, colonne = x - 1) et accumulated_flash_area, le nombre de flashs dont l'emprise couvre le pixel ; 20
 accumulations de 30 s dans un fichier de 10 minutes, sommées ici. CLM : la variable qui porte flag_values et flag_meanings
 (CF) ; ses classes se lisent dans flag_meanings ("clear", "snow" ou "ice", "cloud"), rien n'est supposé d'autre.
+
+Vu sur les vrais fichiers (passage diagnostic du 3 décembre 2026, run 47112724427) : LI AFA, fichier BODY de 5 Mo (pas 0,5),
+accumulated_flash_area uint32 "Number of contributing unique flashes to each pixel", décodé tel quel ; CLM, cloud_state int8
+(5 568 x 5 568, valeurs 0 à 8) SANS flag_values ni flag_meanings : comme le lecteur fci_l2_nc de satpy
+(import_enum_information), les sens sont dans le type énuméré netCDF de la variable, lus ici par h5py.check_enum_dtype ;
+x et y entiers avec scale_factor négatif (radians) : satpy prend -x comme coordonnée geos (_get_area_extent : ll_x = -x[0]),
+la colonne 0 est donc à l'ouest, et la ligne 0 au nord (ur_y = y[0]). Le passage diagnostic mesure l'accord du masque avec
+l'opacité de l'infrarouge dans les quatre orientations, pour le confirmer sur l'image.
 """
 import datetime as dt
 import io
@@ -225,40 +233,62 @@ def read_lightning(moment, connexion, log=print, opener=_open):
 # ---------------------------------------------------------------------------------------------------------------------
 # Masque de nuages
 
-def classes_of(var):
-    """{valeur du drapeau : INCONNU, CLAIR, NUAGE ou NEIGE} d'après flag_values et flag_meanings (CF). Lève ProduitIllisible
-    sans eux."""
-    values = var.attrs.get("flag_values")
-    meanings = var.attrs.get("flag_meanings")
+def meanings_of(var):
+    """{valeur : sens} d'une variable de classes : le type énuméré netCDF (comme satpy, import_enum_information), sinon
+    flag_values et flag_meanings (CF). Lève ProduitIllisible sans l'un ni l'autre : rien n'est supposé."""
+    import h5py
+
+    enum = h5py.check_enum_dtype(var.dtype)
+    if enum:
+        return {int(value): str(name) for name, value in enum.items()}
+    values, meanings = var.attrs.get("flag_values"), var.attrs.get("flag_meanings")
     if values is None or meanings is None:
-        raise ProduitIllisible("CLM : flag_values ou flag_meanings absent")
+        raise ProduitIllisible("CLM : ni type énuméré, ni flag_values et flag_meanings")
     if isinstance(meanings, (bytes, np.bytes_)):
         meanings = meanings.decode()
-    words = str(meanings).split()
-    values = np.atleast_1d(values).tolist()
+    words, values = str(meanings).split(), np.atleast_1d(values).tolist()
     if len(words) != len(values):
         raise ProduitIllisible(f"CLM : {len(values)} valeurs pour {len(words)} sens")
-    out = {}
-    for value, word in zip(values, words):
-        w = word.lower()
-        if "clear" in w:
-            out[int(value)] = CLAIR
-        elif "snow" in w or "ice" in w:
-            out[int(value)] = NEIGE
-        elif "cloud" in w:
-            out[int(value)] = NUAGE
-        else:
-            out[int(value)] = INCONNU
+    return {int(value): word for value, word in zip(values, words)}
+
+
+def class_of(meaning):
+    """La classe de la recette d'un sens du fichier : NUAGE s'il parle de nuage sans dire qu'il n'y en a pas ; CLAIR pour un
+    ciel clair ou sans nuage ; NEIGE pour la neige ou la glace sans nuage ; INCONNU pour le reste (espace, pas de donnée,
+    poussière, cendre...), où l'opacité est gardée."""
+    w = meaning.lower().replace("-", "_").replace(" ", "_")
+    no_cloud = any(k in w for k in ("clear", "cloud_free", "cloudfree", "no_cloud", "not_cloud", "free"))
+    if "cloud" in w and not no_cloud:
+        return NUAGE
+    if no_cloud:
+        return CLAIR
+    if "snow" in w or "ice" in w:
+        return NEIGE
+    return INCONNU
+
+
+def classes_of(var):
+    """{valeur : INCONNU, CLAIR, NUAGE ou NEIGE} d'après les sens du fichier (meanings_of). Lève ProduitIllisible si aucun
+    sens ne dit clair ou nuage."""
+    meanings = meanings_of(var)
+    out = {value: class_of(meaning) for value, meaning in meanings.items()}
     if CLAIR not in out.values() or NUAGE not in out.values():
-        raise ProduitIllisible(f"CLM : classes non reconnues ({' '.join(words)})")
+        raise ProduitIllisible(f"CLM : classes non reconnues ({', '.join(f'{v}={m}' for v, m in sorted(meanings.items()))})")
     return out
 
 
 class Masque:
-    """Un masque de nuages décodé : codes INCONNU, CLAIR, NUAGE, NEIGE sur la grille de FCI (axes en mètres geos)."""
+    """Un masque de nuages décodé : codes INCONNU, CLAIR, NUAGE, NEIGE sur la grille de FCI (axes en mètres geos). [sens] :
+    {valeur du fichier : sens}, pour le journal."""
 
-    def __init__(self, codes, nx, ny, h=GEOS_H, a=GEOS_A, b=GEOS_B):
+    def __init__(self, codes, nx, ny, h=GEOS_H, a=GEOS_A, b=GEOS_B, sens=None):
         self.codes, self.nx, self.ny, self.h, self.a, self.b = codes, nx, ny, h, a, b
+        self.sens = sens or {}
+
+    def mirrored(self, east_west=False, north_south=False):
+        """Le même masque retourné (contrôle de l'orientation au passage diagnostic)."""
+        return Masque(self.codes, -self.nx if east_west else self.nx, -self.ny if north_south else self.ny,
+                      self.h, self.a, self.b, self.sens)
 
     def on(self, lats, lons):
         """Les codes aux points lats x lons, au pixel le plus proche ; INCONNU hors du disque ou de la grille."""
@@ -274,27 +304,44 @@ class Masque:
         return out
 
 
+def _scaled(dataset):
+    """Les valeurs d'une variable avec scale_factor et add_offset appliqués (h5py lit les entiers bruts)."""
+    raw = np.asarray(dataset[()], dtype=float)
+    scale = dataset.attrs.get("scale_factor")
+    offset = dataset.attrs.get("add_offset")
+    scale = float(np.atleast_1d(scale)[0]) if scale is not None else 1.0
+    offset = float(np.atleast_1d(offset)[0]) if offset is not None else 0.0
+    return raw * scale + offset
+
+
 def decode_clm(data):
-    """Un fichier CLM -> Masque. La variable est celle qui porte flag_meanings sur une grille 2D ; les axes x et y du fichier
-    s'ils y sont (unité lue à l'étendue, comme H40B), sinon la grille de 2 km de FCI. Lève ProduitIllisible."""
+    """Un fichier CLM -> Masque. La variable est cloud_state (sinon la seule variable 2D de classes) ; ses sens viennent de son
+    type énuméré (ou de flag_values et flag_meanings) ; une valeur sans sens (le remplissage, -127) est INCONNU. Axes x et y du
+    fichier, mis à l'échelle, x pris en -x comme le fait satpy (colonne 0 à l'ouest), en mètres geos ; sans eux, la grille de
+    2 km de FCI. Lève ProduitIllisible."""
     import h5py
 
     try:
         with h5py.File(io.BytesIO(data), "r") as nc:
-            candidates = [name for name, obj in nc.items() if isinstance(obj, h5py.Dataset) and obj.ndim == 2
-                          and "flag_meanings" in obj.attrs]
-            if not candidates:
-                raise ProduitIllisible("CLM : pas de variable 2D à flag_meanings")
-            var = nc["cloud_state"] if "cloud_state" in candidates else nc[candidates[0]]
+            def is_classes(obj):
+                return isinstance(obj, h5py.Dataset) and obj.ndim == 2 and (
+                    h5py.check_enum_dtype(obj.dtype) is not None or "flag_meanings" in obj.attrs)
+
+            if "cloud_state" in nc and nc["cloud_state"].ndim == 2:
+                var = nc["cloud_state"]
+            else:
+                candidates = [name for name, obj in nc.items() if is_classes(obj)]
+                if not candidates:
+                    raise ProduitIllisible("CLM : pas de variable 2D de classes")
+                var = nc[candidates[0]]
+            meanings = meanings_of(var)
             classes = classes_of(var)
-            raw = _raw(var)
-            lut = np.zeros(max(max(classes), int(raw.max(initial=0))) + 1, dtype=np.uint8)
+            raw = np.asarray(var[()]).astype(np.int64)
+            codes = np.full(raw.shape, INCONNU, dtype=np.uint8)
             for value, code in classes.items():
-                if value >= 0:
-                    lut[value] = code
-            codes = np.where((raw >= 0) & (raw < len(lut)), lut[np.clip(raw, 0, len(lut) - 1)], INCONNU).astype(np.uint8)
+                codes[raw == value] = code
             if "x" in nc and "y" in nc and nc["x"].ndim == 1 and nc["y"].ndim == 1:
-                nx, ny, _ = pluie.axes_in_metres(_raw(nc["x"]).astype(float), _raw(nc["y"]).astype(float), GEOS_H)
+                nx, ny, _ = pluie.axes_in_metres(-_scaled(nc["x"]), _scaled(nc["y"]), GEOS_H)
             else:
                 centre = (FCI_N - 1) / 2
                 nx = (np.arange(codes.shape[1]) - centre) * FCI_PAS * GEOS_H
@@ -307,7 +354,23 @@ def decode_clm(data):
         raise ProduitIllisible(f"CLM illisible ({type(error).__name__})") from error
     if codes.shape != (len(ny), len(nx)):
         raise ProduitIllisible(f"CLM : codes de {codes.shape}, axes de {len(ny)} x {len(nx)}")
-    return Masque(codes, nx, ny)
+    return Masque(codes, nx, ny, sens=meanings)
+
+
+def orientation_agreement(mask, opacity, lats, lons, step=4):
+    """L'accord du masque avec l'opacité de l'infrarouge (passage diagnostic), dans les quatre orientations : part des
+    points décidés (clair ou nuage au masque, opacité connue) où "nuage" va avec une opacité de plus de 0,3. La bonne
+    orientation doit l'emporter nettement. Un point sur [step] dans chaque sens."""
+    lats, lons = np.asarray(lats)[::step], np.asarray(lons)[::step]
+    op = np.asarray(opacity)[::step, ::step]
+    out = {}
+    for label, ew, ns in (("tel quel", False, False), ("est-ouest retourné", True, False),
+                          ("nord-sud retourné", False, True), ("les deux retournés", True, True)):
+        codes = mask_on(mask.mirrored(ew, ns), lats, lons)
+        decided = ((codes == CLAIR) | (codes == NUAGE)) & np.isfinite(op)
+        agree = ((codes == NUAGE) == (op > 0.3))[decided]
+        out[label] = float(agree.mean()) if agree.size else float("nan")
+    return out
 
 
 def read_mask(moment, connexion, log=print, opener=_open):
@@ -348,6 +411,17 @@ def apply_mask(opacity, codes):
 # ---------------------------------------------------------------------------------------------------------------------
 # Diagnostic (entrée diagnostic de satellite.yml) : structure des vrais fichiers, pour confirmer ce que ce module suppose
 
+def latest_window(collection, now, opener=_open, tries=12):
+    """Le début de la dernière fenêtre de 10 minutes parue au Data Store pour [collection], en remontant depuis [now] ; None
+    sur [tries] fenêtres. Les fichiers paraissent parfois une heure après la fin de leur fenêtre (3 décembre 2026)."""
+    end = now.replace(minute=now.minute - now.minute % 10, second=0, microsecond=0)
+    for k in range(tries):
+        start = end - (k + 1) * FENETRE
+        if search(collection, start, start + FENETRE, opener) is not None:
+            return start
+    return None
+
+
 def describe_structure(data, label, log=print):
     """La structure seule d'un fichier netCDF du Data Store, au journal : attributs globaux (bornés), variables (type, forme,
     attributs), et pour chaque variable numérique le minimum, le maximum et des centiles bruts. Rien d'autre (ni réponse du
@@ -364,6 +438,9 @@ def describe_structure(data, label, log=print):
                 if not isinstance(obj, h5py.Dataset):
                     return
                 log(f"    variable {name} : {obj.dtype} {obj.shape}")
+                enum = h5py.check_enum_dtype(obj.dtype)
+                if enum:
+                    log(f"      type énuméré : {', '.join(f'{v}={k}' for k, v in sorted(enum.items(), key=lambda kv: kv[1]))}")
                 for key in sorted(obj.attrs):
                     if key in ("DIMENSION_LIST", "REFERENCE_LIST", "_Netcdf4Dimid", "_Netcdf4Coordinates"):
                         continue
@@ -403,6 +480,8 @@ def diagnose(connexion, now, log=print, opener=_open, tries=6):
             if isinstance(decoded, dict):
                 log(f"  diagnostic {label} : {len(decoded)} pixels touchés, {sum(decoded.values()):.0f} flashs-pixels en tout")
             else:
+                log(f"  diagnostic {label} : sens lus : {', '.join(f'{v}={m} ({class_of(m)})' for v, m in sorted(decoded.sens.items()))}"
+                    f" (classes : 0 inconnu, 1 clair, 2 nuage, 3 neige)")
                 shares = {name: float((decoded.codes == code).mean()) for name, code in
                           (("inconnu", INCONNU), ("clair", CLAIR), ("nuage", NUAGE), ("neige", NEIGE))}
                 log(f"  diagnostic {label} : " + ", ".join(f"{n} {v:.1%}" for n, v in shares.items()))

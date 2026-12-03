@@ -683,8 +683,8 @@ LI AFA et du dernier CLM, image composée aussi avec le masque (au journal, par 
 baisse et la baisse moyenne ; en artefact du passage, trois jours, les planches avec et sans masque sur la Méditerranée et
 la zone fine, et la tuile d'éclairs du niveau 1 la plus fournie, décodée). Les deux produits du Data Store (sur la
 grille de 2 km de FCI) se trouvent par la recherche publique, à la fenêtre exacte (leur nom porte l'heure de création), puis
-se téléchargent avec le compte (`satellite_eclairs.py`). Éclairs LI AFA (`EO:EUM:DAT:0687`, environ 0,5 Mo par 10 minutes,
-en ligne vers H + 10 min 45 s) : somme des deux fichiers de H - 10 à H + 10 (éclairs en 20 min), chaque pixel au point le
+se téléchargent avec le compte (`satellite_eclairs.py`). Éclairs LI AFA (`EO:EUM:DAT:0687`, fichier BODY d'environ 5 Mo par 10 minutes,
+en ligne vers H + 10 min 45 s, jusqu'à une heure plus tard certains jours) : somme des deux fichiers de H - 10 à H + 10 (éclairs en 20 min), chaque pixel au point le
 plus proche des niveaux 0 et 1 (le plus grand nombre), tuiles `e/` sur un troisième Worker, `mawsim-satellite-eclairs`,
 gardées 6 heures, rouge en racine jusqu'à 200 ; fichiers en retard : rattrapés aux passages suivants tant que l'image a
 moins de 3 heures. Masque de nuages CLM (`EO:EUM:DAT:0678`, 5,6 Mo, en ligne vers H + 17 min 50 s) : classes lues dans
