@@ -239,10 +239,10 @@ def test_heures_gardees():
     assert sat.kept(t("2026-12-02T06:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T13:00"), newest) == (True, False)
     assert sat.kept(t("2026-11-29T12:00"), newest) == (False, False)  # 72 h 40 min
-    window = [newest - k * sat.PAS for k in range(36)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
+    window = [newest - k * sat.PAS for k in range(18)] + [t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)]
     coarse = [m for m in window if sat.kept(m, newest)[0]]
-    assert len([m for m in window if sat.kept(m, newest)[1]]) == 36
-    assert len(coarse) == 36 + 66
+    assert len([m for m in window if sat.kept(m, newest)[1]]) == 18  # 18 images à 20 minutes sur 6 h
+    assert len(coarse) == 18 + 66
 
 
 def test_manifeste_coherent_avec_les_fichiers():
@@ -1428,13 +1428,13 @@ def test_rattrapage_selon_l_horloge_passee_au_passage(tmp_path, monkeypatch):
     """Le temps qui reste avant l'image suivante se lit sur l'horloge du passage (avant : dt.datetime.now, l'essai de bout en
     bout échouait aux minutes x6 à x9)."""
     newest = t("2026-12-02T12:40")
-    for late, catch_up in ((21, True), (28, False), (26, True)):
+    for late, catch_up in ((21, True), (38, False), (35, True)):
         api, _, args = end_to_end(tmp_path / f"r{late}", monkeypatch, newest)
         clock = lambda late=late: newest + dt.timedelta(minutes=late)  # noqa: E731
         assert sat.run_pass(args, log=lambda *_: None, clock=clock) == 0
         puts = [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"]
-        # 12:40 paraît vers 12:57 ; la suivante, 12:50, au plus tôt à 13:07 min 30 s : à 13:01 ou 13:06, il reste le temps
-        # d'un rattrapage ; à 13:08, non.
+        # 12:40 paraît vers 13:00 ; la suivante, 13:00, au plus tôt à 13:17 min 30 s : à 13:01 ou 13:15, il reste le temps
+        # d'un rattrapage ; à 13:18, non.
         assert puts == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL] * (2 if catch_up else 1), late
 
 
@@ -1481,12 +1481,12 @@ def test_panne_exterieure_echec_seulement_apres_80_minutes(tmp_path, monkeypatch
 
 def test_manifeste_de_72_heures_liste_les_heures_des_niveaux_fins():
     newest = t("2026-12-02T12:40")
-    fine = [newest - k * sat.PAS for k in range(36)]
+    fine = [newest - k * sat.PAS for k in range(18)]  # 18 images à 20 minutes
     hourly = [m for m in (t("2026-12-02T06:00") - dt.timedelta(hours=h) for h in range(80)) if sat.kept(m, newest)[0]]
     main = full_state(fine + hourly, levels=(0, 1)) | full_state(fine, levels=(2,))
     fin = full_state(fine + hourly, levels=(5,)) | full_state(fine, levels=(3, 4))
     app = sat.manifest({sat.WORKER_PRINCIPAL: main, sat.WORKER_FIN: fin}, set(), newest, newest, {w: w for w in sat.ORDRE_ENVOI})
-    assert len(app["times"]) == 102
+    assert len(app["times"]) == 84  # 18 + 66 heures rondes
     by_level = {lv["id"]: lv for lv in app["levels"]}
     for level in (0, 5, 1):
         assert "times" not in by_level[level]
@@ -1683,3 +1683,142 @@ def test_outil_de_comparaison_de_la_pluie_sans_compte(tmp_path):
     assert comparer.run("https://base", moment, 2, box, 0.1, read=files.__getitem__, read_reference=reference(True),
                         log=logs.append) == 1
     assert "nord sud retourne colle mieux" in logs[-1]
+
+
+# --- Premier passage réel, 3 décembre 2026 : EUMETView arrêté, rattrapage, diagnostic sans image nouvelle -----------------
+
+def test_eumetview_en_retard_annonce_et_capacites_au_journal(capsys):
+    """Le 3 décembre 2026, toutes les couches d'EUMETView se sont arrêtées vers 7 h 40 (Meteosat 12 et MSG) : le passage le
+    dit en avertissement, avec l'heure de chaque couche, au lieu d'un simple "rien à faire"."""
+    IR, VIS = lecture.INFRAROUGE, lecture.VISIBLE
+    seen = {IR: t("2026-12-03T07:40"), VIS: t("2026-12-03T07:40")}
+    logs = []
+    sat.no_new_image(t("2026-12-03T07:40"), seen, t("2026-12-03T08:41"), logs.append)
+    out = capsys.readouterr().out
+    assert out.startswith("::warning::EUMETView en retard : sa dernière image date de 2026-12-03T07:40Z, il y a 61 minutes")
+    assert "ir105_hrfi 2026-12-03T07:40Z" in out and "vis06_hrfi 2026-12-03T07:40Z" in out and logs == []
+    # Retard ordinaire (image parue il y a 30 minutes, la suivante pas encore) : une ligne au journal, pas d'avertissement.
+    sat.no_new_image(t("2026-12-03T07:40"), {IR: t("2026-12-03T07:40")}, t("2026-12-03T08:10"), logs.append)
+    assert capsys.readouterr().out == ""
+    assert logs == ["Pas d'image nouvelle après 2026-12-03T07:40Z : rien à faire (capacités d'EUMETView : ir105_hrfi 2026-12-03T07:40Z)."]
+
+
+def test_reprise_apres_une_panne_d_eumetview_l_image_la_plus_recente_d_abord(tmp_path, monkeypatch):
+    """Après une heure d'arrêt d'EUMETView, ses capacités listent 8 h 50 : le passage traite le créneau de 20 minutes le plus
+    récent, 8 h 40 (pas 8 h 00, le suivant de la dernière publiée, ni 8 h 50, hors de la cadence), puis, s'il reste du temps,
+    rattrape la plus récente des manquées (8 h 20), jamais la plus vieille."""
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T07:40"))
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:01")) == 0
+    seen_now = [t("2026-12-03T08:50")]
+    asked = []
+
+    def wait_for(moment, deadline, **kw):
+        asked.append(moment)
+        return seen_now[0] if seen_now[0] >= moment else None
+
+    monkeypatch.setattr(lecture, "wait_for", wait_for)
+    VUS.clear()
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:08")) == 0
+    assert asked == [t("2026-12-03T08:00")]
+    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T08:40"), t("2026-12-03T08:20")]
+    # Plus de temps pour un rattrapage (la suivante, 9 h 40, paraît au plus tôt à 9 h 57 min 30 s) : l'image seule.
+    seen_now[0] = t("2026-12-03T09:30")
+    VUS.clear()
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T09:57")) == 0
+    assert [moment for moment, _, _ in VUS] == [t("2026-12-03T09:20")]
+
+
+def test_cadence_de_20_minutes_et_attente_courte():
+    """Une image toutes les 20 minutes (:00, :20, :40) ; le passage n'attend que 4 minutes (le minuteur le lance quand l'image
+    doit être là). Une image à :10, :30 ou :50 publiée avant le passage à 20 minutes compte pour son créneau : la suivante
+    demandée est le créneau d'après, jamais une heure hors de la cadence."""
+    assert sat.PAS == dt.timedelta(minutes=20) and sat.ATTENTE == 240
+    assert [sat.slot(t(f"2026-12-03T08:{m:02d}")).minute for m in (0, 10, 19, 20, 39, 40, 50, 59)] == [0, 0, 0, 20, 20, 40, 40, 40]
+    assert sat.slot(t("2026-12-03T07:50")) + sat.PAS == t("2026-12-03T08:00")
+    assert sat.H40B_PAS == dt.timedelta(minutes=10)  # H40B reste aux 10 minutes pour le diagnostic
+
+
+class DiagConnexion:
+    """Un Data Store où seul le fichier de [present] existe ; retient les produits demandés."""
+    refus, connexions, renouvele = None, 0, False
+
+    def __init__(self, present, data=b"octets du fichier", error=None):
+        self.present, self.data, self.error, self.asked = present, data, error, []
+
+    def download(self, collection, product, entry=None):
+        self.asked.append(product)
+        if self.error:
+            raise self.error
+        return self.data if product == pluie_file_name(self.present) else None
+
+
+def pluie_file_name(moment):
+    import satellite_pluie as pluie
+    return pluie.file_name(moment)
+
+
+def test_diagnostic_du_dernier_fichier_h40b_paru():
+    import satellite_eumetsat as eum
+    described, logs = [], []
+    connexion = DiagConnexion(t("2026-12-03T08:00"))
+    # À 8 h 42, on essaie 8 h 20, 8 h 10, puis 8 h 00 (paru) : décrit, puis on s'arrête.
+    assert sat.diagnose_latest(connexion, t("2026-12-03T08:42"), logs.append, described.append) == t("2026-12-03T08:00")
+    assert [name[-22:-10] for name in connexion.asked] == ["202612030820", "202612030810", "202612030800"]
+    assert connexion.asked[0].endswith("202612030820_PINFCI.nc") and described == [b"octets du fichier"]
+    assert "image de 2026-12-03T08:00Z (2 heure(s) plus récente(s) absente(s))" in logs[-1]
+    # Rien sur deux heures : dit, sans exception.
+    logs.clear()
+    assert sat.diagnose_latest(DiagConnexion(t("2026-12-01T00:00")), t("2026-12-03T08:42"), logs.append, described.append) is None
+    assert "aucun fichier de 2026-12-03T06:30Z à 2026-12-03T08:20Z" in logs[-1]
+    # Erreurs : le type seul, jamais le message (il pourrait porter une réponse du Data Store).
+    logs.clear()
+    boom = DiagConnexion(t("2026-12-03T08:00"), error=RuntimeError("réponse : utilisateur@exemple.org"))
+    assert sat.diagnose_latest(boom, t("2026-12-03T08:42"), logs.append, described.append) is None
+    assert logs == ["  diagnostic H40B : Data Store en échec (RuntimeError)"]
+    refused = DiagConnexion(t("2026-12-03T08:00"), error=eum.RefusCompte("connexion : identifiant ou mot de passe refusé par le CAS"))
+    logs.clear()
+    sat.diagnose_latest(refused, t("2026-12-03T08:42"), logs.append, described.append)
+    assert logs == ["  diagnostic H40B : connexion : identifiant ou mot de passe refusé par le CAS"]
+    logs.clear()
+    sat.diagnose_latest(None, t("2026-12-03T08:42"), logs.append, described.append)
+    assert "secrets EUMETSAT_USERNAME et EUMETSAT_PASSWORD absents" in logs[-1]
+
+
+def test_diagnostic_tourne_meme_sans_image_nouvelle(tmp_path, monkeypatch):
+    """L'entrée diagnostic décrit le dernier fichier H40B paru au début du passage, même quand EUMETView n'a rien de neuf ; une
+    seule fois par passage (pas de second diagnostic pendant l'image) ; sans l'entrée, aucun téléchargement de diagnostic."""
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T07:40"))
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:01")) == 0
+    described = []
+    monkeypatch.setattr(sat.pluie, "describe", lambda data, log=print: described.append(data))
+    connexion = DiagConnexion(t("2026-12-03T08:10"))
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None, jeton=None: connexion))
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)  # EUMETView arrêté
+    args.diagnostic = True
+    logs = []
+    assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T08:38")) == 0
+    assert described == [b"octets du fichier"] and connexion.asked[0].endswith("202612030820_PINFCI.nc")
+    assert any("dernier fichier paru, image de 2026-12-03T08:10Z" in line for line in logs)
+    # Avec une image nouvelle : le diagnostic au début, puis l'image lit sa pluie sans second diagnostic.
+    described.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: t("2026-12-03T08:10"))
+    monkeypatch.setattr(sat.eumetsat, "read_rain", lambda moment, conn, log, last=True, describe=None: (describe and describe(b"x"), None)[1])
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:31")) == 0
+    assert described == [b"octets du fichier"]
+    # Sans l'entrée : aucun téléchargement de diagnostic.
+    args.diagnostic = False
+    connexion.asked.clear()
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T08:48")) == 0
+    assert connexion.asked == []
+
+
+def test_fond_nourri_trois_fois_par_jour_a_20_minutes():
+    """À 20 minutes, chaque nœud du fond (heure de la journée) est nourri par 3 images par jour (H - 20, H, H + 20), contre 6
+    à 10 minutes : SEUIL_FOND (12 images, gardé en images) demande quatre jours au lieu de deux."""
+    day = [t("2026-12-03T00:00") + k * sat.PAS for k in range(72)]
+    fed = [0] * calc.KNOTS
+    for moment in day:
+        fed[calc.knots_around(moment)[3]] += 1
+    assert fed == [3] * calc.KNOTS
+    assert sat.SEUIL_FOND / 3 == 4

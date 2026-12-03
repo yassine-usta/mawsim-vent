@@ -33,7 +33,7 @@ LEVELS = [
     # avec le principal, celui-ci passerait la garde de 15 000 fichiers (16 802).
     {"id": 5, "step": 0.08, "rows": 6, "cols": 12, "row_min": 0, "row_max": 5, "col_min": 3, "col_max": 8, "worker": "fin"},
 ]
-LEVEL_FINE = (2, 3, 4)  # niveaux qui n'ont que les images à 10 minutes des 6 dernières heures (5)
+LEVEL_FINE = (2, 3, 4)  # niveaux qui n'ont que les images à 20 minutes des 6 dernières heures (5)
 LEVELS_BY_STEP = sorted(LEVELS, key=lambda lv: -lv["step"])
 # La grille de la pluie H40B chez EUMETView (9 000 x 9 000 points de 0,01556°) : hors d'elle, la pluie est inconnue
 # (contrat, rain.zone).

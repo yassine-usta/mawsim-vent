@@ -1,13 +1,13 @@
-# Satellite composé de la carte de Mawsim : une image de Meteosat 12 toutes les 10 minutes, lue chez EUMETView sans compte
+# Satellite composé de la carte de Mawsim : une image de Meteosat 12 toutes les 20 minutes (:00, :20, :40), lue chez EUMETView sans compte
 # (visible, infrarouge) et au Data Store d'EUMETSAT avec le compte de l'utilisateur (pluie H40B du H SAF), composée en tuiles
 # de valeurs (opacité des nuages, température de brillance, pluie) et publiée sur deux Workers de Cloudflare,
 # `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste satellite.json dans la même version que ses tuiles). Contrat des
 # tuiles : format-tuiles-satellite.md, tenu à côté de l'application.
 #
 # À part de vent.yml (comme stations.yml) : rien sur GitHub Pages, index.json jamais réécrit ici (son entrée layers.satellite
-# est écrite par publier.py). Lancé par le minuteur (cloudflare/minuteur, WORKFLOW_SATELLITE) au tour de :x0, juste avant que
-# l'image paraisse chez EUMETView (vers :x0 min 30 s) : le passage attend l'image lui-même, 9 minutes au plus, puis lit,
-# compose et envoie. Une image manquée des 6 dernières heures est rattrapée s'il reste du temps (jamais remplacée par une
+# est écrite par publier.py). Lancé par le minuteur (cloudflare/minuteur, WORKFLOW_SATELLITE) quand l'image doit être là chez
+# EUMETView (tour de H + 20 min, ou de H + 25 si le premier n'a rien lancé) : le passage l'attend 4 minutes au plus, sans
+# elle sort en succès, puis lit, compose et envoie. Une image manquée des 6 dernières heures est rattrapée s'il reste du temps (jamais remplacée par une
 # voisine). Seuls les fichiers neufs partent, par l'API d'envoi direct de Cloudflare (satellite_envoi.py) : pas de wrangler.
 name: Satellite
 
@@ -19,7 +19,7 @@ on:
         type: boolean
         default: false
       diagnostic:
-        description: Écrire au journal la structure seule du premier fichier de pluie H40B téléchargé (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis continuer normalement
+        description: Écrire au journal, au début du passage et même sans image nouvelle, la structure seule du dernier fichier de pluie H40B paru au Data Store (dimensions, variables, attributs, bornes de nx et ny, valeurs brutes de rr), puis continuer normalement
         type: boolean
         default: false
 

@@ -382,13 +382,14 @@ def add_relief(index, live, suffix, read=read_json):
         index.setdefault("layers", {})["relief"] = entry
 
 
-SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 10 minutes par satellite.py
+SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 20 minutes par satellite.py
 
 
 def add_satellite(index, live, suffix, read=read_json):
     """L'entrée "satellite" de l'index, sur le modèle exact de "stations" : l'adresse du Worker du satellite et de son manifeste
-    satellite.json, que `satellite.yml` renvoie toutes les 10 minutes sans toucher à l'index. Écrite quand le Worker répond et
-    que son fond de ciel clair est assez nourri (etat.json, "fond_pret" : chaque nœud a vu 12 images, deux jours environ ;
+    satellite.json, que `satellite.yml` renvoie toutes les 20 minutes sans toucher à l'index. Écrite quand le Worker répond et
+    que son fond de ciel clair est assez nourri (etat.json, "fond_pret" : chaque nœud a vu 12 images, quatre jours environ à une image
+    toutes les 20 minutes ;
     avant, l'opacité vient presque de l'infrarouge seul et l'app garde les images d'EUMETView). Un fond pas encore prêt, ou
     vidé par l'entrée "repartir" de satellite.yml, retire l'entrée jusqu'à ce qu'il soit de nouveau nourri. Worker
     injoignable : entrée de l'index en ligne reprise ; tant qu'il n'existe pas, pas d'entrée."""
