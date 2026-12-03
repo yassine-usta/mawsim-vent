@@ -156,5 +156,109 @@ def decode(data, check=True):
     return out
 
 
+CENTILES = (0, 1, 5, 25, 50, 75, 95, 99, 100)
+POINTS_DIAGNOSTIC = (("point sous le satellite", 0.0, 0.0), ("45° N 0°", 45.0, 0.0), ("0° 45° E", 0.0, 45.0),
+                     ("Tunis", 36.8, 10.2), ("45° S 30° O", -45.0, -30.0))
+
+
+def _shown(value, width=100):
+    """Une valeur d'attribut lisible, bornée à [width] caractères (la licence est longue)."""
+    if isinstance(value, (bytes, np.bytes_)):
+        value = value.decode(errors="replace")
+    if isinstance(value, np.ndarray):
+        if value.size == 1:
+            value = value.item()
+        else:
+            value = value.tolist() if value.size <= 8 else f"tableau {value.dtype} {value.shape}"
+    if type(value).__name__ in ("Reference", "RegionReference"):
+        value = "référence HDF5"
+    text = repr(value)
+    return text if len(text) <= width else text[:width - 3] + "..."
+
+
+def _axis(dim):
+    """Le nom de l'échelle de dimension attachée à un axe (nx, ny), sinon son étiquette, sinon "?"."""
+    try:
+        return dim[0].name.lstrip("/") if len(dim) else (dim.label or "?")
+    except Exception:  # noqa: BLE001
+        return "?"
+
+
+def _summary(values):
+    """Nombre, minimum, maximum et centiles bruts d'un tableau (sans les NaN)."""
+    finite = values[np.isfinite(values)] if values.dtype.kind == "f" else values.ravel()
+    if finite.size == 0:
+        return "aucune valeur finie"
+    cents = np.percentile(finite, CENTILES)
+    return (f"{finite.size} valeurs, min {finite.min():g}, max {finite.max():g}, centiles "
+            + " ".join(f"p{c}={v:g}" for c, v in zip(CENTILES, cents)))
+
+
+def describe(data, log=print):
+    """Le diagnostic du fichier H40B (entrée diagnostic de satellite.yml) : sa structure seule, au journal. Dimensions,
+    variables (type, forme, blocs, compression, attributs), attributs globaux, bornes et pas de nx et ny, et pour rr et qind
+    le compte des valeurs manquantes, le minimum, le maximum et des centiles bruts ; puis ce qu'en tire decode() : position
+    de quelques points dans la grille, pluie lue, part de valeurs dans la garde. Rien du Data Store (ni réponse, ni
+    identifiant, ni jeton) : seulement le contenu du fichier du H SAF. Jamais d'exception : une erreur ne journalise que son
+    type."""
+    import h5py
+
+    log(f"  diagnostic H40B : fichier de {len(data)} octets, signature {data[:8]!r}")
+    try:
+        with h5py.File(io.BytesIO(data), "r") as nc:
+            for key in sorted(nc.attrs):
+                log(f"    global {key} = {_shown(nc.attrs[key])}")
+            for name in sorted(nc):
+                obj = nc[name]
+                if not isinstance(obj, h5py.Dataset):
+                    log(f"    groupe {name} : {sorted(obj)[:20]}")
+                    continue
+                log(f"    variable {name} : {obj.dtype} {obj.shape}, blocs {obj.chunks}, compression {obj.compression}, "
+                    f"échelle de dimension {'oui' if obj.is_scale else 'non'}, axes {[_axis(d) for d in obj.dims]}")
+                for key in sorted(obj.attrs):
+                    if key in ("DIMENSION_LIST", "REFERENCE_LIST", "_Netcdf4Dimid", "_Netcdf4Coordinates"):
+                        log(f"      {key} : (attribut interne du netCDF)")
+                        continue
+                    log(f"      {key} = {_shown(obj.attrs[key])}")
+            for name in ("nx", "ny"):
+                if name not in nc:
+                    log(f"    {name} absente")
+                    continue
+                axis = nc[name][()].astype(float)
+                steps = np.diff(axis) if axis.size > 1 else np.array([np.nan])
+                log(f"    {name} : premier {axis[0]:.8g}, dernier {axis[-1]:.8g}, min {np.nanmin(axis):.8g}, max {np.nanmax(axis):.8g}, "
+                    f"pas premier {steps[0]:.8g}, pas min {np.nanmin(steps):.8g}, pas max {np.nanmax(steps):.8g}, "
+                    f"NaN {int(np.isnan(axis).sum())}")
+            for name in (VARIABLE, "qind"):
+                if name not in nc:
+                    log(f"    {name} absente")
+                    continue
+                var = nc[name]
+                raw = var[()]
+                missing = [_attr(var, k) for k in ("missing_value", "_FillValue") if _attr(var, k) is not None]
+                counts = ", ".join(f"{float(v):g} : {int((raw == v).sum())}" for v in missing) or "aucune déclarée"
+                valid = raw.astype(np.float64)
+                for value in missing:
+                    valid = np.where(raw == value, np.nan, valid)
+                log(f"    {name} brut : {raw.size} points ; manquantes ({counts}) ; négatives {int((raw < 0).sum())} ; "
+                    f"nulles {int((raw == 0).sum())} ; positives {int((raw > 0).sum())}")
+                log(f"    {name} brut, tout : {_summary(raw.astype(np.float64))}")
+                log(f"    {name} brut, sans les manquantes : {_summary(valid)}")
+    except Exception as error:  # noqa: BLE001 (le type seulement)
+        log(f"  diagnostic H40B : structure illisible ({type(error).__name__})")
+        return
+    try:
+        rain = decode(data, check=False)
+    except Exception as error:  # noqa: BLE001
+        log(f"  diagnostic H40B : decode() en échec ({type(error).__name__} : {str(error)[:120]})")
+        return
+    for label, lat, lon in POINTS_DIAGNOSTIC:
+        rows, cols = rain.positions(np.array([lat]), np.array([lon]))
+        value = rain.on(np.array([lat]), np.array([lon]))[0, 0]
+        log(f"    {label} ({lat:g}, {lon:g}) : ligne {rows[0, 0]:.1f}, colonne {cols[0, 0]:.1f} sur {rain.rain.shape}, "
+            f"pluie {value:.2f} mm/h")
+    log(f"    part de valeurs à moins de {GARDE_RAYON:.0f}° : {rain.finite_share():.1%} (garde {GARDE_PART:.0%})")
+
+
 def file_name(moment):
     return f"W_IT-HSAF-ROME,SATELLITE,h40B_C_LIIB_{moment:%Y%m%d%H%M}_PINFCI.nc"
