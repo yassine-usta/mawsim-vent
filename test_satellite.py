@@ -603,6 +603,18 @@ def test_attente_de_l_image_par_les_capacites_fraiches():
                             sleep=lambda s: now.__setitem__(0, now[0] + s)) is None
 
 
+def test_disque_lu_a_0_04_aux_points_du_niveau_1():
+    """Depuis le 3 décembre 2026 (vérification, rapport A7 R11) : le disque se lit directement aux points de G1E, 0,04°,
+    sans marge ni moyenne ; quatre fois moins de points qu'à 0,02°."""
+    if os.environ.get("SATELLITE_PAS_DISQUE"):
+        pytest.skip("pas du disque réglé par l'environnement")
+    assert calc.PAS_DISQUE == 0.04 and calc.FACTEUR_DISQUE == 1
+    assert calc.DISQUE_LU.shape == calc.G1E.shape and calc.DISQUE_LU.lat_n == calc.G1E.lat_n
+    values = np.arange(12, dtype=np.float32).reshape(3, 4)
+    assert (calc.disc_to_g1(values) == values).all()
+    assert calc.DISQUE_LU.nlat * calc.DISQUE_LU.nlon < 17e6
+
+
 def test_disque_lu_rapporte_aux_points_du_niveau_1():
     grid = calc.DISQUE_LU
     lats = np.repeat(grid.lats()[:, None], 3, axis=1)
@@ -1489,11 +1501,27 @@ def test_passage_de_bout_en_bout(tmp_path, monkeypatch):
             sat.safe_folder(bad)
 
 
-def test_panne_exterieure_echec_seulement_apres_80_minutes(tmp_path, monkeypatch):
-    first, moment = published(tmp_path, monkeypatch, moment=t("2026-12-02T12:40"))
-    monkeypatch.setattr(sat, "annonce", lambda kind, message: None)
-    assert sat.stale_exit(first, moment + dt.timedelta(minutes=60)) == 0
-    assert sat.stale_exit(first, moment + dt.timedelta(minutes=81)) == 1
+def test_panne_exterieure_courriel_seulement_quand_il_faut_agir(tmp_path, monkeypatch):
+    """Le 3 décembre 2026, EUMETView listait ses images 60 à 70 min après leur heure : l'alerte de 80 minutes partait à presque
+    chaque passage. Échec (courriel) seulement si EUMETView a une image d'au moins une heure plus récente que notre dernière
+    (la panne est ici), ou après 3 heures sans image ; sinon un avertissement."""
+    first, moment = published(tmp_path, monkeypatch, moment=t("2026-12-03T10:00"))
+    said = []
+    monkeypatch.setattr(sat, "annonce", lambda kind, message: said.append((kind, message)))
+    IR = lecture.INFRAROUGE
+    assert sat.stale_exit(first, moment + dt.timedelta(minutes=60)) == 0 and said == []  # moins de 80 min : rien
+    # 11 h 20 : EUMETView n'a que 10 h 20 (son propre retard) ; la lecture de 10 h 20 a échoué ici : avertissement.
+    assert sat.stale_exit(first, t("2026-12-03T11:21"), {IR: t("2026-12-03T10:20")}) == 0
+    assert said[-1][0] == "warning" and "EUMETView n'a rien de plus récent que 2026-12-03T10:20Z" in said[-1][1]
+    # Capacités inconnues : avertissement aussi.
+    assert sat.stale_exit(first, t("2026-12-03T11:21")) == 0 and "inconnues" in said[-1][1]
+    # EUMETView a une image d'une heure plus récente que la nôtre : 10 h 20 y est depuis 40 min au moins, panne ici.
+    assert sat.stale_exit(first, t("2026-12-03T11:30"), {IR: t("2026-12-03T11:00")}) == 1
+    assert said[-1][0] == "error" and "la panne est de notre côté" in said[-1][1]
+    assert sat.stale_exit(first, t("2026-12-03T11:30"), {IR: t("2026-12-03T10:50")}) == 0  # 50 min d'avance : pas encore
+    # Plus de 3 heures sans image : échec quelle qu'en soit la cause.
+    assert sat.stale_exit(first, t("2026-12-03T13:01"), {IR: t("2026-12-03T10:00")}) == 1 and "plus de 3 h" in said[-1][1]
+    assert sat.stale_exit(first, t("2026-12-03T12:59"), {IR: t("2026-12-03T10:00")}) == 0
     assert sat.stale_exit(None, moment) == 1
 
 

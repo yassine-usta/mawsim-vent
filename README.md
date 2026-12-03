@@ -627,7 +627,8 @@ soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se co
 
 1. relit la légende de l'infrarouge (rampe 0 transparent, 1 `#FEFEFE`, 255 `#010101`) : si elle change, rien n'est publié ;
 2. lit chez EUMETView, en une seule file de deux requêtes, les plus gros morceaux d'abord : l'infrarouge et le visible sur les
-   points du niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,02° jusqu'à 81° (la Terre se voit jusqu'à 81,3°), le
+   points du niveau 3 (Europe et Méditerranée, 0,01°), du disque à 0,04° jusqu'à 81° (la Terre se voit jusqu'à 81,3° ; lu à
+   0,02° puis moyenné jusqu'au 3 décembre 2026, quatre fois plus de points pour un écart sans biais), le
    visible sur les points du niveau 4 (zone fine, 0,005°) quand le soleil y passe 3° (son infrarouge est interpolé de la grille
    de 0,01°, sa maille native). Fond noir demandé (`BGCOLOR=0x000000`) : hors du disque, le serveur peindrait sinon du blanc
    (gris 255, +30 °C). Chaque réponse est contrôlée : le serveur rend l'image la plus proche quand l'heure demandée n'existe
@@ -638,7 +639,7 @@ soleil ne peut pas en décider, car le disque descend à 81° S, où il ne se co
    elle n'y était pas encore ; sans elle, l'image part sans pluie, absente de `rain_times` ;
 4. écarte une image rayée (une rangée plus claire que ses voisines de plus de 10 gris au visible, plus froide à
    l'infrarouge, sur toutes les grilles lues) ;
-5. compose l'opacité sur trois grilles (niveau 4 ; niveau 3 ; disque à 0,04° jusqu'à 81°, moyenné depuis 0,02°), puis fait
+5. compose l'opacité sur trois grilles (niveau 4 ; niveau 3 ; disque à 0,04° jusqu'à 81°), puis fait
    le niveau 2 depuis le 3, le niveau 1 en découpant le disque à 75°, et les niveaux 0,08° (tuiles de 30°) et 0,16° par moyenne
    des points fins (demi-poids aux bords de la maille) ;
 6. écrit les 411 tuiles (375 du contrat et 36 au niveau 0,08°), envoie `mawsim-satellite-fin` (niveaux 3, 4 et 0,08°) puis
@@ -660,7 +661,9 @@ synthétique), à côté de l'application.
 
 **Sorties du passage.** Une panne extérieure (EUMETView, Data Store, Cloudflare injoignable, capacités illisibles pendant 4
 minutes, EUMETView lui-même en retard de plus de 45 minutes) finit en succès avec un avertissement (`::warning::`) ; le passage finit en échec (un courriel de GitHub) seulement
-sans image publiée depuis 80 minutes, ou pour ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
+quand il faut agir : plus de 80 minutes sans image publiée alors qu'EUMETView a une image d'au moins une heure plus récente
+que notre dernière (la suivante de la nôtre y est alors depuis 40 minutes au moins : la panne est ici), plus de 3 heures sans
+image quelle qu'en soit la cause, ou ce qui demande une personne : légende changée, jeton de Cloudflare refusé, mot
 de passe EUMETSAT refusé, `etat.json` absent alors que le manifeste est en ligne. Ce dernier cas ne touche à rien. L'entrée
 `repartir` de `satellite.yml` vide seulement le Worker dont `etat.json` manque ; l'autre garde ses tuiles et son état. Si c'est
 le principal, ses fichiers du fond de ciel clair sont inconnus : le fond repart de zéro (comptes à 0, `fond_pret` faux, entrée

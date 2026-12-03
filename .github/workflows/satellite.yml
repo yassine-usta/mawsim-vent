@@ -63,7 +63,7 @@ jobs:
 
       # La pluie H40B se lit au Data Store d'EUMETSAT avec le compte de l'utilisateur (connexion v2) ; sans ces deux secrets,
       # les images partent sans pluie. Une panne d'EUMETView ou du Data Store finit en avertissement, en échec seulement
-      # sans image publiée depuis 80 minutes ; un premier mot de passe refusé fait échouer un seul passage, puis 6 h sans connexion ni échec.
+      # quand il faut agir (80 min sans image alors qu'EUMETView en a une d'une heure plus récente, ou 3 h sans image) ; un premier mot de passe refusé fait échouer un seul passage, puis 6 h sans connexion ni échec.
       - name: Composer et publier l'image nouvelle
         id: passage
         run: |
