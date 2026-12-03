@@ -346,3 +346,103 @@ test("sans WORKFLOW_STATIONS, le minuteur ne touche pas aux stations", async () 
   assert.equal(d.stations, null);
   assert.ok(!appels.some((a) => a.url.includes("stations.yml")));
 });
+
+// --- satellite.yml : lancé aussi par le minuteur, par ses propres décisions -------------------------------------------------------------
+
+import { ATTENTE_SAUTE_MINUTES, ECART_SATELLITE_MINUTES, deciderSatellite } from "../src/minuteur.js";
+
+const S = (minute, heure = 13) => new Date(Date.UTC(2026, 11, 2, heure, minute));
+const passageSatellite = (minutes, maintenant, status = "completed", event = "workflow_dispatch") => ({
+  status, event, conclusion: status === "completed" ? "success" : null, created_at: new Date(maintenant.getTime() - minutes * 60e3).toISOString(),
+});
+
+test("satellite : sans passage récent, le tour lance un passage (qui attendra l'image lui-même)", () => {
+  assert.equal(deciderSatellite({ passages: [], maintenant: S(0) }).action, "lancer");
+  assert.equal(deciderSatellite({ passages: [passageSatellite(10, S(10))], maintenant: S(10) }).action, "lancer");
+});
+
+test("satellite : jamais de second lancement si un passage attend ou tourne, quel que soit son déclencheur", () => {
+  for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
+    for (const event of ["workflow_dispatch", "schedule"]) {
+      const d = deciderSatellite({ passages: [passageSatellite(30, S(10), status, event)], maintenant: S(10) });
+      assert.equal(d.action, "attendre", `${status} ${event}`);
+    }
+  }
+});
+
+test(`satellite : le tour de :x5 ne double pas celui de :x0 (${ECART_SATELLITE_MINUTES} minutes au moins entre deux lancements)`, () => {
+  assert.equal(deciderSatellite({ passages: [passageSatellite(5, S(5))], maintenant: S(5) }).action, "attendre");
+  assert.equal(deciderSatellite({ passages: [passageSatellite(ECART_SATELLITE_MINUTES - 1, S(5))], maintenant: S(5) }).action, "attendre");
+  assert.equal(deciderSatellite({ passages: [passageSatellite(ECART_SATELLITE_MINUTES, S(5))], maintenant: S(5) }).action, "lancer");
+  // Le tour de :x0 a échoué (rien de lancé) : celui de :x5 rattrape.
+  assert.equal(deciderSatellite({ passages: [passageSatellite(15, S(5))], maintenant: S(5) }).action, "lancer");
+});
+
+test("satellite : passages illisibles, jamais de lancement à l'aveugle ; passages mal datés, pas de plantage", () => {
+  assert.equal(deciderSatellite({ passages: null, maintenant: S(0) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [{ status: "completed", created_at: "pas une date" }, { status: "completed" }], maintenant: S(0) }).action, "lancer");
+});
+
+function fauxServeursSatellite({ passagesSatellite = [], satelliteListe = 200, statutSatellite = 204, ventListe = 200 }) {
+  const appels = [];
+  const repondre = (corps, status = 200) => new Response(JSON.stringify(corps), { status, headers: { "Content-Type": "application/json" } });
+  const index = { run: "2026-11-22T06:00Z", layers: { dust: { run: "2026-11-22T00:00Z" }, uv: { run: "2026-11-22T00:00Z" } } };
+  globalThis.fetch = async (url, options = {}) => {
+    url = String(url);
+    appels.push({ url, options });
+    if (url.endsWith("/modele_essai/latest.json")) return repondre(icon("2026-11-22T06:00:00Z"));
+    if (url.endsWith("/cams_essai/latest.json")) return repondre(CAMS);
+    if (url.includes("/satellite.yml/runs?")) return satelliteListe !== 200 ? new Response("refus", { status: satelliteListe }) : repondre({ workflow_runs: passagesSatellite });
+    if (url.includes("/vent.yml/runs?")) return ventListe !== 200 ? new Response("refus", { status: ventListe }) : repondre({ workflow_runs: [] });
+    if (url.endsWith("/satellite.yml/dispatches")) return new Response(null, { status: statutSatellite });
+    throw new Error(`adresse inattendue : ${url}`);
+  };
+  const env = {
+    SOURCE: "https://source.test/data_spatial", MODELE: "modele_essai", MODELE_CAMS: "cams_essai", GITHUB_API: "https://github.test", BRANCHE: "main", WORKFLOW: "vent.yml",
+    WORKFLOW_SATELLITE: "satellite.yml", GITHUB_TOKEN: "jeton-de-test", DEPOT: "proprietaire/depot", INDEX: { fetch: async () => repondre(index) },
+  };
+  const lances = () => appels.filter((a) => a.url.endsWith("/dispatches")).map((a) => a.url.split("/workflows/")[1]);
+  return { appels, env, lances };
+}
+
+test("satellite : un tour lance satellite.yml sans entrée, avec la branche et le jeton, et ne lit que cinq passages", async () => {
+  const { appels, env, lances } = fauxServeursSatellite({});
+  const d = await tour(env, S(0));
+  assert.equal(d.satellite.action, "lancer");
+  assert.deepEqual(lances(), ["satellite.yml/dispatches"]);
+  const lancement = appels.find((a) => a.url.endsWith("/satellite.yml/dispatches"));
+  assert.equal(lancement.options.headers.Authorization, "Bearer jeton-de-test");
+  assert.deepEqual(JSON.parse(lancement.options.body), { ref: "main" });
+  assert.ok(appels.some((a) => a.url.endsWith("/satellite.yml/runs?per_page=5")));
+});
+
+test("satellite : un passage en cours ne lance rien ; la liste en erreur n'empêche pas vent.yml et reste visible", async () => {
+  let { env, lances } = fauxServeursSatellite({ passagesSatellite: [passageSatellite(3, S(10), "in_progress")] });
+  assert.equal((await tour(env, S(10))).satellite.action, "attendre");
+  assert.deepEqual(lances(), []);
+  ({ env, lances } = fauxServeursSatellite({ satelliteListe: 500 }));
+  await assert.rejects(tour(env, S(0)), /liste des passages du satellite : 500/);
+  assert.deepEqual(lances(), []);
+});
+
+test("satellite : la liste de vent.yml en erreur ne retient pas le satellite", async () => {
+  const { env, lances } = fauxServeursSatellite({ ventListe: 403 });
+  await assert.rejects(tour(env, S(0)), /liste des passages : 403/);
+  assert.deepEqual(lances(), ["satellite.yml/dispatches"]);
+});
+
+test("satellite : sans WORKFLOW_SATELLITE, aucune requête ne le concerne", async () => {
+  const { appels, env } = fauxServeursSatellite({});
+  delete env.WORKFLOW_SATELLITE;
+  assert.equal((await tour(env, S(0))).satellite, null);
+  assert.ok(!appels.some((a) => a.url.includes("satellite.yml")));
+});
+
+test(`satellite : Cloudflare pas allumé (dernier passage sauté), un essai par ${ATTENTE_SAUTE_MINUTES} minutes seulement`, () => {
+  const saute = (minutes) => ({ ...passageSatellite(minutes, S(0)), conclusion: "skipped" });
+  assert.equal(deciderSatellite({ passages: [saute(10)], maintenant: S(0) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [saute(ATTENTE_SAUTE_MINUTES - 1)], maintenant: S(0) }).action, "rien");
+  assert.equal(deciderSatellite({ passages: [saute(ATTENTE_SAUTE_MINUTES + 1)], maintenant: S(0) }).action, "lancer");
+  // Un passage réussi plus récent que le sauté : on relance normalement.
+  assert.equal(deciderSatellite({ passages: [saute(30), passageSatellite(15, S(0))], maintenant: S(0) }).action, "lancer");
+});

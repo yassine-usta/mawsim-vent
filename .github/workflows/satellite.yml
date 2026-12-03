@@ -1,0 +1,83 @@
+# Satellite composé de la carte de Mawsim : une image de Meteosat 12 toutes les 10 minutes, lue chez EUMETView sans compte
+# (visible, infrarouge) et au Data Store d'EUMETSAT avec le compte de l'utilisateur (pluie H40B du H SAF), composée en tuiles
+# de valeurs (opacité des nuages, température de brillance, pluie) et publiée sur deux Workers de Cloudflare,
+# `mawsim-satellite-fin` puis `mawsim-satellite` (manifeste satellite.json dans la même version que ses tuiles). Contrat des
+# tuiles : format-tuiles-satellite.md, tenu à côté de l'application.
+#
+# À part de vent.yml (comme stations.yml) : rien sur GitHub Pages, index.json jamais réécrit ici (son entrée layers.satellite
+# est écrite par publier.py). Lancé par le minuteur (cloudflare/minuteur, WORKFLOW_SATELLITE) au tour de :x0, juste avant que
+# l'image paraisse chez EUMETView (vers :x0 min 30 s) : le passage attend l'image lui-même, 9 minutes au plus, puis lit,
+# compose et envoie. Une image manquée des 6 dernières heures est rattrapée s'il reste du temps (jamais remplacée par une
+# voisine). Seuls les fichiers neufs partent, par l'API d'envoi direct de Cloudflare (satellite_envoi.py) : pas de wrangler.
+name: Satellite
+
+on:
+  workflow_dispatch:
+    inputs:
+      repartir:
+        description: Repartir de zéro le Worker dont etat.json manque (l'autre garde tout ; sans l'état du principal, le fond de ciel clair repart aussi de zéro)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+# Un seul passage à la fois ; celui qui tourne va à son terme. Le minuteur ne lance rien tant qu'un passage attend ou tourne.
+concurrency:
+  group: satellite
+  cancel-in-progress: false
+
+jobs:
+  satellite:
+    # Comme stations.yml : tant que Cloudflare n'est pas allumé, rien à publier.
+    if: vars.CLOUDFLARE_ACTIF == 'oui'
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-satellite.txt
+
+      # Versions figées avec leurs empreintes SHA-256 : pip refuse tout fichier qui diffère.
+      - name: Installer les dépendances
+        run: pip install --quiet --require-hashes -r requirements-satellite.txt
+
+      # Le jeton du Data Store (valable 8 h), chiffré avec une clé tirée de CLOUDFLARE_API_TOKEN (satellite_eumetsat.JetonGarde) :
+      # environ 3 connexions au CAS par jour au lieu de 144. La clé change à chaque jeton neuf, restore-keys prend le plus
+      # récent ; illisible ou refusé, le passage se reconnecte.
+      - uses: actions/cache/restore@v6
+        with:
+          path: jeton-eumetsat
+          key: eumetsat-jeton-absent
+          restore-keys: eumetsat-jeton-
+
+      # La pluie H40B se lit au Data Store d'EUMETSAT avec le compte de l'utilisateur (connexion v2) ; sans ces deux secrets,
+      # les images partent sans pluie. Une panne d'EUMETView ou du Data Store finit en avertissement, en échec seulement
+      # sans image publiée depuis 80 minutes ; un premier mot de passe refusé fait échouer un seul passage, puis 6 h sans connexion ni échec.
+      - name: Composer et publier l'image nouvelle
+        id: passage
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          set --
+          if [ "$REPARTIR" = "true" ]; then set -- --repartir; fi
+          python satellite.py passage --dossier satellite-envoi --jeton jeton-eumetsat/jeton.bin "$@"
+        env:
+          REPARTIR: ${{ inputs.repartir }}
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+          EUMETSAT_USERNAME: ${{ secrets.EUMETSAT_USERNAME }}
+          EUMETSAT_PASSWORD: ${{ secrets.EUMETSAT_PASSWORD }}
+
+      # Seulement quand le passage a obtenu un jeton neuf (sortie jeton_neuf), même s'il a fini en échec ensuite.
+      - uses: actions/cache/save@v6
+        if: ${{ !cancelled() && steps.passage.outputs.jeton_neuf == 'oui' }}
+        with:
+          path: jeton-eumetsat
+          key: eumetsat-jeton-${{ github.run_id }}-${{ github.run_attempt }}

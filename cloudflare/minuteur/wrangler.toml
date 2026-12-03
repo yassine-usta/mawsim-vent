@@ -24,6 +24,9 @@ WORKFLOW = "vent.yml"
 # Les relevés des stations (stations.yml) : lancé aussi par le minuteur, dans les fenêtres du DWD (:20 à :34, :50 à :04), quand
 # la planification de GitHub ne l'a pas fait ; sa propre planification reste en secours.
 WORKFLOW_STATIONS = "stations.yml"
+# Le satellite composé (satellite.yml) : lancé à chaque tour où aucun passage ne tourne et aucun n'a commencé depuis 8 minutes, donc
+# au tour de :x0, juste avant que l'image paraisse chez EUMETView (vers :x0 min 30 s) ; le passage l'attend lui-même.
+WORKFLOW_SATELLITE = "satellite.yml"
 
 # L'index publié, lu par une liaison de service : pas d'adresse en workers.dev à connaître ni à écrire ici.
 [[services]]

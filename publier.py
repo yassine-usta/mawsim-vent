@@ -362,6 +362,32 @@ def add_stations(index, live, suffix, read=read_json):
         index.setdefault("layers", {})["stations"] = entry
 
 
+SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 10 minutes par satellite.py
+
+
+def add_satellite(index, live, suffix, read=read_json):
+    """L'entrée "satellite" de l'index, sur le modèle exact de "stations" : l'adresse du Worker du satellite et de son manifeste
+    satellite.json, que `satellite.yml` renvoie toutes les 10 minutes sans toucher à l'index. Écrite quand le Worker répond et
+    que son fond de ciel clair est assez nourri (etat.json, "fond_pret" : chaque nœud a vu 12 images, deux jours environ ;
+    avant, l'opacité vient presque de l'infrarouge seul et l'app garde les images d'EUMETView). Un fond pas encore prêt, ou
+    vidé par l'entrée "repartir" de satellite.yml, retire l'entrée jusqu'à ce qu'il soit de nouveau nourri. Worker
+    injoignable : entrée de l'index en ligne reprise ; tant qu'il n'existe pas, pas d'entrée."""
+    base = base_url(SATELLITE_WORKER, suffix)
+    try:
+        read(base + "satellite.json")
+        ready = read(base + "etat.json").get("fond_pret") is True
+    except Exception:
+        entry = get_entry(live, "satellite")
+    else:
+        entry = {"kind": "satellite", "base": base, "latest": "satellite.json", "source": "EUMETSAT (Meteosat, H SAF)",
+                 "kept": True} if ready else None
+    if entry:
+        index.setdefault("layers", {})["satellite"] = entry
+    else:
+        # carry_kept a pu remettre l'entrée en ligne ("kept") : un fond pas prêt la retire pour de bon.
+        index.get("layers", {}).pop("satellite", None)
+
+
 def wrangler_command(folder):
     name = "wrangler.cmd" if os.name == "nt" else "wrangler"
     return [os.path.join(DOSSIER_OUTILS, "node_modules", ".bin", name), "deploy", "--config", os.path.join(folder, "wrangler.json")]
@@ -500,6 +526,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
     carried = carry_kept(index, live, now)
     if not options.sans_envoi:
         add_stations(index, live, suffix, read)
+        add_satellite(index, live, suffix, read)
     print_report(families, carried)
 
     if options.sans_envoi:
