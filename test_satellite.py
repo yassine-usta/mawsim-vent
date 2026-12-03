@@ -2494,3 +2494,51 @@ def test_diagnostic_decrit_le_type_enumere_et_prend_la_derniere_fenetre(monkeypa
     windows = {("2026-12-03T12:00:00Z", "2026-12-03T12:10:00Z"): ("p", ["LI-2-AFA--FD--CHK-BODY--x.nc"])}
     assert ecl.latest_window(ecl.ECLAIRS, t("2026-12-03T13:09"), opener=Ouvreur(windows)) == t("2026-12-03T12:00")
     assert ecl.latest_window(ecl.ECLAIRS, t("2026-12-03T13:09"), opener=Ouvreur({}), tries=3) is None
+
+
+def test_orientation_des_eclairs_sur_les_sommets_froids():
+    """Les éclairs du bon côté tombent sous les sommets froids de l'infrarouge (moins de -30 °C) ; retournés, à côté."""
+    storm_lat, storm_lon = -7.0, 22.0  # un orage sur l'Afrique centrale
+    row, col = pixel_of(storm_lat, storm_lon)
+    counts = {(row + dr) * ecl.FCI_N + (col + dc): 3.0 for dr in range(-3, 4) for dc in range(-3, 4)}
+    grid = calc.level_grid(1)
+    lat_g, lon_g = np.meshgrid(grid.lats(), grid.lons(), indexing="ij")
+    temperature = np.where((np.abs(lat_g - storm_lat) < 1.5) & (np.abs(lon_g - storm_lon) < 1.5), -55.0, 15.0)
+    agreement = ecl.lightning_orientation(counts, temperature)
+    assert agreement["tel quel"] == 1.0
+    assert agreement["nord-sud retourné"] == 0.0 and agreement["est-ouest retourné"] == 0.0
+    assert ecl.flip_counts({5 * ecl.FCI_N + 7: 1.0}, east_west=True) == {5 * ecl.FCI_N + ecl.FCI_N - 1 - 7: 1.0}
+
+
+def test_controle_sur_une_image_rattrapee_sans_image_nouvelle(tmp_path, monkeypatch):
+    """Passage diagnostic sans image nouvelle : la plus récente des images manquées est rattrapée, composée avec le contrôle
+    (masque de son heure, éclairs de son heure), écrit au journal ; B' reste éteint (rien de publié de lui)."""
+    monkeypatch.setattr(sat, "B_PRIME", False)
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T12:20"))
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T12:41")) == 0
+    seen = []
+
+    def checking_compute(moment, t2m, read_knot, rain=None, visible=True, log=print, mask=None, mask_check=None):
+        seen.append((moment, callable(mask), mask_check is not None))
+        if mask_check is not None:
+            mask_check["zones"] = {"disque": {"points": 10, "baisse": 0.25, "baisse_moyenne": 0.4, "opacite_moyenne": 0.5}}
+            mask_check["orientation_eclairs"] = {"tel quel": 0.8, "est-ouest retourné": 0.1, "nord-sud retourné": 0.1,
+                                                 "les deux retournés": 0.05}
+        return fake_compute(moment, t2m, read_knot, rain=rain, visible=visible, log=log)
+
+    monkeypatch.setattr(sat, "compute_image", checking_compute)
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None, jeton=None: DiagConnexion(t("2026-12-01T00:00"))))
+    monkeypatch.setattr(sat.eumetsat, "read_rain", lambda moment, conn, log, **kw: None)
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)  # EUMETView sans image nouvelle
+    args.diagnostic = True
+    logs = []
+    assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T13:00")) == 0
+    text = "\n".join(logs)
+    published = set(json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])["times"])
+    caught = [m for m, mask, check in seen if check]
+    assert caught and all(mask for _, mask, check in seen if check)
+    assert sat.fmt(caught[0]) in published  # rattrapée et publiée
+    assert f"contrôle de B' sur l'image de {sat.fmt(caught[0])}" in text
+    assert "contrôle du masque, disque : opacité en baisse sur 25.0% de 10 points" in text
+    assert "contrôle des éclairs, orientation (part des points d'éclairs sous -30 °C, niveau 1) : tel quel 80.0%" in text
+    assert "cloud_mask_times" not in json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])

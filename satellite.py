@@ -483,6 +483,15 @@ def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inp
         current = before if nearest == k0 else after
         knots[(name, nearest)] = calc.update_knot(current, vis, elevation, calc.celsius(gray), t2)
     levels = derive_levels(out)
+    if mask_check is not None and callable(mask_check.get("eclairs")):
+        # Passage diagnostic : orientation des éclairs de cette heure contrôlée sur les sommets froids de l'image.
+        try:
+            counts = mask_check["eclairs"](moment)
+        except Exception as error:  # noqa: BLE001 (le contrôle n'arrête jamais une image)
+            log(f"  contrôle des éclairs : erreur ({type(error).__name__})")
+            counts = None
+        if counts:
+            mask_check["orientation_eclairs"] = eclairs.lightning_orientation(counts, calc.celsius(levels[1][1]))
     durations["calcul"] = time.time() - started
     return levels, rain is not None, knots, durations
 
@@ -590,6 +599,9 @@ def write_mask_boards(check, folder, moment, log=print, width=900):
 
 
 def log_mask_check(check, log=print):
+    if check.get("orientation_eclairs"):
+        log("  contrôle des éclairs, orientation (part des points d'éclairs sous -30 °C, niveau 1) : "
+            + ", ".join(f"{k} {v:.1%}" for k, v in check["orientation_eclairs"].items()))
     if check.get("orientation"):
         log("  contrôle du masque, orientation (accord nuage du masque et opacité > 0,3, disque) : "
             + ", ".join(f"{k} {v:.1%}" for k, v in check["orientation"].items()))
@@ -1225,6 +1237,32 @@ def diagnose_latest(connexion, now, log=print, describe=None, tries=DIAGNOSTIC_E
     return None
 
 
+def make_mask_check(connexion, log):
+    """Le contrôle de B' d'un passage diagnostic : masque appliqué à côté (ou pour de bon si B' est allumé), éclairs de l'heure
+    de l'image pour l'orientation."""
+    return {"appliquer": B_PRIME, "eclairs": lambda moment: eclairs.read_lightning_counts(moment, connexion, log)}
+
+
+def flush_mask_check(check, folder, moment, log=print):
+    """Écrit le contrôle d'une image (journal, planches) et le vide pour l'image suivante du même passage."""
+    if check.get("zones") or check.get("orientation_eclairs"):
+        log(f"  contrôle de B' sur l'image de {fmt(moment)} :")
+        log_mask_check(check, log)
+        if check.get("planches"):
+            write_mask_boards(check, diagnostic_folder(folder), moment, log)
+    else:
+        log(f"  contrôle du masque : pas d'image de {fmt(moment)} composée avec le masque (image ou masque manquant)")
+    for key in ("zones", "planches", "orientation", "orientation_eclairs"):
+        check.pop(key, None)
+
+
+def missing_images(passage, newest):
+    """Les images manquées des 6 dernières heures avant [newest], la plus récente d'abord (ni publiées ni notées absentes)."""
+    listed = set(passage.published_times())
+    return [newest - k * PAS for k in range(1, int(FENETRE_FINE / PAS))
+            if (newest - k * PAS) not in listed and fmt(newest - k * PAS) not in passage.absent]
+
+
 def diagnostic_folder(folder):
     """Le dossier des planches du passage diagnostic, envoyé en artefact par satellite.yml (rétention 3 jours)."""
     return os.path.join(folder, "diagnostic")
@@ -1346,6 +1384,12 @@ def run_pass(args, log=print, clock=utc_now):
             note_connexion(passage, connexion, clock())
             if code:
                 return code
+        if describe is not None and connexion is not None and last and not args.sans_envoi:
+            # Passage diagnostic sans image nouvelle : une image manquée est rattrapée pour que le contrôle de B' ait lieu.
+            code = diagnostic_catch_up(passage, last, report, connexion, log, clock, budget, folder, suffix,
+                                       envoi.Api(jeton, compte))
+            if code:
+                return code
         return refusal_exit(passage, stale_exit(passage, clock(), report.get("dernieres")))
     # EUMETView publie toutes les 10 minutes : sa dernière image (:10, :30, :50) compte pour le créneau de la cadence qui la
     # précède, toujours paru lui aussi (>= wanted, qui est un créneau).
@@ -1371,18 +1415,14 @@ def run_pass(args, log=print, clock=utc_now):
     mask_check = None
     if describe is not None and connexion is not None:
         # Passage diagnostic : l'image se compose aussi avec le masque, pour le contrôle ; publiée sans lui si B' est éteint.
-        mask_check = {"appliquer": B_PRIME}
+        mask_check = make_mask_check(connexion, log)
         mask_reader = mask_reader or (lambda moment: eclairs.read_mask(moment, connexion, log))
     t2m_url = index_url(suffix)
     image_started = time.time()
     done = process(passage, available, t2m_url, rain_reader, log, now=clock(), visible=visible_for(available),
                    mask_reader=mask_reader, lightning_reader=lightning_reader, mask_check=mask_check)
     if mask_check is not None:
-        if mask_check.get("zones"):
-            log_mask_check(mask_check, log)
-            write_mask_boards(mask_check, diagnostic_folder(folder), available, log)
-        else:
-            log("  contrôle du masque : pas d'image composée avec le masque dans ce passage (image ou masque manquant)")
+        flush_mask_check(mask_check, folder, available, log)
     image_duration = time.time() - image_started
     note_connexion(passage, connexion, clock())
     newest_published = available if done else last
@@ -1409,13 +1449,13 @@ def run_pass(args, log=print, clock=utc_now):
         # une image comme celle-ci (avec une marge).
         remaining = budget()
         if remaining > image_duration * 1.2 + 60:
-            listed = set(passage.published_times())
-            missing = [newest_published - k * PAS for k in range(1, int(FENETRE_FINE / PAS))
-                       if (newest_published - k * PAS) not in listed and fmt(newest_published - k * PAS) not in passage.absent]
+            missing = missing_images(passage, newest_published)
             if missing:
                 log(f"Rattrapage de {fmt(missing[0])} ({len(missing)} images manquent sur 6 h ; {remaining:.0f} s restantes dans ce passage)")
                 process(passage, missing[0], t2m_url, rain_reader, log, now=clock(), visible=visible_for(missing[0]),
-                        mask_reader=mask_reader, lightning_reader=lightning_reader)
+                        mask_reader=mask_reader, lightning_reader=lightning_reader, mask_check=mask_check)
+                if mask_check is not None:
+                    flush_mask_check(mask_check, folder, missing[0], log)
                 note_connexion(passage, connexion, clock())
                 if passage.dirty():
                     send(passage, newest_published, passage_received(passage), api, log)
@@ -1456,6 +1496,41 @@ def fill_and_send(passage, connexion, newest, clock, api, log, budget):
         return 1
     except envoi.ErreurCloudflare as error:
         annonce("warning", f"Envoi de la pluie rattrapée en échec ({error}) : les Workers servent encore la version d'avant.")
+    return None
+
+
+def diagnostic_catch_up(passage, last, report, connexion, log, clock, budget, folder, suffix, api):
+    """Passage diagnostic sans image nouvelle : rattrape la plus récente des images manquées (contrôle de B' sur elle), puis
+    envoie. Rend un code de sortie (1 : jeton de Cloudflare refusé), ou None."""
+    missing = missing_images(passage, last)
+    if not missing:
+        log("  contrôle du masque : pas d'image nouvelle ni manquée à composer dans ce passage")
+        return None
+    if budget() < 6 * 60:
+        log("  contrôle du masque : plus le temps de rattraper une image dans ce passage")
+        return None
+    produced = lecture.VISIBLE in report.get("attendues", (lecture.VISIBLE,))
+    last_visible = (report.get("dernieres") or {}).get(lecture.VISIBLE)
+    mask_check = make_mask_check(connexion, log)
+    moment = missing[0]
+    log(f"Rattrapage de {fmt(moment)} pour le contrôle de B' ({len(missing)} images manquent sur 6 h)")
+    rain_reader = lambda m, last=True: eumetsat.read_rain(m, connexion, log, last=last)  # noqa: E731
+    mask_reader, lightning_reader = b_readers(connexion, log)
+    process(passage, moment, index_url(suffix), rain_reader, log, now=clock(),
+            visible=visible_state(moment, produced, last_visible),
+            mask_reader=mask_reader or (lambda m: eclairs.read_mask(m, connexion, log)),
+            lightning_reader=lightning_reader, mask_check=mask_check)
+    note_connexion(passage, connexion, clock())
+    flush_mask_check(mask_check, folder, moment, log)
+    if not passage.dirty():
+        return None
+    try:
+        send(passage, last, passage_received(passage), api, log)
+    except envoi.RefusJeton as error:
+        annonce("error", f"Cloudflare refuse le jeton ({error}) : vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
+        return 1
+    except envoi.ErreurCloudflare as error:
+        annonce("warning", f"Envoi en échec ({error}) : les Workers servent encore la version d'avant.")
     return None
 
 
