@@ -1427,6 +1427,13 @@ def end_to_end(tmp_path, monkeypatch, newest, attendues=None):
     def send_and_serve(passage, *a, **kw):
         result = real_send(passage, *a, **kw)
         store.update(live_after(passage))  # ce que les Workers servent après l'envoi
+        for worker in sat.ORDRE_ENVOI:  # et les tuiles envoyées (s/, r/)
+            for path, value in passage.new[worker].items():
+                if path.startswith(("/s/", "/r/")):
+                    if not isinstance(value, bytes):
+                        with open(value, "rb") as source:
+                            value = source.read()
+                    store[(worker, path.lstrip("/"))] = value
         for path in [p for p in passage.new[sat.WORKER_PRINCIPAL] if p.startswith("/fond/")]:
             store[(sat.WORKER_PRINCIPAL, path.lstrip("/"))] = passage.new[sat.WORKER_PRINCIPAL][path]
         return result
@@ -1976,3 +1983,100 @@ def test_etat_du_fin_ecrase_repare_au_chargement_et_renvoye(tmp_path, monkeypatc
     # Le passage d'après ne répare plus rien.
     again = sat.Passage(str(tmp_path / "q"), "exemple.workers.dev", read=reader)
     assert again.repaired == {sat.WORKER_FIN: 0, sat.WORKER_PRINCIPAL: 0} and not again.dirty()
+
+
+# --- Rattrapage de la pluie (H40B paru après le passage) -----------------------------------------------------------------------
+
+def no_rain_compute(*args, **kwargs):
+    levels, _, knots, durations = fake_compute(*args, **kwargs)
+    return levels, False, knots, durations  # image partie sans pluie
+
+
+def rain_everywhere(value):
+    return lambda rain, fine: {lid: np.full(calc.level_grid(lid).shape, value, np.float32) for lid in range(6)}
+
+
+def test_rattrapage_de_la_pluie_tuiles_r_et_manifeste(tmp_path, monkeypatch):
+    """Une image partie sans pluie, H40B paru depuis : chaque tuile s/ est relue chez son Worker et repart sous r/ avec le
+    même rouge et le même vert, le bleu rempli ; le manifeste liste l'heure dans rain_fill (pas dans rain_times : une app
+    qui ne connaît pas r/ lit les tuiles s/, au bleu à 0, et doit garder "pluie inconnue")."""
+    from PIL import Image
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T09:40"))
+    monkeypatch.setattr(sat, "compute_image", no_rain_compute)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T10:01")) == 0
+    app = json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])
+    assert app["rain_times"] == [] and app["rain_fill"] == {"path": sat.TUILES_PLUIE, "times": []}
+
+    def reader(url):
+        return store.get((url.split("//")[1].split(".")[0], url.split(".exemple.workers.dev/")[1]))
+
+    passage = sat.Passage(str(tmp_path / "p"), "exemple.workers.dev", read=reader)
+    logs, asked = [], []
+    rain = lambda m: asked.append(m) or "pluie"  # noqa: E731
+    # Plus de 90 minutes après l'image : rien.
+    assert sat.fill_rain(passage, rain, t("2026-12-03T11:20"), logs.append, rain_levels=rain_everywhere(4.0)) == 0 and asked == []
+    # Les deux images parties sans pluie (9 h 40, et 9 h 20 rattrapée par le premier passage), la plus récente d'abord.
+    assert sat.fill_rain(passage, rain, t("2026-12-03T10:21"), logs.append, rain_levels=rain_everywhere(4.0)) == 2
+    assert asked == [t("2026-12-03T09:40"), t("2026-12-03T09:20")]
+    assert "Pluie de 2026-12-03T09:40Z rattrapée : 411 tuiles r/" in logs[-2]
+    assert sat.fill_rain(passage, rain, t("2026-12-03T10:21"), logs.append, rain_levels=rain_everywhere(4.0)) == 0  # déjà faite
+    sat.send(passage, t("2026-12-03T09:40"), None, FakeApi(), log=lambda *_: None)
+    app = passage.manifest
+    assert app["rain_fill"]["times"] == ["2026-12-03T09:20Z", "2026-12-03T09:40Z"] and app["rain_times"] == []
+    files, _ = passage.bundle(t("2026-12-03T09:40"), None)
+    for worker in sat.ORDRE_ENVOI:
+        s_tiles = sorted(p for p in files[worker] if p.startswith("/s/"))
+        r_tiles = sorted(p for p in files[worker] if p.startswith("/r/"))
+        assert [p[3:] for p in r_tiles] == [p[3:] for p in s_tiles] and r_tiles
+    path = "s/202612030940/1/" + "-".join(map(str, calc.tiles_of(1)[0])) + ".png"
+    before = np.array(Image.open(io.BytesIO(store[(sat.WORKER_PRINCIPAL, path)])))
+    filled_path = "/r" + path[1:]
+    filled = np.array(Image.open(io.BytesIO(passage.content(sat.WORKER_PRINCIPAL)(filled_path))))
+    assert (filled[..., :2] == before[..., :2]).all() and (before[..., 2] == 0).all()
+    assert (filled[..., 2] == sat.blue_of(np.array(4.0))).all()  # 4 mm/h : octet 66
+
+
+def test_rattrapage_de_la_pluie_pas_encore_parue_et_gardes():
+    """H40B toujours absent : l'image attend le passage suivant. Les tuiles r/ ne restent que 6 heures (puis l'heure ronde
+    garde ses tuiles s/, pluie inconnue). Une heure n'est dans rain_fill que si ses tuiles r/ sont complètes à chaque niveau
+    où elle est listée."""
+    newest = t("2026-12-03T12:00")
+    state = full_state([newest], levels=(0, 1, 2)) | {p.replace("/s/", "/r/"): v for p, v in full_state([newest], levels=(0, 1, 2)).items()}
+    old = t("2026-12-03T05:00")
+    state |= full_state([old], levels=(0, 1)) | {p.replace("/s/", "/r/"): v for p, v in full_state([old], levels=(0, 1)).items()}
+    pruned = sat.prune(state, newest)
+    assert any(p.startswith("/s/202612030500/") for p in pruned) and not any(p.startswith("/r/202612030500/") for p in pruned)
+    bases = {w: w for w in sat.ORDRE_ENVOI}
+    app = sat.manifest({sat.WORKER_PRINCIPAL: pruned, sat.WORKER_FIN: {}}, set(), newest, newest, bases)
+    assert app["rain_fill"]["times"] == ["2026-12-03T12:00Z"]
+    partial = dict(pruned)
+    del partial[sat.tile_path(newest, 2, *calc.tiles_of(2)[0], template=sat.TUILES_PLUIE)]
+    app = sat.manifest({sat.WORKER_PRINCIPAL: partial, sat.WORKER_FIN: {}}, set(), newest, newest, bases)
+    assert app["rain_fill"]["times"] == []
+    assert sat.owner("/r/202612031200/3/1-2.png") == sat.WORKER_FIN and sat.owner("/r/202612031200/0/1-2.png") == sat.WORKER_PRINCIPAL
+    for worker in sat.ORDRE_ENVOI:  # r/ servi immuable, comme s/
+        assert "/r/*
+" + sat.IMMUABLE in sat.EN_TETES[worker]
+
+
+def test_rattrapage_de_la_pluie_dans_un_passage_sans_image(tmp_path, monkeypatch):
+    """Passage sans image nouvelle (EUMETView en retard) : la pluie de l'image précédente est rattrapée et envoyée."""
+    api, store, args = end_to_end(tmp_path, monkeypatch, t("2026-12-03T09:40"))
+    monkeypatch.setattr(sat, "compute_image", no_rain_compute)
+    assert sat.run_pass(args, log=lambda *_: None, clock=lambda: t("2026-12-03T10:01")) == 0
+
+    class Conn:
+        refus, connexions, renouvele = None, 1, False
+
+    monkeypatch.setattr(sat.eumetsat.Connexion, "from_env", classmethod(lambda cls, env=None, jeton=None: Conn()))
+    monkeypatch.setattr(sat.eumetsat, "read_rain", lambda moment, conn, log, **kw: "pluie")
+    monkeypatch.setattr(sat, "rain_levels_of", rain_everywhere(1.0))
+    monkeypatch.setattr(lecture, "wait_for", lambda moment, deadline, **kw: None)
+    logs = []
+    api.calls.clear()
+    assert sat.run_pass(args, log=logs.append, clock=lambda: t("2026-12-03T10:21")) == 0
+    assert any("Pluie de 2026-12-03T09:40Z rattrapée" in line for line in logs)
+    assert [c[1].split("/")[-1] for c in api.calls if c[0] == "PUT"] == [sat.WORKER_FIN, sat.WORKER_PRINCIPAL]
+    app = json.loads(store[(sat.WORKER_PRINCIPAL, sat.MANIFESTE)])
+    assert app["rain_fill"]["times"] == ["2026-12-03T09:20Z", "2026-12-03T09:40Z"]
+    assert (sat.WORKER_FIN, "r/202612030940/3/" + "-".join(map(str, calc.tiles_of(3)[0])) + ".png") in store

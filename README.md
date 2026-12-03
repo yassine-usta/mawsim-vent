@@ -483,6 +483,17 @@ variables et attributs, bornes et pas de `nx` et `ny`, et pour `rr` et `qind` le
 et des centiles bruts, puis la position de quelques points dans la grille et la part de valeurs dans la garde ; rien du Data
 Store (ni réponse, ni identifiant, ni jeton). Le passage continue ensuite normalement.
 
+**Pluie rattrapée.** H40B paraît au Data Store 22 à 29 minutes après l'heure nominale (36 à 54 minutes certains jours,
+recherche publique du Data Store du 3 décembre 2026), souvent après le passage de l'image, qui part alors sans pluie. Chaque
+passage suivant, avec ou sans image nouvelle, complète d'abord (`fill_rain`, trois images au plus, la plus récente d'abord,
+s'il reste 90 s avec une marge) les images parties sans pluie depuis moins de 90 minutes dont H40B a paru : il relit ses
+propres tuiles `s/` de l'image chez les deux Workers (huit à la fois), garde le rouge et le vert à l'octet, met le bleu de
+H40B (calculé comme pour une image), et publie le tout sous `r/{time}/{level}/{row}-{col}.png` (les tuiles `s/` sont
+servies immuables, elles ne changent jamais à leur chemin ; `r/` l'est aussi), sans relire EUMETView. Le manifeste liste
+l'heure dans `rain_fill.times` (pas dans `rain_times`) : l'app lit alors `rain_fill.path` pour cette heure. Les tuiles `r/`
+ne restent que 6 heures. Coût mesuré hors réseau : décodage de H40B 1,4 s, pluie des niveaux 6,5 s, 375 tuiles relues et
+réécrites 5,6 s ; avec la relecture et l'envoi des tuiles (environ 37 Mio dans chaque sens), 30 à 45 s par image complétée.
+
 **La pluie, au Data Store.** Chez EUMETView, H40B paraît vers H + 39 min 30 s, trop tard pour le passage ; au Data Store
 (collection `EO:EUM:DAT:1086`) elle paraît vers H + 17 min 40 s à H + 18 min 30 s. Licence : produit du H SAF, "Core" dans la
 politique des données d'EUMETSAT ; le fichier demande la mention "Copyright EUMETSAT". Connexion version 2 avec le compte de

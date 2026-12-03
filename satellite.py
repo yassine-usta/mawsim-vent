@@ -37,6 +37,7 @@ import sys
 import time
 import urllib.error
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 from PIL import Image
@@ -74,12 +75,15 @@ BANDE = 1000  # lignes par fichier du fond de ciel clair
 AGENT = "mawsim-atelier (satellite)"
 SOURCE = "Contient des données Meteosat modifiées, EUMETSAT {an} (CC BY 4.0) ; pluie : H SAF (EUMETSAT)"
 TUILES = "s/{time}/{level}/{row}-{col}.png"
+TUILES_PLUIE = "r/{time}/{level}/{row}-{col}.png"  # tuiles d'une image dont la pluie a été rattrapée (bleu rempli)
+RATTRAPAGE_PLUIE = dt.timedelta(minutes=90)  # une image partie sans pluie est complétée au plus tard à cet âge
+DUREE_PLUIE = 90  # secondes prévues pour compléter la pluie d'une image (lecture des tuiles, calcul, écriture)
 IMMUABLE = "  ! Cache-Control\n  Cache-Control: public, max-age=86400, immutable\n"
 SANS_CACHE = "  ! Cache-Control\n  Cache-Control: no-store\n"
 EN_TETES = {
-    WORKER_PRINCIPAL: ("/s/*\n" + IMMUABLE + "/satellite.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
+    WORKER_PRINCIPAL: ("/s/*\n" + IMMUABLE + "/r/*\n" + IMMUABLE + "/satellite.json\n  ! Cache-Control\n  Cache-Control: public, max-age=60\n"
                        "/etat.json\n" + SANS_CACHE + "/fond/*\n" + SANS_CACHE),
-    WORKER_FIN: "/s/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
+    WORKER_FIN: "/s/*\n" + IMMUABLE + "/r/*\n" + IMMUABLE + "/etat.json\n" + SANS_CACHE,
 }
 # Le Worker de chaque niveau.
 WORKER_DU_NIVEAU = {lv["id"]: WORKERS[lv["worker"]] for lv in calc.LEVELS}
@@ -97,8 +101,8 @@ def time_key(moment):
     return moment.strftime("%Y%m%d%H%M")
 
 
-def tile_path(moment, level, row, col):
-    return "/" + TUILES.format(time=time_key(moment), level=level, row=row, col=col)
+def tile_path(moment, level, row, col, template=TUILES):
+    return "/" + template.format(time=time_key(moment), level=level, row=row, col=col)
 
 
 def floor10(moment):
@@ -123,12 +127,13 @@ def kept(moment, newest):
     return coarse, fine
 
 
-def files_by_time(state):
-    """{heure: {niveau: nombre de tuiles}} d'après les chemins d'un état {"/s/AAAAMMJJHHMM/niveau/l-c.png": ...}."""
+def files_by_time(state, prefix="s"):
+    """{heure: {niveau: nombre de tuiles}} d'après les chemins d'un état {"/s/AAAAMMJJHHMM/niveau/l-c.png": ...} ([prefix] :
+    "s", les tuiles de l'image ; "r", celles dont la pluie a été rattrapée)."""
     found = {}
     for path in state:
         parts = path.strip("/").split("/")
-        if len(parts) == 4 and parts[0] == "s":
+        if len(parts) == 4 and parts[0] == prefix:
             moment = dt.datetime.strptime(parts[1], "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
             level = int(parts[2])
             found.setdefault(moment, {}).setdefault(level, 0)
@@ -149,12 +154,15 @@ def prune(state, newest, keep=None):
     out = {}
     for path, value in state.items():
         parts = path.strip("/").split("/")
-        if len(parts) == 4 and parts[0] == "s":
+        if len(parts) == 4 and parts[0] in ("s", "r"):
             moment = dt.datetime.strptime(parts[1], "%Y%m%d%H%M").replace(tzinfo=dt.timezone.utc)
             coarse, fine = kept(moment, newest)
             level = int(parts[2])
-            normal = fine if level in calc.LEVEL_FINE else coarse
-            if not (normal or moment in keep.get(level, ())):
+            # Les tuiles à pluie rattrapée (r/) ne restent que les 6 dernières heures, à tous les niveaux : au-delà, l'heure
+            # ronde garde ses tuiles s/ et sa pluie redevient inconnue (le compte de fichiers reste sous la garde).
+            normal = fine if (level in calc.LEVEL_FINE or parts[0] == "r") else coarse
+            cited = keep.get(level, ()) if parts[0] == "s" else keep.get(("r", level), ())
+            if not (normal or moment in cited):
                 continue
         out[path] = value
     return out
@@ -182,6 +190,15 @@ def manifest(states, rain_times, received, created, bases):
         if listed != times or not times:
             entry["times"] = [fmt(m) for m in listed]
         levels_out.append(entry)
+    # Pluie rattrapée (contrat, 5) : une heure dont les tuiles r/ sont complètes à chaque niveau où elle est listée.
+    filled_counts = {}
+    for state in states.values():
+        for moment, levels in files_by_time(state, "r").items():
+            filled_counts.setdefault(moment, {}).update(levels)
+    listed_at = {m: {lv["id"] for lv in calc.LEVELS_BY_STEP if lv["id"] in complete[m]
+                     and (lv["id"] not in calc.LEVEL_FINE or kept(m, newest)[1])} for m in times}
+    filled = [m for m in times if m in filled_counts and fmt(m) not in set(rain_times)
+              and listed_at[m] <= complete_levels(filled_counts[m]) and kept(m, newest)[1]]
     year = (newest or created).year
     return {
         "version": 1, "kind": "satellite", "created": created.strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -189,6 +206,7 @@ def manifest(states, rain_times, received, created, bases):
         "platform": "Meteosat 12", "source": SOURCE.format(an=year), "path": TUILES, "time_format": "yyyyMMddHHmm",
         "cells": calc.CELLS, "north_up": True, "times": [fmt(m) for m in times],
         "rain_times": [fmt(m) for m in times if fmt(m) in set(rain_times)],
+        "rain_fill": {"path": TUILES_PLUIE, "times": [fmt(m) for m in filled]},
         "levels": levels_out,
         "opacity": {"channel": "red", "scale": 255, "unit": "1"},
         "brightness": {"channel": "green", "kind": "linear", "min": calc.IR_LOW, "max": calc.IR_HIGH, "nodata": 0, "unit": "°C"},
@@ -422,14 +440,28 @@ def compute_image(moment, t2m, read_knot, rain=None, visible=True, read=read_inp
         out[name] = (op, g, values)
         current = before if nearest == k0 else after
         knots[(name, nearest)] = calc.update_knot(current, vis, elevation, calc.celsius(gray), t2)
+    levels = derive_levels(out)
+    durations["calcul"] = time.time() - started
+    return levels, rain is not None, knots, durations
+
+
+def derive_levels(out):
+    """Les niveaux publiés depuis les grilles de calcul {grille: (tableaux...)} : 3 et 4 tels quels, 2 depuis le 3, 1, 0 et
+    0,08° depuis le disque. Chaque tableau du tuple suit le même chemin."""
     levels = {3: out["g3"], 1: tuple(calc.level1_from_g1e(a) for a in out["g1"])}
     if "g4" in out:
         levels[4] = out["g4"]
     levels[2] = tuple(calc.average_down(a, 2) for a in out["g3"])
     levels[0] = tuple(calc.coarse_from_level1(a, 0, calc.G1E) for a in out["g1"])
     levels[5] = tuple(calc.coarse_from_level1(a, 5, calc.G1E) for a in out["g1"])
-    durations["calcul"] = time.time() - started
-    return levels, rain is not None, knots, durations
+    return levels
+
+
+def rain_levels_of(rain, fine):
+    """La pluie (mm/h, NaN inconnue) de chaque niveau publié, calculée comme dans compute_image ; [fine] : aussi le niveau 4."""
+    names = ("g3", "g1", "g4") if fine else ("g3", "g1")
+    out = {name: (rain_on(rain, GRILLES[name].lats(), GRILLES[name].lons()),) for name in names}
+    return {level: values[0] for level, values in derive_levels(out).items()}
 
 
 def rain_on(rain, lats, lons, rows_per_block=500):
@@ -447,6 +479,81 @@ def rain_on(rain, lats, lons, rows_per_block=500):
         values[(block < zone["south"]) | (block > zone["north"]), :] = np.nan
         out[start:start + len(block)] = values
     return out
+
+
+def blue_of(rain):
+    """Le bleu d'une tuile (contrat, 4) : racine jusqu'à RAIN_MAX ; pluie inconnue (NaN) à 0."""
+    return np.round(255 * np.sqrt(np.clip(np.nan_to_num(rain), 0, calc.RAIN_MAX) / calc.RAIN_MAX)).astype(np.uint8)
+
+
+def fill_one(passage, moment, rain, log=print, rain_levels=None, flux=8):
+    """Complète la pluie d'une image publiée sans elle : chaque tuile s/ de l'heure, relue chez son Worker, part sous r/ avec
+    le même rouge et le même vert, le bleu calculé depuis [rain] (H40B) ; rien n'est relu chez EUMETView. Rend le nombre de
+    tuiles. Lève OSError si une tuile ne se relit pas (l'image reste sans pluie)."""
+    key = time_key(moment)
+    tiles = {worker: sorted(p for p in passage.state[worker]["fichiers"] if p.startswith(f"/s/{key}/"))
+             for worker in ORDRE_ENVOI}
+    present = {int(p.split("/")[3]) for paths in tiles.values() for p in paths}
+    values = (rain_levels or rain_levels_of)(rain, 4 in present)
+    folder = os.path.join(passage.folder, "pluie")
+    jobs = [(worker, path) for worker in ORDRE_ENVOI for path in tiles[worker]]
+
+    def one(job):
+        worker, path = job
+        data = passage.read(passage.base[worker] + path.lstrip("/"))
+        if data is None:
+            raise OSError(f"{worker} : {path} ne se relit pas")
+        rgb = np.array(Image.open(io.BytesIO(data)).convert("RGB"))
+        _, _, level, name = path.strip("/").split("/")
+        row, col = (int(v) for v in name[:-4].split("-"))
+        ys, xs = calc.tile_slice(int(level), row, col)
+        blue = blue_of(values[int(level)][ys, xs])
+        blue[rgb[..., 1] == 0] = 0  # sans donnée : les trois canaux à 0
+        rgb[..., 2] = blue
+        target_path = tile_path(moment, int(level), row, col, TUILES_PLUIE)
+        target = os.path.join(folder, *target_path.strip("/").split("/"))
+        os.makedirs(os.path.dirname(target), exist_ok=True)
+        calc.save_tile(rgb, target)
+        with open(target, "rb") as source:
+            written = source.read()
+        return worker, target_path, (envoi.empreinte(written, target_path), len(written)), target
+
+    with ThreadPoolExecutor(flux) as pool:
+        results = list(pool.map(one, jobs))  # nos propres Workers : plusieurs à la fois
+    for worker in ORDRE_ENVOI:
+        mine = [r for r in results if r[0] == worker]
+        passage.add(worker, {p: v for _, p, v, _ in mine}, {p: target for _, p, _, target in mine})
+    return len(results)
+
+
+def fill_rain(passage, read_rain, now, log=print, budget=None, rain_levels=None, most=3):
+    """Rattrapage de la pluie (contrat, 5) : les images publiées sans pluie depuis moins de RATTRAPAGE_PLUIE, la plus
+    récente d'abord, [most] au plus, tant que [budget]() (secondes qui restent) laisse DUREE_PLUIE avec une marge. Une pluie
+    encore absente au Data Store laisse l'image pour le passage suivant. Rend le nombre d'images complétées."""
+    if read_rain is None or not passage.manifest:
+        return 0
+    already = set((passage.manifest.get("rain_fill") or {}).get("times", [])) | passage.rain_filled
+    candidates = [m for m in sorted(passage.published_times(), reverse=True)
+                  if dt.timedelta(0) <= now - m <= RATTRAPAGE_PLUIE and fmt(m) not in passage.rain_times and fmt(m) not in already]
+    done = 0
+    for moment in candidates[:most]:
+        if budget is not None and budget() < DUREE_PLUIE + 60:
+            log(f"Pluie de {fmt(moment)} pas rattrapée : plus le temps dans ce passage")
+            break
+        started = time.time()
+        rain = read_rain(moment)
+        if rain is None:
+            log(f"Pluie de {fmt(moment)} pas encore au Data Store : rattrapée au passage suivant")
+            continue
+        try:
+            count = fill_one(passage, moment, rain, log, rain_levels)
+        except (OSError, ValueError) as error:
+            log(f"Pluie de {fmt(moment)} pas rattrapée ({type(error).__name__}) : l'image reste sans pluie")
+            continue
+        passage.rain_filled.add(fmt(moment))
+        done += 1
+        log(f"Pluie de {fmt(moment)} rattrapée : {count} tuiles r/ en {time.time() - started:.0f} s")
+    return done
 
 
 def write_tiles(moment, levels, folder):
@@ -493,7 +600,7 @@ class EtatManquant(Exception):
 def owner(path):
     """Le Worker d'un chemin de l'état : une tuile, celui de son niveau ; le fond, le principal ; autre chose, None."""
     parts = path.strip("/").split("/")
-    if len(parts) == 4 and parts[0] == "s":
+    if len(parts) == 4 and parts[0] in ("s", "r"):
         try:
             return WORKER_DU_NIVEAU.get(int(parts[2]))
         except ValueError:
@@ -538,6 +645,7 @@ class Passage:
                 if cited and not self.served[worker]:
                     raise EtatManquant(f"{worker} : le manifeste cite des heures à ses niveaux mais etat.json manque")
         self.rain_times = set(self.manifest.get("rain_times", [])) if self.manifest else set()
+        self.rain_filled = set()  # images dont la pluie a été rattrapée dans ce passage (r/)
         # Repartir : seul le Worker dont l'état manque est vidé (l'autre garde ses tuiles et son état). Sans l'état du
         # principal, les fichiers du fond de ciel clair et leurs comptes sont inconnus : le fond repart de zéro (comptes à 0,
         # fond_pret faux, nœuds plus relus chez le Worker) et l'entrée de l'index attend qu'il soit de nouveau nourri.
@@ -605,8 +713,8 @@ class Passage:
         la même heure au même niveau (l'heure sort du manifeste à ce niveau)."""
         parts = path.strip("/").split("/")
         state = self.state[worker]["fichiers"]
-        if len(parts) == 4 and parts[0] == "s":
-            prefix = f"/s/{parts[1]}/{parts[2]}/"
+        if len(parts) == 4 and parts[0] in ("s", "r"):
+            prefix = f"/{parts[0]}/{parts[1]}/{parts[2]}/"
             for key in [k for k in state if k.startswith(prefix)]:
                 del state[key]
         else:
@@ -641,6 +749,9 @@ class Passage:
             for lv in self.manifest.get("levels", []):
                 if isinstance(lv.get("id"), int):
                     online[lv["id"]] = {parse(t) for t in lv.get("times", self.manifest.get("times", []))}
+            filled_online = {parse(t) for t in (self.manifest.get("rain_fill") or {}).get("times", [])}
+            for level_id in [k for k in online if isinstance(k, int)]:
+                online[("r", level_id)] = online[level_id] & filled_online
         states = {}
         for worker in ORDRE_ENVOI:
             kept_online = None if worker == WORKER_PRINCIPAL else online
@@ -953,6 +1064,16 @@ def run_pass(args, log=print, clock=utc_now):
                 return 1
             except envoi.ErreurCloudflare as error:
                 annonce("warning", f"Envoi de l'état réparé en échec ({error}) : les Workers servent encore la version d'avant.")
+        # Sans image nouvelle : la pluie des images parties sans elle, si H40B a paru depuis.
+        if last and not args.sans_envoi and not passage.rain_paused(clock()):
+            if connexion is None:
+                connexion = eumetsat.Connexion.from_env(jeton=getattr(args, "jeton", None))
+        if connexion is not None and last and not args.sans_envoi and not passage.rain_paused(clock()):
+            code = fill_and_send(passage, connexion, last, clock, envoi.Api(jeton, compte), log,
+                                 budget=lambda: (passage.started + 8 * 60) - time.time())
+            note_connexion(passage, connexion, clock())
+            if code:
+                return code
         return refusal_exit(passage, stale_exit(passage, clock()))
     # EUMETView publie toutes les 10 minutes : sa dernière image (:10, :30, :50) compte pour le créneau de la cadence qui la
     # précède, toujours paru lui aussi (>= wanted, qui est un créneau).
@@ -990,9 +1111,16 @@ def run_pass(args, log=print, clock=utc_now):
             send(passage, newest_published, received, api, log)
         else:
             log("Rien de neuf à envoyer.")
+        next_image = available + PAS + PARUTION_MIN
+        # Rattrapage de la pluie (moins cher qu'une image) : les images parties sans pluie, si H40B a paru depuis.
+        if connexion is not None:
+            fill_rain(passage, quiet_rain(connexion, log), clock(), log,
+                      budget=lambda: (next_image - clock()).total_seconds())
+            note_connexion(passage, connexion, clock())
+            if passage.dirty():
+                send(passage, newest_published, passage_received(passage), api, log)
         # Rattrapage : une image manquée des 6 dernières heures, si le temps qui reste avant la parution de l'image suivante
         # suffit pour une image comme celle-ci (avec une marge).
-        next_image = available + PAS + PARUTION_MIN
         remaining = (next_image - clock()).total_seconds()
         if remaining > image_duration * 1.2 + 60:
             listed = set(passage.published_times())
@@ -1012,6 +1140,26 @@ def run_pass(args, log=print, clock=utc_now):
         return refusal_exit(passage, stale_exit(passage, clock()))
     return refusal_exit(passage, stale_exit(passage, clock()) if not done else 0)
 
+
+
+def quiet_rain(connexion, log):
+    """La lecture de la pluie du rattrapage : un fichier absent rend None sans ligne (fill_rain le dit)."""
+    return lambda moment: eumetsat.read_rain(moment, connexion, log, last=True, quiet_missing=True)
+
+
+def fill_and_send(passage, connexion, newest, clock, api, log, budget):
+    """Rattrapage de la pluie dans un passage sans image nouvelle, puis envoi. Rend un code de sortie (1 : jeton de
+    Cloudflare refusé), ou None."""
+    if not fill_rain(passage, quiet_rain(connexion, log), clock(), log, budget=budget) or not passage.dirty():
+        return None
+    try:
+        send(passage, newest, passage_received(passage), api, log)
+    except envoi.RefusJeton as error:
+        annonce("error", f"Cloudflare refuse le jeton ({error}) : vérifier CLOUDFLARE_API_TOKEN et CLOUDFLARE_ACCOUNT_ID.")
+        return 1
+    except envoi.ErreurCloudflare as error:
+        annonce("warning", f"Envoi de la pluie rattrapée en échec ({error}) : les Workers servent encore la version d'avant.")
+    return None
 
 
 def refusal_exit(passage, code):
