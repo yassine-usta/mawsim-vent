@@ -76,10 +76,11 @@ jobs:
         env:
           REPARTIR: ${{ inputs.repartir }}
           DIAGNOSTIC: ${{ inputs.diagnostic }}
-          # B' (éclairs sur mawsim-satellite-eclairs, masque de nuages) : éteint tant que le contrôle du passage diagnostic
-          # n'a pas été jugé ; "1" l'allume. Éteint, le passage est celui d'avant B' ; le diagnostic fait le contrôle sans
-          # rien publier de B'.
-          SATELLITE_B_PRIME: "0"
+          # B' (éclairs sur mawsim-satellite-eclairs, masque de nuages) : allumé le 5 décembre 2026 avec l'accord de
+          # l'utilisateur, après le contrôle du passage diagnostic du 3 décembre (orientation des éclairs et du masque
+          # confirmée, masque qui baisse l'opacité sur 1,5 à 5 % des points). "0" l'éteint : le passage redevient celui
+          # d'avant B'.
+          SATELLITE_B_PRIME: "1"
           CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
           CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
           CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
