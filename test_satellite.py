@@ -711,20 +711,33 @@ def test_lecture_impossible_ni_plantage_ni_absente(tmp_path, monkeypatch):
 
 # --- Relecture du 2 décembre 2026 au soir ---------------------------------------------------------------------------------------
 
-def test_entree_de_l_index_attend_un_fond_assez_nourri():
+def test_entree_de_l_index_sans_attendre_le_fond_et_manifeste_qui_le_dit():
+    """6 décembre 2026 : l'entrée de l'index n'attend plus le fond de ciel clair (la pluie, les éclairs et l'infrarouge n'en
+    ont pas besoin) ; le manifeste dit s'il est prêt ("fond_pret"), et l'app garde les images d'EUMETView pour la seule
+    couche Satellite tant qu'il ne l'est pas. L'état n'est plus lu pour écrire l'entrée."""
     import publier
+    asked = []
 
     def young(url):
+        asked.append(url)
         return {"version": 1, "fond_pret": False} if url.endswith("etat.json") else {"version": 1}
 
     index = {"layers": {}}
     publier.add_satellite(index, None, "exemple.workers.dev", read=young)
-    assert "satellite" not in index["layers"]  # l'app garde les images d'EUMETView
+    assert index["layers"]["satellite"]["base"] == "https://mawsim-satellite.exemple.workers.dev/"
+    assert asked == ["https://mawsim-satellite.exemple.workers.dev/satellite.json"]
     passage = make_passage(".", {})
     assert not passage.fond_ready()
     for name in ("g3", "g1"):
         passage.counts[name] = [sat.SEUIL_FOND] * calc.KNOTS
     assert passage.fond_ready()
+    # Le manifeste porte "fond_pret" quand on le lui donne, et rien sinon (outil d'essai sans passage).
+    newest = dt.datetime(2026, 12, 6, 9, 0, tzinfo=dt.timezone.utc)
+    states = {w: {} for w in sat.ordre_envoi()}
+    bases = {w: w for w in sat.ordre_envoi()}
+    assert sat.manifest(states, set(), newest, newest, bases, fond_pret=False)["fond_pret"] is False
+    assert sat.manifest(states, set(), newest, newest, bases, fond_pret=True)["fond_pret"] is True
+    assert "fond_pret" not in sat.manifest(states, set(), newest, newest, bases)
 
 
 # Empreintes calculées le 2 décembre 2026 par la vraie fonction de wrangler 4.166.0 (createFileHasher de wrangler-dist/cli.js,
@@ -1736,6 +1749,21 @@ def test_outil_de_comparaison_de_la_pluie_sans_compte(tmp_path):
     assert comparer.run("https://base", moment, 2, box, 0.1, read=files.__getitem__, read_reference=reference(True),
                         log=logs.append) == 1
     assert "nord sud retourne colle mieux" in logs[-1]
+
+
+def test_outil_de_comparaison_relit_les_dixiemes_de_h40b_comme_l_app():
+    """6 décembre 2026 : 0,1 mm/h (octet 10 par calc.encode) se relisait 0,092, sous le seuil de pluie ; la table le relit 0,1,
+    comme l'app, et laisse aux octets sans dixième (bords, moyennes) leur valeur."""
+    import satellite_comparer_pluie as comparer
+    table = comparer.rain_table(calc.RAIN_MAX)
+    for tenth in range(21):
+        mm = tenth / 10
+        code = int(calc.encode(np.zeros((1, 1)), np.full((1, 1), 100.0), np.full((1, 1), mm))[0, 0, 2])
+        assert table[code] == pytest.approx(mm, abs=1e-9)
+    for code in (1, 7, 8, 9, 11, 14):
+        assert table[code] == pytest.approx((code / 255) ** 2 * calc.RAIN_MAX)
+    assert all(table[i] >= table[i - 1] for i in range(1, 256))
+    assert table[0] == 0 and table[255] == pytest.approx(calc.RAIN_MAX)
 
 
 # --- Premier passage réel, 3 décembre 2026 : EUMETView arrêté, rattrapage, diagnostic sans image nouvelle -----------------

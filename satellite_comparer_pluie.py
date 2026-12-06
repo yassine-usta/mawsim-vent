@@ -20,6 +20,7 @@ import argparse
 import datetime as dt
 import io
 import json
+import math
 import os
 import sys
 import urllib.parse
@@ -84,6 +85,21 @@ def sample(values, lats, lons, at_lats, at_lons):
     return calc.bilinear(values, rr, cc)
 
 
+def rain_table(max_mm):
+    """La pluie relue de chaque octet du bleu, comme l'app (SatelliteValues.RAIN_BY_CODE, 6 décembre 2026) : (B / 255)² x max,
+    ramenée au dixième de mm/h quand les pluies que l'atelier code par cet octet en contiennent un. H40B donne la pluie au
+    dixième ; relu sans cela, 0,1 mm/h (octet 10) vaut 0,092, sous SEUIL_PLUIE, et la part de pluie des tuiles tombait à
+    la moitié de celle du WCS."""
+    table = np.empty(256)
+    for code in range(256):
+        plain = (code / 255.0) ** 2 * max_mm
+        low = 0.0 if code == 0 else ((code - 0.5) / 255.0) ** 2 * max_mm
+        high = ((code + 0.5) / 255.0) ** 2 * max_mm
+        first, last = math.ceil(low * 10 - 1e-9), math.ceil(high * 10 - 1e-9) - 1
+        table[code] = plain if first > last else min(max(math.floor(plain * 10 + 0.5), first), last) / 10
+    return table
+
+
 def published_rain(manifest, moment, level_id, box, read=read_bytes):
     """La pluie des tuiles publiées (mm/h, canal bleu) aux points du niveau dans la boîte : (valeurs, latitudes, longitudes)."""
     entry = next((lv for lv in manifest["levels"] if lv["id"] == level_id), None)
@@ -102,6 +118,7 @@ def published_rain(manifest, moment, level_id, box, read=read_bytes):
     if not len(rows) or not len(cols):
         raise SystemExit(f"la boîte {box} est hors de la zone du niveau {level_id}")
     out = np.full(grid.shape, np.nan)
+    table = rain_table(manifest["rain"]["max"])
     side = calc.CELLS * entry["step"]
     for row, col in calc.tiles_of(level_id):
         tile_s, tile_w = -90 + row * side, -180 + col * side
@@ -110,7 +127,7 @@ def published_rain(manifest, moment, level_id, box, read=read_bytes):
         path = manifest["path"].format(time=moment.strftime("%Y%m%d%H%M"), level=level_id, row=row, col=col)
         rgb = np.array(Image.open(io.BytesIO(read(entry["base"] + path))).convert("RGB"))
         ys, xs = calc.tile_slice(level_id, row, col)
-        out[ys, xs] = (rgb[..., 2] / 255.0) ** 2 * manifest["rain"]["max"]
+        out[ys, xs] = table[rgb[..., 2]]
     return out[np.ix_(rows, cols)], lats_all[rows], lons_all[cols]
 
 

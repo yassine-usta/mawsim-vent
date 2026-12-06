@@ -409,25 +409,23 @@ SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part
 
 def add_satellite(index, live, suffix, read=read_json):
     """L'entrée "satellite" de l'index, sur le modèle exact de "stations" : l'adresse du Worker du satellite et de son manifeste
-    satellite.json, que `satellite.yml` renvoie toutes les 20 minutes sans toucher à l'index. Écrite quand le Worker répond et
-    que son fond de ciel clair est assez nourri (etat.json, "fond_pret" : chaque nœud a vu 12 images, quatre jours environ à une image
-    toutes les 20 minutes ;
-    avant, l'opacité vient presque de l'infrarouge seul et l'app garde les images d'EUMETView). Un fond pas encore prêt, ou
-    vidé par l'entrée "repartir" de satellite.yml, retire l'entrée jusqu'à ce qu'il soit de nouveau nourri. Worker
-    injoignable : entrée de l'index en ligne reprise ; tant qu'il n'existe pas, pas d'entrée."""
+    satellite.json, que `satellite.yml` renvoie toutes les 20 minutes sans toucher à l'index. Écrite dès que le Worker sert
+    son manifeste : la pluie estimée, les éclairs et l'infrarouge n'attendent pas le fond de ciel clair (6 décembre 2026,
+    choix de l'utilisateur). Le manifeste dit si le fond est assez nourri ("fond_pret" : chaque nœud a vu 12 images, quatre
+    jours environ) ; tant qu'il ne l'est pas, ou qu'il a été vidé par l'entrée "repartir" de satellite.yml, l'app garde les
+    images d'EUMETView pour la seule couche Satellite. Worker injoignable : entrée de l'index en ligne reprise ; tant qu'il
+    n'existe pas, pas d'entrée."""
     base = base_url(SATELLITE_WORKER, suffix)
     try:
         read(base + "satellite.json")
-        ready = read(base + "etat.json").get("fond_pret") is True
     except Exception:
         entry = get_entry(live, "satellite")
     else:
         entry = {"kind": "satellite", "base": base, "latest": "satellite.json", "source": "EUMETSAT (Meteosat, H SAF)",
-                 "kept": True} if ready else None
+                 "kept": True}
     if entry:
         index.setdefault("layers", {})["satellite"] = entry
     else:
-        # carry_kept a pu remettre l'entrée en ligne ("kept") : un fond pas prêt la retire pour de bon.
         index.get("layers", {}).pop("satellite", None)
 
 

@@ -186,12 +186,15 @@ def prune(state, newest, keep=None):
     return out
 
 
-def manifest(states, rain_times, received, created, bases, mask_times=()):
+def manifest(states, rain_times, received, created, bases, mask_times=(), fond_pret=None):
     """Le manifeste (2), tiré des fichiers eux-mêmes ([states] : {Worker: état}, [bases] : {Worker: adresse}) : une heure n'est
     listée à un niveau que si toutes ses tuiles y sont, et seulement si elle a au moins les niveaux 0 et 1 ; les niveaux fins
     ne listent que les heures des 6 dernières heures. "times" d'un niveau (contrat, 2) : absent quand le niveau a toutes les
     images du manifeste (niveaux 0, 0,08° et 1), vide ([]) quand il n'en a aucune (le niveau 4 la nuit), sinon la liste.
-    Niveaux rangés du plus grossier au plus fin."""
+    Niveaux rangés du plus grossier au plus fin. [fond_pret] (contrat, 2, depuis le 6 décembre 2026) : vrai quand le fond de
+    ciel clair est assez nourri pour l'opacité de la couche Satellite ; écrit tel quel quand il est donné. L'entrée de l'index
+    ne l'attend plus : la pluie, les éclairs et l'infrarouge se lisent avant, l'app garde les images d'EUMETView pour la seule
+    couche Satellite tant qu'il est faux."""
     counts = {}
     for state in states.values():
         for moment, levels in files_by_time(state).items():
@@ -243,6 +246,7 @@ def manifest(states, rain_times, received, created, bases, mask_times=()):
         "brightness": {"channel": "green", "kind": "linear", "min": calc.IR_LOW, "max": calc.IR_HIGH, "nodata": 0, "unit": "°C"},
         # zone : la grille de H40B (degrés) ; hors d'elle, un bleu à 0 veut dire "pluie inconnue", pas "pas de pluie".
         "rain": {"channel": "blue", "kind": "sqrt", "max": calc.RAIN_MAX, "unit": "mm/h", "zone": dict(calc.RAIN_ZONE)},
+        **({"fond_pret": bool(fond_pret)} if fond_pret is not None else {}),
     }
 
 
@@ -979,7 +983,8 @@ class Passage:
             kept_online = None if worker == WORKER_PRINCIPAL else online
             states[worker] = prune(self.state[worker]["fichiers"], newest, keep=kept_online)
         states[WORKER_PRINCIPAL] = {p: v for p, v in states[WORKER_PRINCIPAL].items() if p not in (f"/{MANIFESTE}", f"/{ETAT}")}
-        app = manifest(states, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base, self.mask_times)
+        app = manifest(states, self.rain_times, received, dt.datetime.now(dt.timezone.utc), self.base, self.mask_times,
+                       fond_pret=self.fond_ready())
         listed = set(app["times"])
         self.rain_times &= listed
         self.mask_times &= listed

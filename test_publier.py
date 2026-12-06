@@ -461,10 +461,11 @@ def test_a_kept_family_is_carried_from_the_online_index(site, tmp_path, suffix):
     assert "mawsim-relief" not in wrangler.sent
 
 
-def test_satellite_entry_follows_fond_pret_through_cloudflare_even_after_carry_kept(site, tmp_path, suffix):
-    """L'entrée "satellite" en ligne porte "kept" : carry_kept la remet dans l'index. Un fond pas prêt (etat.json lisible,
-    "fond_pret" faux) doit quand même l'en retirer, en passant par cloudflare() entier ; prêt, elle est écrite ; Worker
-    muet, l'entrée en ligne est reprise telle quelle."""
+def test_satellite_entry_written_whatever_the_fond_through_cloudflare_even_after_carry_kept(site, tmp_path, suffix):
+    """L'entrée "satellite" en ligne porte "kept" : carry_kept la remet dans l'index. Depuis le 6 décembre 2026, elle est écrite
+    dès que le Worker sert son manifeste, fond de ciel clair prêt ou non (le manifeste le dit, l'app ne garde les images
+    d'EUMETView que pour la couche Satellite), en passant par cloudflare() entier ; Worker muet, l'entrée en ligne est reprise
+    telle quelle."""
     base = publier.base_url(publier.SATELLITE_WORKER, SUFFIX)
     online = {"kind": "satellite", "base": base, "manifest": "satellite.json", "kept": True, "ancienne": True}
     live = {"run": "2026-11-21T00:00Z", "layers": {"satellite": online}}
@@ -476,11 +477,11 @@ def test_satellite_entry_follows_fond_pret_through_cloudflare_even_after_carry_k
         assert publier.SATELLITE_WORKER not in wrangler.sent  # jamais envoyé par ce passage
         return published_index(opts.dossier)["layers"]
 
-    young = {base + "satellite.json": {"version": 1}, base + "etat.json": {"version": 1, "fond_pret": False}}
-    assert "satellite" not in run(young, "jeune")
-    ready = {base + "satellite.json": {"version": 1}, base + "etat.json": {"version": 1, "fond_pret": True}}
-    entry = run(ready, "pret")["satellite"]
+    young = {base + "satellite.json": {"version": 1, "fond_pret": False}, base + "etat.json": {"version": 1, "fond_pret": False}}
+    entry = run(young, "jeune")["satellite"]
     assert entry["base"] == base and entry["kept"] is True and "ancienne" not in entry
+    ready = {base + "satellite.json": {"version": 1, "fond_pret": True}, base + "etat.json": {"version": 1, "fond_pret": True}}
+    assert run(ready, "pret")["satellite"] == entry
     assert run({}, "muet")["satellite"] == online
 
 
