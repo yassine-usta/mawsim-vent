@@ -4,8 +4,8 @@ Pour quoi : la température corrigée par le relief (l'app) sépare la terre de 
 maille (2 à 13 km) : là où il la place au large, la vraie mer prend la valeur de la terre. Ce masque donne la côte que dessine le
 fond de carte (les polygones de terre d'OpenStreetMap, ceux du relief, relief.py) et dit quelles eaux sont reliées au large.
 
-Chaque pixel (PNG RVB, sans alpha) : rouge = part du pixel en mer ouverte, vert = part en eau fermée, en 255es ; la terre est le
-reste (255 - rouge - vert) ; le bleu vaut 0 (réservé : une part d'eau intérieure pourrait y venir sans gêner un lecteur d'aujourd'hui).
+Chaque pixel (PNG RVB, sans alpha) : rouge = part du pixel en mer ouverte, vert = part en eau fermée, bleu = part en eau intérieure,
+en 255es ; la terre est le reste (255 - rouge - vert - bleu). Un lecteur qui ignore le bleu y voit de la terre.
 
   - mer ouverte : l'eau reliée au large par la règle de la carte de la mer de l'app (SeaReach) : un passage de moins de
     2 x CLEARANCE (350 m) ne relie rien. Le large : les points où les quatre mailles du modèle de température de l'eau sont en
@@ -13,7 +13,10 @@ reste (255 - rouge - vert) ; le bleu vaut 0 (réservé : une part d'eau intérie
     Caspienne), l'eau à plus de FAR (10 km) de toute terre ;
   - eau fermée : la mer d'OpenStreetMap que la règle ne relie pas au large (une lagune derrière un passage étroit, un port
     fermé, un chenal) ;
-  - terre : le reste, lacs et sebkhas compris (pour OpenStreetMap, un lac est de la terre).
+  - eau intérieure (avec --eaux, dans la zone fine) : une eau dormante et permanente qu'OpenStreetMap dessine dans la terre (lac, lagune
+    cartographiée en lac, réservoir, étang), lue chez Overture Maps (masque.py eaux ; règle : inland_reason) ; elle ne passe pas par la
+    règle de SeaReach. Au niveau fin, un pixel n'a qu'une eau : un pixel de jonction prend toute son eau dans la plus grande part ;
+  - terre : le reste (les sebkhas, les chotts, les salines, les zones humides, les cours d'eau sont de la terre).
 
 Les niveaux (LEVELS), du plus large au plus fin, chacun sur la grille z/x/y de Web Mercator avec sa taille de tuile :
 
@@ -43,8 +46,9 @@ passage d'un pixel d'eau entière relie. Dans la zone fine, le monde et la racin
 
 Usage :
     python masque.py large --sortie FICHIER.om
-    python masque.py fabriquer --simplifies DOSSIER --complets DOSSIER --large FICHIER.om --sortie TUILES [--travail D] [--processus N]
-    python masque.py essai --bornes O S E N --complets DOSSIER --large FICHIER.om --sortie DOSSIER [--travail D] [--processus N]
+    python masque.py eaux --sortie EAUX.pkl [--bornes O S E N] [--cache DOSSIER]   (les eaux intérieures, chez Overture Maps)
+    python masque.py fabriquer --simplifies DOSSIER --complets DOSSIER --large FICHIER.om [--eaux EAUX.pkl] --sortie TUILES [--travail D] [--processus N]
+    python masque.py essai --bornes O S E N --complets DOSSIER --large FICHIER.om [--eaux EAUX.pkl] --sortie DOSSIER [--travail D] [--processus N]
 """
 import argparse
 import concurrent.futures
@@ -74,11 +78,27 @@ WORKER = "mawsim-masque"
 MANIFEST = "masque.json"
 KIND = "seamask"
 MANIFEST_VERSION = 1
-ENCODING = "rg-parts"  # rouge : part de mer ouverte, vert : part d'eau fermée, en 255es ; bleu à 0
+ENCODING = "rg-parts"  # rouge : part de mer ouverte, vert : part d'eau fermée, bleu : part d'eau intérieure (champ "inland"), en 255es
 SOURCE_TEXT = ("Masque de la mer : côtes (c) contributeurs OpenStreetMap (ODbL), large d'après le modèle océanique de Météo-France "
                "(Open-Meteo, CC BY 4.0)")
-# Les valeurs uniformes : terre, mer ouverte, eau fermée, en (rouge, eau) où eau = rouge + vert.
-LAND, OPEN, CLOSED = (0, 0), (255, 255), (0, 255)
+# La mention que demande Overture pour son thème base : "(c) OpenStreetMap contributors, Overture Maps Foundation" (docs.overturemaps.org/attribution).
+SOURCE_TEXT_INLAND = ("Masque de la mer : côtes et eaux intérieures (c) contributeurs OpenStreetMap (ODbL), eaux intérieures par Overture Maps "
+                      "Foundation, large d'après le modèle océanique de Météo-France (Open-Meteo, CC BY 4.0)")
+OVERTURE = "s3://overturemaps-us-west-2/release/{release}/theme=base/type=water/*.parquet"
+OVERTURE_CATALOG = "https://stac.overturemaps.org/catalog.json"
+# Les eaux dormantes et permanentes : natural=water, sans water=* ou avec l'une de ces valeurs (lacs, lagunes cartographiées en lac,
+# bras morts, étangs, réservoirs). Pas les cours d'eau, les canaux, les bassins de rétention, les eaux usées, les piscines.
+STANDING = ("lake", "lagoon", "oxbow", "pond", "reservoir", "fishpond")
+# Les valeurs qui disent seulement "de l'eau" : comme sans water=*. Une valeur composée ("lake;pond", "pond/lake") est gardée si chacune
+# de ses parties l'est.
+GENERIC = ("yes", "water", "natural")
+# Une sebkha ou un chott est une eau salée intermittente : OpenStreetMap ne le dit pas toujours (la sebkha de Séjoumi et celle de l'Ariana
+# ne portent que natural=water, le 1er novembre 2026). Le nom le dit : sebkha, sabkha, sebkhet, chott, en lettres latines ou arabes.
+SALT_FLAT = re.compile(r"sebkh|sabkh|sebkr|sabkr|sebkha|chott|shott|سبخ|شط")
+# Les valeurs d'un pixel, cumulées : (rouge, rouge + vert, rouge + vert + bleu), soit (mer ouverte, toute la mer, toute l'eau). Cumulées,
+# leurs moyennes arrondies gardent l'ordre (rouge <= rouge + vert <= toute l'eau <= 255) et une valeur uniforme le reste exactement.
+# Les valeurs uniformes : terre, mer ouverte, eau fermée, eau intérieure.
+LAND, OPEN, CLOSED, INLAND = (0, 0, 0), (255, 255, 255), (0, 255, 255), (0, 0, 255)
 # Seizièmes d'eau d'un pixel (0 à 16) en 255es.
 WATER = np.rint(np.arange(FULL + 1) * 255.0 / FULL).astype(np.uint8)
 
@@ -170,17 +190,8 @@ def tile_file(folder, x, y):
 
 # --- le dessin -------------------------------------------------------------------------------------------------------------------------
 
-def draw_rings(rings, lvl, col0, row0, width, height, supersample=SUPERSAMPLE):
-    """Les seizièmes de terre (0 à 16) des pixels [row0, row0 + height) x [col0, col0 + width) du niveau : chaque pixel a [supersample] x
-    [supersample] sous-pixels, de la terre si leur centre est dans un polygone ([rings] : (contour en mètres Mercator, plein), relief.clip_rings).
-
-    Un remplissage par lignes, exact : pour chaque ligne de sous-pixels, les croisements de son centre avec les arêtes, puis le nombre
-    d'enroulement non nul (deux polygones qui se recouvrent, comme les morceaux d'OpenStreetMap découpés avec 50 m de recouvrement, restent
-    de la terre ; un trou est de l'eau). Les coordonnées sont celles de la grille entière, pas de la fenêtre : deux fenêtres qui se
-    recouvrent dessinent les mêmes sous-pixels, et une tuile a la même côte que ses voisines dans leurs marges. Le dessin de Pillow
-    (relief.draw_rings) compte au contraire les bords (un sous-pixel de terre en trop en moyenne) et arrondit les sommets dans la fenêtre."""
-    sub = pixel_size(lvl) / supersample
-    cols, rows = width * supersample, height * supersample
+def _edges(rings, sub, col0, row0, supersample):
+    """Les arêtes orientées (x0, y0, x1, y1) des contours, en sous-pixels de la fenêtre : extérieur dans un sens, trou dans l'autre."""
     starts_x, starts_y, ends_x, ends_y = [], [], [], []
     for coords, filled in rings:
         if len(coords) < 4:
@@ -188,45 +199,80 @@ def draw_rings(rings, lvl, col0, row0, width, height, supersample=SUPERSAMPLE):
         xs = (coords[:, 0] + ORIGIN) / sub - col0 * supersample
         ys = (ORIGIN - coords[:, 1]) / sub - row0 * supersample
         area = float(np.dot(xs[:-1], ys[1:]) - np.dot(xs[1:], ys[:-1]))
-        if (area > 0) != filled:  # contour extérieur dans un sens, trou dans l'autre
+        if (area > 0) != filled:
             xs, ys = xs[::-1], ys[::-1]
         starts_x.append(xs[:-1])
         starts_y.append(ys[:-1])
         ends_x.append(xs[1:])
         ends_y.append(ys[1:])
-    cover = np.zeros((height, cols + 1), dtype=np.int16)
-    if starts_x:
-        x0, y0, x1, y1 = (np.concatenate(v) for v in (starts_x, starts_y, ends_x, ends_y))
-        # Les lignes r dont le centre r + 0,5 est dans [bas, haut) de l'arête : chaque contour fermé y croise autant de fois vers le haut
-        # que vers le bas, et le nombre d'enroulement revient à zéro au bout de chaque ligne.
-        low, high = np.minimum(y0, y1), np.maximum(y0, y1)
-        first = np.clip(np.ceil(low - 0.5), 0, rows).astype(np.int64)
-        last = np.clip(np.ceil(high - 0.5), 0, rows).astype(np.int64)
-        count = last - first
-        keep = count > 0
-        x0, y0, x1, y1, first, count = x0[keep], y0[keep], x1[keep], y1[keep], first[keep], count[keep]
-        if len(count):
-            edge = np.repeat(np.arange(len(count)), count)
-            row = first[edge] + np.arange(int(count.sum())) - np.repeat(np.cumsum(count) - count, count)
-            x = x0[edge] + (row + 0.5 - y0[edge]) * ((x1 - x0) / (y1 - y0))[edge]
-            wind = np.where(y1[edge] < y0[edge], 1, -1).astype(np.int32)
-            order = np.lexsort((x, row))
-            row, x, wind = row[order], x[order], wind[order]
-            inside = np.flatnonzero(np.cumsum(wind)[:-1] > 0)
+    if not starts_x:
+        return np.zeros((4, 0))
+    return np.stack([np.concatenate(v) for v in (starts_x, starts_y, ends_x, ends_y)])
+
+
+def _crossings(edges, rows):
+    """(ligne, x, sens) des croisements du centre de chaque ligne de sous-pixels avec les arêtes : les lignes r dont le centre r + 0,5 est
+    dans [bas, haut) de l'arête. Chaque contour fermé y croise autant de fois vers le haut que vers le bas : le nombre d'enroulement revient
+    à zéro au bout de chaque ligne."""
+    x0, y0, x1, y1 = edges
+    low, high = np.minimum(y0, y1), np.maximum(y0, y1)
+    first = np.clip(np.ceil(low - 0.5), 0, rows).astype(np.int64)
+    count = np.clip(np.ceil(high - 0.5), 0, rows).astype(np.int64) - first
+    keep = count > 0
+    x0, y0, x1, y1, first, count = x0[keep], y0[keep], x1[keep], y1[keep], first[keep], count[keep]
+    edge = np.repeat(np.arange(len(count)), count)
+    row = first[edge] + np.arange(int(count.sum())) - np.repeat(np.cumsum(count) - count, count)
+    x = x0[edge] + (row + 0.5 - y0[edge]) * ((x1 - x0) / (y1 - y0))[edge]
+    return row, x, np.where(y1[edge] < y0[edge], 1, -1).astype(np.int32)
+
+
+def draw_rings(rings, lvl, col0, row0, width, height, supersample=SUPERSAMPLE, waters=None):
+    """Les seizièmes de terre (0 à 16) des pixels [row0, row0 + height) x [col0, col0 + width) du niveau : chaque pixel a [supersample] x
+    [supersample] sous-pixels, de la terre si leur centre est dans un polygone ([rings] : (contour en mètres Mercator, plein), relief.clip_rings).
+    Avec [waters] (les contours des eaux intérieures, de même forme), rend (terre, eau intérieure) : un sous-pixel d'eau intérieure est
+    dans la terre ET dans une eau intérieure (une eau intérieure qui déborderait sur la mer n'y compte pas).
+
+    Un remplissage par lignes, exact : pour chaque ligne de sous-pixels, les croisements de son centre avec les arêtes, puis le nombre
+    d'enroulement non nul de chaque classe (deux polygones qui se recouvrent, comme les morceaux d'OpenStreetMap découpés avec 50 m de
+    recouvrement, restent de la terre ; un trou est de l'eau). Les coordonnées sont celles de la grille entière, pas de la fenêtre : deux
+    fenêtres qui se recouvrent dessinent les mêmes sous-pixels, et une tuile a la même côte que ses voisines dans leurs marges. Le dessin
+    de Pillow (relief.draw_rings) compte au contraire les bords (un sous-pixel de terre en trop en moyenne) et arrondit les sommets."""
+    sub = pixel_size(lvl) / supersample
+    cols, rows = width * supersample, height * supersample
+    land_row, land_x, land_wind = _crossings(_edges(rings, sub, col0, row0, supersample), rows)
+    classes = [(land_row, land_x, land_wind, np.zeros(len(land_row), dtype=np.int32))]
+    if waters is not None:
+        water_row, water_x, water_wind = _crossings(_edges(waters, sub, col0, row0, supersample), rows)
+        classes.append((water_row, water_x, np.zeros(len(water_row), dtype=np.int32), water_wind))
+    row = np.concatenate([c[0] for c in classes])
+    x = np.concatenate([c[1] for c in classes])
+    wind_land = np.concatenate([c[2] for c in classes])
+    wind_water = np.concatenate([c[3] for c in classes])
+    covers = [np.zeros((height, cols + 1), dtype=np.int16) for _ in classes]
+    if len(row) > 1:
+        order = np.lexsort((x, row))
+        row, x = row[order], x[order]
+        on_land = np.cumsum(wind_land[order])[:-1] > 0
+        states = [on_land]
+        if waters is not None:
+            states.append(on_land & (np.cumsum(wind_water[order])[:-1] > 0))
+        for cover, state in zip(covers, states):
+            inside = np.flatnonzero(state)
             begin = np.clip(np.ceil(x[inside] - 0.5), 0, cols).astype(np.int64)
             end = np.clip(np.ceil(x[inside + 1] - 0.5), 0, cols).astype(np.int64)
             span = end > begin
             line = row[inside][span] // supersample
             np.add.at(cover, (line, begin[span]), 1)
             np.add.at(cover, (line, end[span]), -1)
-    cover = np.cumsum(cover, axis=1, dtype=np.int16)[:, :cols]
-    return cover.reshape(height, width, supersample).sum(axis=2).astype(np.uint8)
+    out = [np.cumsum(cover, axis=1, dtype=np.int16)[:, :cols].reshape(height, width, supersample).sum(axis=2).astype(np.uint8) for cover in covers]
+    return out[0] if waters is None else (out[0], out[1])
 
 
-def draw_land(coast, lvl, col0, row0, width, height):
-    """Les seizièmes de terre des pixels [row0, row0 + height) x [col0, col0 + width) du niveau (uint8, 0 : eau entière, FULL : terre
-    entière), d'après les polygones de [coast] (relief.Coast). Sans rien dessiner : "mer" si aucun polygone ne touche la fenêtre,
-    "terre" si elle est dans un polygone (land_array en fait un tableau)."""
+def draw_parts(coast, waters, lvl, col0, row0, width, height):
+    """(terre, eau intérieure) des pixels [row0, row0 + height) x [col0, col0 + width) du niveau. Terre : les seizièmes de terre (uint8,
+    0 : eau entière, FULL : terre entière) d'après les polygones de [coast] (relief.Coast), ou sans rien dessiner "mer" si aucun polygone ne
+    touche la fenêtre, "terre" si elle est dans un polygone (land_array en fait un tableau). Eau intérieure : None s'il n'y en a pas, sinon
+    ses seizièmes, dans la terre seulement ([waters] : relief.Coast des eaux intérieures, ou None)."""
     import shapely
 
     size = pixel_size(lvl)
@@ -237,11 +283,26 @@ def draw_land(coast, lvl, col0, row0, width, height):
     with coast.lock:
         found = coast.tree.query(window, predicate="intersects")
         if not len(found):
-            return "mer"
-        if any(shapely.contains(coast.geoms[i], window) for i in found):
-            return "terre"
-        rings = relief.clip_rings([coast.geoms[i] for i in found], box)
-    return draw_rings(rings, lvl, col0, row0, width, height)
+            return "mer", None
+        contained = any(shapely.contains(coast.geoms[i], window) for i in found)
+        rings = None if contained else relief.clip_rings([coast.geoms[i] for i in found], box)
+    wet = []
+    if waters is not None:
+        with waters.lock:
+            near = waters.tree.query(window, predicate="intersects")
+            if len(near):
+                wet = relief.clip_rings([waters.geoms[i] for i in near], box)
+    if not wet:
+        return ("terre" if contained else draw_rings(rings, lvl, col0, row0, width, height)), None
+    if contained:  # la fenêtre entière est de la terre : son cadre en est le contour
+        rings = [(np.array([[box[0], box[1]], [box[0], box[3]], [box[2], box[3]], [box[2], box[1]], [box[0], box[1]]]), True)]
+    land, inland = draw_rings(rings, lvl, col0, row0, width, height, waters=wet)
+    return ("terre" if contained else land), (inland if inland.any() else None)
+
+
+def draw_land(coast, lvl, col0, row0, width, height):
+    """Les seizièmes de terre seuls (draw_parts sans eaux intérieures)."""
+    return draw_parts(coast, None, lvl, col0, row0, width, height)[0]
 
 
 def land_array(land, height, width):
@@ -388,18 +449,209 @@ def seeds_by_tile(lvl, lon, lat, tiles=None):
     return found
 
 
+# --- les eaux intérieures (Overture Maps, tiré d'OpenStreetMap) --------------------------------------------------------------------
+
+def inland_reason(tags, intermittent=None, names=()):
+    """Pourquoi une eau n'est pas une eau intérieure dormante et permanente ("" : elle en est une), d'après ses étiquettes OpenStreetMap
+    ([tags], les source_tags d'Overture), son drapeau is_intermittent et ses noms."""
+    tags = dict(tags or {})
+    water = tags.get("water")
+    standing = water is None or _standing(water)
+    if tags.get("natural") != "water" and tags.get("landuse") != "reservoir" and not (water is not None and standing):
+        return "pas natural=water"
+    if tags.get("waterway"):
+        return "cours d'eau"
+    if not standing:
+        return f"water={water}"
+    if intermittent or tags.get("intermittent", "no") != "no" or tags.get("seasonal", "no") != "no":
+        return "intermittente"
+    if tags.get("landuse") == "salt_pond" or tags.get("industrial") in ("salt_works", "salt_pond"):
+        return "saline"
+    labels = [name for name in names if name] + [value for key, value in tags.items() if key == "name" or key.startswith("name:")]
+    if any(SALT_FLAT.search(label.lower()) for label in labels):
+        return "sebkha ou chott (nom)"
+    return ""
+
+
+def _standing(water):
+    parts = [part.strip() for part in re.split(r"[;/]", water.lower()) if part.strip()]
+    return bool(parts) and all(part in STANDING or part in GENERIC for part in parts)
+
+
+def overture_release(con):
+    return con.execute(f"SELECT latest FROM read_json_auto('{OVERTURE_CATALOG}')").fetchone()[0]
+
+
+def fetch_waters(bounds, release=None, log=print, cache=None, tries=6):
+    """Les eaux intérieures de [bounds] (ouest, sud, est, nord) : les surfaces d'eau d'Overture Maps (type water du thème base, tiré
+    d'OpenStreetMap, lu par emprise avec DuckDB sur ses fichiers publics) gardées par inland_reason, en mètres Mercator. Rend (géométries,
+    résumé).
+
+    La lecture se fait fichier par fichier (32 le 18 novembre 2026), chacun repris jusqu'à [tries] fois : le stockage d'Overture coupe parfois
+    une connexion ou un nom ne se résout plus, et une lecture d'un seul tenant de toute la zone (4,3 Go) a échoué deux fois ainsi. Les eaux
+    de chaque fichier sont triées aussitôt lues : seules les gardées restent en mémoire (les lignes lues de toute la zone, avec leurs
+    étiquettes, tiendraient plusieurs Go). Avec [cache] (un dossier), les fichiers déjà lus pour la même version et la même emprise ne sont
+    pas relus."""
+    import duckdb
+    import shapely
+
+    started = time.time()
+    con = duckdb.connect()
+    # Reprises d'une requête : 1, 2, 4... 128 s (255 s au plus), puis le fichier entier est repris (tries).
+    con.execute("INSTALL httpfs; LOAD httpfs; SET s3_region = 'us-west-2'; SET http_retries = 8; SET http_retry_wait_ms = 1000; "
+                "SET http_retry_backoff = 2; SET http_timeout = 120000; SET threads = 4;")
+    release = release or overture_release(con)
+    west, south, east, north = (float(v) for v in bounds)
+    files = [row[0] for row in con.execute(f"SELECT file FROM glob('{OVERTURE.format(release=release)}') ORDER BY file").fetchall()]
+    folder = None
+    if cache:
+        folder = os.path.join(cache, f"{release}_{west:.4f}_{south:.4f}_{east:.4f}_{north:.4f}")
+        os.makedirs(folder, exist_ok=True)
+    geoms, reasons, versions, count = [], {}, set(), 0
+    for number, name in enumerate(files, start=1):
+        kept_file = os.path.join(folder, os.path.basename(name) + ".pkl") if folder else None
+        if kept_file and os.path.exists(kept_file):
+            with open(kept_file, "rb") as source:
+                found = pickle.load(source)
+        else:
+            found = _read_file(con, name, (west, south, east, north), tries, log)
+            if kept_file:
+                with open(kept_file + ".part", "wb") as out:
+                    pickle.dump(found, out, protocol=pickle.HIGHEST_PROTOCOL)
+                os.replace(kept_file + ".part", kept_file)
+        count += len(found)
+        kept, why, seen = select_waters(found)
+        del found
+        geoms += kept
+        for reason, n in why.items():
+            reasons[reason] = reasons.get(reason, 0) + n
+        versions |= seen
+        if kept or why:
+            log(f"  Overture : fichier {number} sur {len(files)}, {count} eaux lues, {len(geoms)} gardées ({time.time() - started:.0f} s)")
+    summary = {"release": release, "osm": max(versions) if versions else None, "bounds": [west, south, east, north],
+               "fichiers": len(files), "lues": count, "gardees": len(geoms),
+               "ecartees": dict(sorted(reasons.items(), key=lambda kv: -kv[1])),
+               "sommets": int(shapely.get_num_coordinates(np.array(geoms, dtype=object)).sum()) if geoms else 0,
+               "duree_s": round(time.time() - started)}
+    log(f"eaux intérieures : {summary['gardees']} gardées sur {summary['lues']} lues (Overture {release}, OSM du {summary['osm']}), "
+        f"{summary['sommets']} sommets, {summary['duree_s']} s")
+    return geoms, summary
+
+
+def _read_file(con, name, bounds, tries, log):
+    """Les surfaces d'eau d'un fichier d'Overture dans [bounds] : [(is_intermittent, nom, étiquettes, version, WKB en degrés)]."""
+    import duckdb
+
+    west, south, east, north = bounds
+    for attempt in range(1, tries + 1):
+        try:
+            found = con.execute(f"""
+                SELECT is_intermittent, names.primary, source_tags, sources[1].version, geometry
+                FROM read_parquet('{name}')
+                WHERE bbox.xmin < {east!r} AND bbox.xmax > {west!r} AND bbox.ymin < {north!r} AND bbox.ymax > {south!r}
+                  AND subtype IN ('lake', 'pond', 'reservoir', 'water')""").fetchall()
+            break
+        except (duckdb.IOException, duckdb.HTTPException) as error:
+            if attempt == tries:
+                raise
+            log(f"  {os.path.basename(name)} : reprise {attempt} ({str(error)[:120]})")
+            time.sleep(15 * attempt)
+    return [(a, b, dict(c) if c else {}, d, bytes(e)) for a, b, c, d, e in found]
+
+
+def select_waters(rows):
+    """Les eaux intérieures parmi les lignes lues chez Overture ((is_intermittent, nom, étiquettes, version, WKB en degrés)) : rend (géométries
+    en mètres Mercator, rendues valides ; comptes des écartées par raison ; versions d'OpenStreetMap)."""
+    import shapely
+
+    kept, reasons, versions = [], {}, set()
+    for intermittent, name, tags, version, wkb in rows:
+        reason = inland_reason(tags, intermittent, (name,))
+        if not reason:
+            geom = shapely.from_wkb(wkb)
+            if geom.geom_type not in ("Polygon", "MultiPolygon") or geom.is_empty:
+                reason = "pas une surface"
+            else:
+                kept.append(geom)
+                versions.add(str(version)[:10])
+                continue
+        reasons[reason] = reasons.get(reason, 0) + 1
+    geoms = np.array(kept, dtype=object)
+    if len(geoms):
+        bad = ~shapely.is_valid(geoms)
+        geoms[bad] = shapely.make_valid(geoms[bad])
+        geoms = shapely.transform(geoms, lambda coords: np.column_stack(relief.merc(coords[:, 0], coords[:, 1])))
+    return list(geoms), reasons, versions
+
+
+def save_waters(geoms, summary, path):
+    """Les eaux intérieures pour fabriquer et essai : les géométries (pickle, comme les côtes) et leur résumé à côté (path + ".json")."""
+    save_coast(geoms, path)
+    with open(path + ".json", "w", encoding="utf-8") as out:
+        json.dump(summary, out, ensure_ascii=False, indent=1)
+
+
+_WATERS = {}  # paquets d'eaux intérieures lus par ce processus, les derniers seulement
+
+
+def waters_from(path):
+    """La relief.Coast d'un paquet d'eaux intérieures ; un processus n'en garde que quelques-uns (les tuiles d'un paquet se suivent)."""
+    coast = _WATERS.get(path)
+    if coast is None:
+        if len(_WATERS) >= 4:
+            _WATERS.pop(next(iter(_WATERS)))
+        coast = coast_from(path, keep=False)
+        _WATERS[path] = coast
+    return coast
+
+
+def bucket_waters(waters, zones, zone, fine, margin, folder, log=print):
+    """Les eaux intérieures rangées par tuile du niveau "zone" (avec la marge des tuiles fines) : un fichier par tuile qui en a, dans
+    [folder]. Rend {tuile de la zone : fichier}. Un processus de calcul ne lit ainsi que les eaux de ses tuiles, pas celles de toute la zone
+    (des centaines de milliers de polygones)."""
+    import shapely
+
+    started = time.time()
+    with open(waters, "rb") as source:
+        geoms = pickle.load(source)
+    tree = shapely.STRtree(geoms)
+    reach = (margin + 2) * pixel_size(fine)
+    os.makedirs(folder, exist_ok=True)
+    found = {}
+    for x, y in zones:
+        west, south, east, north = relief.tile_box(zone["zoom"], x, y)
+        hits = tree.query(shapely.box(west - reach, south - reach, east + reach, north + reach))
+        if len(hits):
+            path = os.path.join(folder, f"{x}-{y}.pkl")
+            save_coast([geoms[i] for i in sorted(hits)], path)
+            found[(x, y)] = path
+    log(f"eaux intérieures : {len(geoms)} polygones rangés dans {len(found)} tuiles de la zone ({time.time() - started:.0f} s)")
+    return found
+
+
+def inland_field(waters, bounds):
+    """Le champ "inland" du manifeste : le bleu porte la part d'eau intérieure, dans [bounds] ; d'où elle vient."""
+    info = {}
+    if os.path.exists(waters + ".json"):
+        with open(waters + ".json", encoding="utf-8") as source:
+            info = json.load(source)
+    return {"channel": "blue", "bounds": [round(v, 6) for v in bounds], "source": "OpenStreetMap par Overture Maps",
+            "release": info.get("release"), "osm": info.get("osm")}
+
+
 # --- passe A : l'eau profonde et ses morceaux, tuile par tuile ---------------------------------------------------------------------
 
 _COASTS = {}
 
 
-def coast_from(path):
-    """La relief.Coast des polygones rangés dans [path] (pickle), lue une fois par processus."""
+def coast_from(path, keep=True):
+    """La relief.Coast des polygones rangés dans [path] (pickle), lue une fois par processus ([keep] : gardée pour la suite)."""
     coast = _COASTS.get(path)
     if coast is None:
         with open(path, "rb") as source:
             coast = relief.Coast(pickle.load(source))
-        _COASTS[path] = coast
+        if keep:
+            _COASTS[path] = coast
     return coast
 
 
@@ -408,22 +660,29 @@ def label_dtype(count):
 
 
 def survey(task):
-    """Passe A d'une tuile : sa terre (avec la marge), son eau profonde et ses morceaux. Rend un résumé : "terre" (aucune eau dans la
+    """Passe A d'une tuile : sa terre (avec la marge), son eau profonde et ses morceaux. Rend un résumé : "terre" (aucune mer dans la
     fenêtre), "mer" (aucune terre dans la fenêtre : un seul morceau, toute la tuile), ou "cote" (morceaux numérotés de 1 à n, leurs
-    bords, ceux qui contiennent un départ ; la terre, les numéros et les bandes des bords rangés dans un fichier pour la passe B)."""
-    lvl, (x, y), coast_path, seeds, folder, margin, radius = task
+    bords, ceux qui contiennent un départ ; la terre, les numéros et les bandes des bords rangés dans un fichier pour la passe B). Avec
+    [waters_path] (les eaux intérieures), la part d'eau intérieure de la tuile est rangée aussi ("inland" du résumé : il y en a)."""
+    lvl, (x, y), coast_path, seeds, folder, margin, radius, waters_path = task
     ndi = _ndi()
     size = lvl["size"]
     span = size + 2 * margin
-    land = draw_land(coast_from(coast_path), lvl, x * size - margin, y * size - margin, span, span)
+    land, inland = draw_parts(coast_from(coast_path), waters_from(waters_path) if waters_path else None, lvl, x * size - margin,
+                              y * size - margin, span, span)
+    if inland is not None:
+        inland = inland[margin:margin + size, margin:margin + size]
+        inland = inland if inland.any() else None
     if isinstance(land, str):
         kind = land
     else:
         kind = "mer" if not land.any() else ("terre" if (land == FULL).all() else "cote")
     if kind == "mer":
-        return {"tile": (x, y), "kind": "mer", "labels": 1, "seeded": [1] if seeds is not None and len(seeds[0]) else []}
+        return {"tile": (x, y), "kind": "mer", "labels": 1, "seeded": [1] if seeds is not None and len(seeds[0]) else [], "inland": False}
     if kind == "terre":
-        return {"tile": (x, y), "kind": "terre", "labels": 0, "seeded": []}
+        if inland is not None:
+            np.savez_compressed(tile_file(folder, x, y), inland=inland)
+        return {"tile": (x, y), "kind": "terre", "labels": 0, "seeded": [], "inland": inland is not None}
     rows = np.full(span, radius) if radius is not None else radius_px(lvl, row_latitudes(lvl, y * size - margin, span))
     deep = deep_water(land, rows)[margin:margin + size, margin:margin + size]
     labels, count = ndi.label(deep, structure=four())
@@ -432,10 +691,13 @@ def survey(task):
     if seeds is not None and len(seeds[0]):
         found = labels[seeds[1], seeds[0]]
         seeded = np.unique(found[found > 0]).tolist()
-    np.savez_compressed(tile_file(folder, x, y), land=land, labels=labels, top=labels[:margin], bottom=labels[size - margin:],
-                        left=labels[:, :margin], right=labels[:, size - margin:])
+    arrays = {"land": land, "labels": labels, "top": labels[:margin], "bottom": labels[size - margin:], "left": labels[:, :margin],
+              "right": labels[:, size - margin:]}
+    if inland is not None:
+        arrays["inland"] = inland
+    np.savez_compressed(tile_file(folder, x, y), **arrays)
     edges = (labels[0].copy(), labels[-1].copy(), labels[:, 0].copy(), labels[:, -1].copy())  # haut, bas, gauche, droite
-    return {"tile": (x, y), "kind": "cote", "labels": int(count), "seeded": seeded, "edges": edges}
+    return {"tile": (x, y), "kind": "cote", "labels": int(count), "seeded": seeded, "edges": edges, "inland": inland is not None}
 
 
 def edge(info, side, size):
@@ -514,11 +776,24 @@ def neighbour_strip(folder, x, y, dx, dy, size, margin):
     return strip[rows]
 
 
-def plate(red, water):
-    """Une tuile : (rouge, eau) en tableaux, ou deux entiers si elle est uniforme. Eau = rouge + vert, la part d'eau du pixel."""
-    if red.min() == red.max() and water.min() == water.max():
-        return int(red.flat[0]), int(water.flat[0])
-    return red, water
+def plate(opened, sea, water):
+    """Une tuile : ses trois parts cumulées en tableaux (mer ouverte, toute la mer, toute l'eau ; en 255es), ou trois entiers si elle est
+    uniforme."""
+    if all(a.min() == a.max() for a in (opened, sea, water)):
+        return int(opened.flat[0]), int(sea.flat[0]), int(water.flat[0])
+    return opened, sea, water
+
+
+def compose(land, kept, inland):
+    """Les parts cumulées des pixels du niveau fin, d'après leurs seizièmes de terre (dont [inland] : d'eau intérieure, ou None) et les
+    pixels que garde la mer reliée ([kept]). Un pixel n'a qu'une eau : un pixel de jonction (de la mer et une eau intérieure) prend toute
+    son eau dans la plus grande des deux (la mer si elles sont égales) ; sa part de terre ne change pas."""
+    sea = FULL - land.astype(np.int16)
+    lake = inland.astype(np.int16) if inland is not None else np.zeros_like(sea)
+    water = WATER[sea + lake]
+    to_lake = lake > sea
+    sea_part = np.where(to_lake, 0, water).astype(np.uint8)
+    return plate(np.where(to_lake | ~kept, 0, water).astype(np.uint8), sea_part, water)
 
 
 def uniform(value):
@@ -526,20 +801,26 @@ def uniform(value):
 
 
 def finish(task):
-    """Passe B d'une tuile : les pixels que garde l'eau reliée (son bord rendu jusqu'à la côte, avec les bandes des voisines), puis
-    (rouge, eau) de chaque pixel. Rend ((x, y), tuile ou valeur uniforme)."""
-    lvl, (x, y), kinds, opens, folder, margin, radius = task
+    """Passe B d'une tuile : les pixels que garde l'eau reliée (son bord rendu jusqu'à la côte, avec les bandes des voisines), puis les
+    trois parts de chaque pixel (compose, avec sa part d'eau intérieure si [wet]). Rend ((x, y), tuile ou valeur uniforme)."""
+    lvl, (x, y), kinds, opens, folder, margin, radius, wet = task
     size = lvl["size"]
     kind = kinds[(0, 0)]
+    inland = None
+    if wet or kind == "cote":
+        with np.load(tile_file(folder, x, y)) as data:
+            inland = data["inland"] if wet else None
+            if kind == "cote":
+                land, labels = data["land"], data["labels"]
     if kind == "terre":
-        return (x, y), LAND
+        if inland is None:
+            return (x, y), LAND
+        return (x, y), compose(np.full((size, size), FULL, dtype=np.uint8), np.zeros((size, size), dtype=bool), inland)
     if kind == "mer" and opens[(0, 0)][1]:
         return (x, y), OPEN
     span = size + 2 * margin
     reached = np.zeros((span, span), dtype=bool)
     if kind == "cote":
-        with np.load(tile_file(folder, x, y)) as data:
-            land, labels = data["land"], data["labels"]
         reached[margin:margin + size, margin:margin + size] = opens[(0, 0)][labels]
     else:  # une tuile toute d'eau, non reliée : une voisine reliée peut lui rendre un bord
         land = np.zeros((span, span), dtype=np.uint8)
@@ -558,9 +839,7 @@ def finish(task):
     rows = np.full(span, radius) if radius is not None else radius_px(lvl, row_latitudes(lvl, y * size - margin, span))
     kept = restore(land, reached, rows, steps_rows(rows))
     core = (slice(margin, margin + size), slice(margin, margin + size))
-    water = WATER[FULL - land[core]]
-    red = np.where(kept[core], water, 0).astype(np.uint8)
-    return (x, y), plate(red, water)
+    return (x, y), compose(land[core], kept[core], inland)
 
 
 def finish_task(lvl, tile, surveys, opens, folder, margin, radius):
@@ -571,28 +850,26 @@ def finish_task(lvl, tile, surveys, opens, folder, margin, radius):
         if info is not None:
             kinds[(dx, dy)] = info["kind"]
             near[(dx, dy)] = opens[(x + dx, y + dy)]
-    return lvl, tile, kinds, near, folder, margin, radius
+    return lvl, tile, kinds, near, folder, margin, radius, bool(surveys[tile].get("inland"))
 
 
 # --- les tuiles, les niveaux larges ------------------------------------------------------------------------------------------------
 
 def expand(value, size):
-    """(rouge, eau) en tableaux [size] x [size], même pour une tuile uniforme."""
+    """Les trois parts cumulées en tableaux [size] x [size], même pour une tuile uniforme."""
     if uniform(value):
-        return np.full((size, size), value[0], dtype=np.uint8), np.full((size, size), value[1], dtype=np.uint8)
+        return tuple(np.full((size, size), part, dtype=np.uint8) for part in value)
     return value
 
 
 def shrink(value, factor):
-    """Le niveau [factor] fois plus large : chaque pixel est la moyenne de [factor] x [factor] pixels, arrondie (rouge et eau à part :
-    l'ordre rouge <= eau est gardé). Une valeur uniforme le reste, exactement."""
+    """Le niveau [factor] fois plus large : chaque pixel est la moyenne de [factor] x [factor] pixels, arrondie, part cumulée par part
+    cumulée (l'ordre des parts est gardé). Une valeur uniforme le reste, exactement."""
     if uniform(value):
         return value
-    red, water = value
-    height, width = red.shape
+    height, width = value[0].shape
     shape = (height // factor, factor, width // factor, factor)
-    return plate(np.rint(red.reshape(shape).mean(axis=(1, 3))).astype(np.uint8),
-                 np.rint(water.reshape(shape).mean(axis=(1, 3))).astype(np.uint8))
+    return plate(*(np.rint(part.reshape(shape).mean(axis=(1, 3))).astype(np.uint8) for part in value))
 
 
 def assemble(parts, count, size):
@@ -600,30 +877,29 @@ def assemble(parts, count, size):
     values = list(parts.values())
     if all(uniform(v) for v in values) and len(set(values)) == 1 and len(values) == count * count:
         return values[0]
-    red = np.zeros((count * size, count * size), dtype=np.uint8)
-    water = np.zeros((count * size, count * size), dtype=np.uint8)
+    out = [np.zeros((count * size, count * size), dtype=np.uint8) for _ in range(3)]
     for (i, j), value in parts.items():
-        r, w = expand(value, size)
-        red[j * size:(j + 1) * size, i * size:(i + 1) * size] = r
-        water[j * size:(j + 1) * size, i * size:(i + 1) * size] = w
-    return plate(red, water)
+        for target, part in zip(out, expand(value, size)):
+            target[j * size:(j + 1) * size, i * size:(i + 1) * size] = part
+    return plate(*out)
 
 
 def encode(value, size):
-    """PNG RVB sans alpha : rouge = mer ouverte, vert = eau fermée (eau - rouge), bleu à 0."""
-    red, water = expand(value, size)
+    """PNG RVB sans alpha : rouge = mer ouverte, vert = eau fermée, bleu = eau intérieure (les écarts des parts cumulées)."""
+    opened, sea, water = expand(value, size)
     rgb = np.zeros((size, size, 3), dtype=np.uint8)
-    rgb[..., 0] = red
-    rgb[..., 1] = water - red
+    rgb[..., 0] = opened
+    rgb[..., 1] = sea - opened
+    rgb[..., 2] = water - sea
     out = io.BytesIO()
     Image.fromarray(rgb, "RGB").save(out, format="PNG", compress_level=9)
     return out.getvalue()
 
 
 def decode(png):
-    """(mer ouverte, eau fermée) d'une tuile, en 255es."""
+    """(mer ouverte, eau fermée, eau intérieure) d'une tuile, en 255es."""
     rgb = np.asarray(Image.open(io.BytesIO(png)).convert("RGB"))
-    return rgb[..., 0], rgb[..., 1]
+    return rgb[..., 0], rgb[..., 1], rgb[..., 2]
 
 
 def write_tile(out, z, x, y, value, size):
@@ -648,7 +924,7 @@ class Tally:
             self.bytes += written
             self.biggest = max(self.biggest, written)
         else:
-            name = {LAND: "terre", OPEN: "mer ouverte", CLOSED: "eau fermée"}.get(value, "autre")
+            name = {LAND: "terre", OPEN: "mer ouverte", CLOSED: "eau fermée", INLAND: "eau intérieure"}.get(value, "autre")
             self.uniform[name] = self.uniform.get(name, 0) + 1
 
     def merge(self, other):
@@ -691,8 +967,8 @@ def finish_group(task):
 def finish_world(task):
     """Passe B d'une tuile du monde : écrite (si elle n'est pas uniforme et hors de la zone fine) ; rend ((x, y), valeur si elle est à
     reprendre avec la zone fine, comptes, morceau de la racine)."""
-    lvl, tile, kinds, near, folder, margin, radius, out, later, per = task
-    _, value = finish((lvl, tile, kinds, near, folder, margin, radius))
+    lvl, tile, kinds, near, folder, margin, radius, wet, out, later, per = task
+    _, value = finish((lvl, tile, kinds, near, folder, margin, radius, wet))
     tally = Tally()
     if later:
         return tile, value, tally, None
@@ -702,8 +978,9 @@ def finish_world(task):
 
 # --- la fabrication ------------------------------------------------------------------------------------------------------------------
 
-def run(function, tasks, processes, log=print, label="", every=500):
-    """Les résultats de [function] sur [tasks], dans l'ordre ; en parallèle sur [processes] processus (1 : dans ce processus)."""
+def run(function, tasks, processes, log=print, label="", every=500, chunk=2):
+    """Les résultats de [function] sur [tasks], dans l'ordre ; en parallèle sur [processes] processus (1 : dans ce processus), par paquets
+    de [chunk] tâches qui se suivent."""
     started = time.time()
     total = len(tasks)
     if processes <= 1:
@@ -711,7 +988,7 @@ def run(function, tasks, processes, log=print, label="", every=500):
         pool = None
     else:
         pool = concurrent.futures.ProcessPoolExecutor(max_workers=processes)
-        results = pool.map(function, tasks, chunksize=2)
+        results = pool.map(function, tasks, chunksize=chunk)
     try:
         for done, result in enumerate(results, start=1):
             if label and (done % every == 0 or done == total):
@@ -739,8 +1016,11 @@ def ring_of(tiles, n):
     return sorted(ring)
 
 
-def reach_level(lvl, tiles, ring, coast_path, seeds, work, processes, radius=None, log=print):
-    """Passes A et jointures d'un niveau sur [tiles] et [ring] : rend (résumés, morceaux reliés, dossier, marge, comptes)."""
+def reach_level(lvl, tiles, ring, coast_path, seeds, work, processes, radius=None, log=print, waters=None, chunk=2):
+    """Passes A et jointures d'un niveau sur [tiles] et [ring] : rend (résumés, morceaux reliés, dossier, marge, comptes). [waters] :
+    {tuile : fichier de ses eaux intérieures}, dessinées pour [tiles] seulement (l'anneau ne sert qu'aux liaisons et aux bandes de la
+    mer). [chunk] : tâches qui se suivent données ensemble à un processus (les filles d'une tuile de la zone partagent un paquet d'eaux,
+    lu alors une fois)."""
     started = time.time()
     folder = os.path.join(work, lvl["id"])
     os.makedirs(folder, exist_ok=True)
@@ -751,9 +1031,11 @@ def reach_level(lvl, tiles, ring, coast_path, seeds, work, processes, radius=Non
         margin = math.ceil(radius) + steps_for(radius) + 2
     if margin > lvl["size"]:  # les bandes ne lisent que les huit voisines
         raise ValueError(f"marge de {margin} pixels pour des tuiles de {lvl['size']} : le niveau {lvl['id']} va trop au nord")
-    tasks = [(lvl, tile, coast_path, seeds.get(tile), folder, margin, radius) for tile in list(tiles) + list(ring)]
+    waters = waters or {}
+    tasks = ([(lvl, tile, coast_path, seeds.get(tile), folder, margin, radius, waters.get(tile)) for tile in tiles]
+             + [(lvl, tile, coast_path, seeds.get(tile), folder, margin, radius, None) for tile in ring])
     surveys = {}
-    for info in run(survey, tasks, processes, log, f"passe A, {lvl['id']}"):
+    for info in run(survey, tasks, processes, log, f"passe A, {lvl['id']}", chunk=chunk):
         surveys[info["tile"]] = info
     survey_time = time.time() - started
     opens, counts = join(lvl, surveys)
@@ -780,7 +1062,7 @@ def zone_tiles(bounds, z=8, touching=False):
     return [(x, y) for x in range(x0, x1 + 1) for y in range(y0, y1 + 1)]
 
 
-def fine_level(zones, coast_path, lon, lat, work, out, processes, levels=LEVELS, radius=None, log=print):
+def fine_level(zones, coast_path, lon, lat, work, out, processes, levels=LEVELS, radius=None, log=print, waters=None):
     """Le niveau fin sur les tuiles [zones] du niveau "zone" (leurs filles), puis le niveau "zone" : rend ({tuile de la zone : sa
     valeur}, comptes). [out] None : rien n'est écrit (les valeurs seules)."""
     zone, fine = level("zone", levels), level("fin", levels)
@@ -788,7 +1070,16 @@ def fine_level(zones, coast_path, lon, lat, work, out, processes, levels=LEVELS,
     tiles = [(ratio * x + i, ratio * y + j) for x, y in zones for j in range(ratio) for i in range(ratio)]
     ring = ring_of(tiles, 2 ** fine["zoom"])
     seeds = seeds_by_tile(fine, lon, lat, set(tiles) | set(ring))
-    surveys, opens, folder, margin, counts = reach_level(fine, tiles, ring, coast_path, seeds, work, processes, radius, log)
+    by_tile = None
+    if waters:
+        south, north = fine["bounds"][1], fine["bounds"][3]
+        margin = (math.ceil(radius) + steps_for(radius) + 2 if radius is not None else
+                  margin_for(fine, min(relief.MAX_LAT, max(abs(south), abs(north)) + 1.0)))
+        buckets = bucket_waters(waters, zones, zone, fine, margin, os.path.join(work, "eaux"), log)
+        by_tile = {tile: buckets[(tile[0] // ratio, tile[1] // ratio)] for tile in tiles if (tile[0] // ratio, tile[1] // ratio) in buckets}
+    surveys, opens, folder, margin, counts = reach_level(fine, tiles, ring, coast_path, seeds, work, processes, radius, log, by_tile,
+                                                         chunk=ratio * ratio if by_tile else 2)
+    counts["tuiles_avec_eau_interieure"] = sum(1 for tile in tiles if surveys[tile].get("inland"))
     started = time.time()
     tasks = []
     for x, y in zones:
@@ -815,7 +1106,7 @@ def osm_date(folder):
     return None
 
 
-def manifest(tallies, built=None, osm=None, levels=LEVELS):
+def manifest(tallies, built=None, osm=None, levels=LEVELS, inland=None):
     """masque.json : ce que l'app lit pour trouver les tuiles et lire leurs pixels (couloirs/format-masque-mer.md)."""
     built = built or dt.datetime.now(dt.timezone.utc)
     return {
@@ -830,12 +1121,15 @@ def manifest(tallies, built=None, osm=None, levels=LEVELS):
         "far_m": FAR,
         "built": f"{built:%Y-%m-%dT%H:%MZ}",
         "osm": osm,
-        "source": SOURCE_TEXT,
+        "source": SOURCE_TEXT if inland is None else SOURCE_TEXT_INLAND,
+        **({"inland": inland} if inland is not None else {}),
     }
 
 
-def fabriquer(dirs, large_path, out, work, processes, log=print, levels=LEVELS, world_geoms=None, fine_geoms=None, seeds=None, built=None):
+def fabriquer(dirs, large_path, out, work, processes, log=print, levels=LEVELS, world_geoms=None, fine_geoms=None, seeds=None, built=None,
+              waters=None):
     """Le masque entier : le monde (polygones simplifiés), la zone fine (polygones complets), la zone, la racine, et masque.json.
+    [waters] : le fichier des eaux intérieures (masque.py eaux), dessinées dans la zone fine (bleu) ; sans lui, le bleu reste à 0.
     [world_geoms], [fine_geoms], [seeds] : pour les essais, à la place des fichiers. Rend les comptes."""
     started = time.time()
     os.makedirs(out, exist_ok=True)
@@ -889,7 +1183,7 @@ def fabriquer(dirs, large_path, out, work, processes, log=print, levels=LEVELS, 
     fine_path = os.path.join(work, "cote-fin.pkl")
     save_coast(fine_geoms, fine_path)
     del fine_geoms
-    values, fine_counts = fine_level(zones, fine_path, lon, lat, work, out, processes, levels, log=log)
+    values, fine_counts = fine_level(zones, fine_path, lon, lat, work, out, processes, levels, log=log, waters=waters)
     tallies["fin"], tallies["zone"] = fine_counts["fin"], fine_counts["zone"]
     shutil.rmtree(os.path.join(work, fine["id"]), ignore_errors=True)
 
@@ -910,7 +1204,8 @@ def fabriquer(dirs, large_path, out, work, processes, log=print, levels=LEVELS, 
 
     osm = osm_date(dirs["complets"]) if dirs.get("complets") else None
     with open(os.path.join(out, MANIFEST), "w", encoding="utf-8") as target:
-        json.dump(manifest(tallies, built, osm, levels), target, ensure_ascii=False, indent=1)
+        inland = inland_field(waters, zone["bounds"]) if waters else None
+        json.dump(manifest(tallies, built, osm, levels, inland), target, ensure_ascii=False, indent=1)
     summary = {"niveaux": {name: tally.as_dict() for name, tally in tallies.items()}, "departs": seed_counts, "monde": world_counts,
                "fin": fine_counts["calcul"], **timings, "duree_s": round(time.time() - started)}
     files = sum(t.files for t in tallies.values())
@@ -923,33 +1218,37 @@ def _part(value, i, j, piece):
     """Le morceau (i, j) de [piece] pixels d'une tuile."""
     if uniform(value):
         return value
-    red, water = value
-    return plate(red[j * piece:(j + 1) * piece, i * piece:(i + 1) * piece], water[j * piece:(j + 1) * piece, i * piece:(i + 1) * piece])
+    return plate(*(part[j * piece:(j + 1) * piece, i * piece:(i + 1) * piece] for part in value))
 
 
 # --- l'essai : la zone fine sur une petite région --------------------------------------------------------------------------------------
 
+COLOURS = {"terre": (226, 226, 218), "mer ouverte": (62, 122, 198), "eau fermée": (226, 128, 40), "eau intérieure": (40, 170, 160)}
+
+
+def colour(value, size):
+    """Les couleurs de contrôle d'une tuile (celles de la planche du 7 décembre 2026, et un vert d'eau pour l'eau intérieure), mêlées selon
+    les parts de chaque pixel."""
+    opened, sea, water = (part.astype(np.float32) / 255.0 for part in expand(value, size))
+    parts = {"mer ouverte": opened, "eau fermée": sea - opened, "eau intérieure": water - sea, "terre": 1.0 - water}
+    return sum(np.array(COLOURS[name], np.float32) * part[..., None] for name, part in parts.items())
+
+
 def control_image(values, zones, size, path):
-    """L'image de contrôle du niveau "zone" sur l'essai : terre gris clair, mer ouverte bleue, eau fermée orange (les couleurs de la planche
-    du 7 décembre 2026), mêlées selon les parts de chaque pixel."""
+    """L'image de contrôle du niveau "zone" sur l'essai : terre gris clair, mer ouverte bleue, eau fermée orange, eau intérieure vert d'eau."""
     xs = sorted({x for x, _ in zones})
     ys = sorted({y for _, y in zones})
     rgb = np.zeros((len(ys) * size, len(xs) * size, 3), dtype=np.float32)
     for (x, y), value in values.items():
-        red, water = expand(value, size)
-        opened = red.astype(np.float32) / 255.0
-        closed = (water.astype(np.float32) - red) / 255.0
-        landed = 1.0 - opened - closed
-        block = (np.array([226, 226, 218], np.float32) * landed[..., None] + np.array([62, 122, 198], np.float32) * opened[..., None]
-                 + np.array([226, 128, 40], np.float32) * closed[..., None])
         row, col = ys.index(y), xs.index(x)
-        rgb[row * size:(row + 1) * size, col * size:(col + 1) * size] = block
+        rgb[row * size:(row + 1) * size, col * size:(col + 1) * size] = colour(value, size)
     Image.fromarray(np.clip(np.rint(rgb), 0, 255).astype(np.uint8), "RGB").save(path, optimize=True)
 
 
-def essai(dirs, large_path, bounds, out, work, processes, log=print):
+def essai(dirs, large_path, bounds, out, work, processes, log=print, waters=None):
     """Le niveau fin et le niveau "zone" sur les tuiles du zoom 8 qui touchent [bounds], sans le monde : tuiles, image de contrôle
-    (controle.png), valeurs du niveau "zone" (zone.npz) et comptes (compte.json) dans [out]."""
+    (controle.png), parts du niveau "zone" (zone.npz : rouge, vert, bleu) et comptes (compte.json) dans [out]. [waters] : le fichier des
+    eaux intérieures (masque.py eaux), ou None."""
     started = time.time()
     zone, fine = level("zone"), level("fin")
     zones = zone_tiles(bounds, zone["zoom"], touching=True)
@@ -968,17 +1267,18 @@ def essai(dirs, large_path, bounds, out, work, processes, log=print):
     lon, lat, seed_counts = departs(large, water, relief.Coast(geoms), (area[0] - margin_deg, area[1] - margin_deg, area[2] + margin_deg,
                                                                       area[3] + margin_deg), log)
     del geoms
-    values, counts = fine_level(zones, coast_path, lon, lat, work, os.path.join(out, "tuiles"), processes, log=log)
+    values, counts = fine_level(zones, coast_path, lon, lat, work, os.path.join(out, "tuiles"), processes, log=log, waters=waters)
     control_image(values, zones, zone["size"], os.path.join(out, "controle.png"))
     xs, ys = sorted(set(xs)), sorted(set(ys))
-    red = np.zeros((len(ys) * zone["size"], len(xs) * zone["size"]), dtype=np.uint8)
-    wat = np.zeros_like(red)
+    size = zone["size"]
+    channels = [np.zeros((len(ys) * size, len(xs) * size), dtype=np.uint8) for _ in range(3)]
     for (x, y), value in values.items():
-        r, w = expand(value, zone["size"])
+        opened, sea, water = expand(value, size)
         row, col = ys.index(y), xs.index(x)
-        red[row * zone["size"]:(row + 1) * zone["size"], col * zone["size"]:(col + 1) * zone["size"]] = r
-        wat[row * zone["size"]:(row + 1) * zone["size"], col * zone["size"]:(col + 1) * zone["size"]] = w
-    np.savez_compressed(os.path.join(out, "zone.npz"), red=red, water=wat, tiles=np.array([min(xs), min(ys), max(xs), max(ys)]))
+        for channel, part in zip(channels, (opened, sea - opened, water - sea)):
+            channel[row * size:(row + 1) * size, col * size:(col + 1) * size] = part
+    np.savez_compressed(os.path.join(out, "zone.npz"), red=channels[0], green=channels[1], blue=channels[2],
+                        tiles=np.array([min(xs), min(ys), max(xs), max(ys)]))
     summary = {"bornes": list(bounds), "tuiles_zone": [min(xs), min(ys), max(xs), max(ys)], "departs": seed_counts,
                "fin": counts["fin"].as_dict(), "zone": counts["zone"].as_dict(), "calcul": counts["calcul"],
                "duree_s": round(time.time() - started)}
@@ -1011,6 +1311,13 @@ def main(argv=None):
     p = sub.add_parser("large")
     p.add_argument("--sortie", required=True)
 
+    p = sub.add_parser("eaux")
+    p.add_argument("--sortie", required=True, help="fichier des eaux intérieures (pickle ; son résumé à côté, .json)")
+    p.add_argument("--bornes", nargs=4, type=float, metavar=("OUEST", "SUD", "EST", "NORD"), default=None,
+                   help="par défaut : la zone fine et deux tuiles fines de marge")
+    p.add_argument("--version", default=None, help="une version d'Overture (par défaut : la dernière)")
+    p.add_argument("--cache", default=None, help="un dossier où garder chaque fichier lu (une lecture coupée reprend où elle en était)")
+
     for name in ("fabriquer", "essai"):
         p = sub.add_parser(name)
         p.add_argument("--complets", required=True)
@@ -1018,6 +1325,7 @@ def main(argv=None):
         p.add_argument("--sortie", required=True)
         p.add_argument("--travail", default=None, help="fichiers de calcul (par défaut : <sortie>-travail)")
         p.add_argument("--processus", type=int, default=os.cpu_count() or 1)
+        p.add_argument("--eaux", default=None, help="les eaux intérieures (python masque.py eaux) ; sans elles, le bleu reste à 0")
         if name == "fabriquer":
             p.add_argument("--simplifies", required=True)
         else:
@@ -1027,11 +1335,18 @@ def main(argv=None):
     if args.commande == "large":
         download_large(args.sortie)
         return 0
+    if args.commande == "eaux":
+        margin = 2 * 360.0 / 2 ** level("fin")["zoom"]
+        bounds = args.bornes or (ZONE[0] - margin, ZONE[1] - margin, ZONE[2] + margin, ZONE[3] + margin)
+        geoms, summary = fetch_waters(bounds, args.version, cache=args.cache)
+        save_waters(geoms, summary, args.sortie)
+        return 0
     work = args.travail or args.sortie.rstrip("/\\") + "-travail"
     if args.commande == "essai":
-        essai({"complets": args.complets}, args.large, args.bornes, args.sortie, work, args.processus)
+        essai({"complets": args.complets}, args.large, args.bornes, args.sortie, work, args.processus, waters=args.eaux)
         return 0
-    summary = fabriquer({"simplifies": args.simplifies, "complets": args.complets}, args.large, args.sortie, work, args.processus)
+    summary = fabriquer({"simplifies": args.simplifies, "complets": args.complets}, args.large, args.sortie, work, args.processus,
+                        waters=args.eaux)
     with open(os.path.join(work, "compte.json"), "w", encoding="utf-8") as target:
         json.dump(summary, target, ensure_ascii=False, indent=1)
     print(json.dumps(summary["niveaux"], ensure_ascii=False))

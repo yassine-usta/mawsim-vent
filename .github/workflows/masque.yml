@@ -1,13 +1,14 @@
-# Le masque exact de la mer : pour chaque pixel, sa part de mer ouverte et sa part d'eau fermée, à 30 m dans la zone fine (Méditerranée,
-# Maghreb, Proche-Orient) et à 490 m pour le monde, tiré des côtes d'OpenStreetMap, et publié sur Cloudflare (masque.py,
-# masque_publier.py ; README, "Le masque de la mer").
+# Le masque exact de la mer : pour chaque pixel, sa part de mer ouverte, sa part d'eau fermée et, dans la zone fine, sa part d'eau
+# intérieure (lacs, réservoirs, étangs), à 30 m dans la zone fine (Méditerranée, Maghreb, Proche-Orient) et à 490 m pour le monde, tiré
+# d'OpenStreetMap, et publié sur Cloudflare (masque.py, masque_publier.py ; README, "Le masque de la mer").
 #
 # Lancé à la main seulement (onglet Actions, "Masque de la mer", "Run workflow") : les côtes ne changent pas d'un calcul d'ICON à
 # l'autre, et un lancement refait tout. Pas de calendrier.
 #
 # Une seule tâche, sur tous les processeurs du runner : les polygones de terre (simplifiés pour le monde, complets pour la zone fine :
-# 950 Mo), une heure du modèle de température de l'eau (2 Mo, d'où partent les eaux reliées au large), la fabrication, puis l'envoi du
-# Worker mawsim-masque (3 761 fichiers le 7 décembre 2026, sous la garde de 15 000). Ensuite, la prochaine publication de l'index
+# 950 Mo), une heure du modèle de température de l'eau (2 Mo, d'où partent les eaux reliées au large), les eaux intérieures (Overture
+# Maps), la fabrication, puis l'envoi du
+# Worker mawsim-masque (12 212 fichiers le 7 décembre 2026, sous la garde de 15 000). Ensuite, la prochaine publication de l'index
 # (vent.yml, publier.py add_seamask) écrit l'entrée fixe `layers.seamask`.
 #
 # Rien de propre au compte dans ce dépôt : les secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID et CLOUDFLARE_SOUS_DOMAINE, comme
@@ -58,8 +59,14 @@ jobs:
       - name: Le large du modèle de la mer
         run: python masque.py large --sortie large.om
 
+      # Les eaux intérieures de la zone fine (lacs, lagunes cartographiées en lac, réservoirs, étangs d'OpenStreetMap ; ODbL), lues chez
+      # Overture Maps (fichiers publics du thème base, type water, la dernière version) : environ 4 Go lus par emprise, fichier par fichier
+      # avec reprises, sans rien écrire sur le disque que le résultat. Elles deviennent le bleu du masque.
+      - name: Les eaux intérieures
+        run: python masque.py eaux --sortie eaux.pkl
+
       - name: Fabriquer le masque
-        run: python masque.py fabriquer --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --large large.om --sortie tuiles --travail travail
+        run: python masque.py fabriquer --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --large large.om --eaux eaux.pkl --sortie tuiles --travail travail
 
       - uses: actions/upload-artifact@v7
         with:
@@ -67,6 +74,7 @@ jobs:
           path: |
             travail/compte.json
             tuiles/masque.json
+            eaux.pkl.json
           retention-days: 30
           if-no-files-found: error
 

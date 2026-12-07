@@ -517,9 +517,10 @@ Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évit�
 
 ## Le masque de la mer
 
-`masque.py` fabrique **une fois** le masque exact de la mer : pour chaque pixel, sa part en **mer ouverte** (reliée au large) et sa part en **eau fermée** (de la
-mer pour OpenStreetMap, mais que la règle ne relie pas au large : une lagune derrière un passage étroit, un port fermé, un chenal) ; la terre est le reste, lacs et
-sebkhas compris (pour OpenStreetMap, un lac est de la terre). L'application s'en sert pour séparer la terre de la mer là où la côte d'un modèle météo est fausse
+`masque.py` fabrique **une fois** le masque exact de la mer : pour chaque pixel, sa part en **mer ouverte** (reliée au large), sa part en **eau fermée** (de la
+mer pour OpenStreetMap, mais que la règle ne relie pas au large : une lagune derrière un passage étroit, un port fermé, un chenal) et, dans la zone fine, sa part en
+**eau intérieure** (un lac, une lagune cartographiée en lac, un réservoir, un étang : pour la côte d'OpenStreetMap, de la terre) ; la terre est le reste, sebkhas
+et salines comprises. L'application s'en sert pour séparer la terre de la mer là où la côte d'un modèle météo est fausse
 d'une maille. Comme le relief, ce n'est pas une famille du calcul d'ICON : workflow `masque.yml` (lancé à la main, sans calendrier), Worker `mawsim-masque`, entrée
 fixe `layers.seamask` de l'index (`publier.py`, `add_seamask`, écrite quand le manifeste répond, reprise de l'index en ligne sinon). Contrat pour l'app :
 `couloirs/format-masque-mer.md`.
@@ -538,7 +539,14 @@ racine est toujours publiée.
 La zone fine est celle du relief au zoom 10 (Méditerranée, Maghreb, Proche-Orient), calée sur les bords des tuiles du zoom 8 : les tuiles du niveau `fin` sont
 exactement les filles de celles du niveau `zone`. Une tuile est d'un niveau si son zoom est celui du niveau et son centre dans ses bornes (la règle du relief).
 
-**Le codage** : PNG RVB sans canal alpha ; rouge = part de mer ouverte, vert = part d'eau fermée, en 255es ; bleu à 0 (réservé) ; terre = 255 - rouge - vert.
+**Le codage** : PNG RVB sans canal alpha ; rouge = part de mer ouverte, vert = part d'eau fermée, bleu = part d'eau intérieure, en 255es ; terre = 255 - rouge -
+vert - bleu. Le manifeste a un champ `inland` quand le bleu est rempli (zone fine) ; un lecteur qui ignore le bleu y voit de la terre.
+
+**Les eaux intérieures** (le bleu) : les eaux dormantes et permanentes qu'OpenStreetMap dessine dans la terre (lacs, lagunes cartographiées en lac, réservoirs,
+étangs), lues chez **Overture Maps** (type `water` du thème `base`, tiré d'OpenStreetMap, ODbL ; fichiers GeoParquet publics lus par emprise avec DuckDB, fichier par
+fichier avec reprises : `python masque.py eaux`). Écartés : cours d'eau, canaux, bassins, eaux usées, piscines, eaux intermittentes, salines, zones humides, et les
+sebkhas et chotts par leur nom (OpenStreetMap ne les dit pas toujours intermittents). Elles sont dessinées comme la côte (dans la terre seulement) et ne passent
+pas par la règle de la mer ; au niveau fin, un pixel n'a qu'une eau (un pixel de jonction prend toute son eau dans la plus grande part).
 
 **La règle**, celle de la carte de la mer de l'app (`SeaReach`) faite une fois pour toute la zone :
 
@@ -560,16 +568,21 @@ exactement les filles de celles du niveau `zone`. Une tuile est d'un niveau si s
 Le niveau du monde est fait de même à sa propre finesse hors de la zone fine (le rayon y passe sous le pixel aux latitudes moyennes : un passage d'un pixel d'eau
 entière relie) ; dans la zone fine, le monde et la racine sont les moyennes du niveau fin. Le bord de 180° n'est pas raccordé.
 
-**Mesures** (7 décembre 2026, côtes du 6 décembre, ordinateur à 8 processus) : 3 758 tuiles (racine 1, monde 1 103, zone 412, fin 2 242) et le manifeste,
-41 Mio, un seul Worker (3 761 fichiers avec `_headers` et `empreinte.json`, loin de la garde de 15 000), en 249 s de calcul. Une tuile fine pèse 9,4 Ko en moyenne
-(54 Ko au plus). Le rayon et le nombre de pas des angles sont pris ligne par ligne : le masque fait en tuiles fines de 2 048 pixels au zoom 9 a exactement les
-mêmes pixels. Sur un runner de GitHub (4 processeurs), environ un quart d'heure de calcul est attendu, plus les téléchargements (non mesuré). Rien n'est refait
-par les passages d'ICON : relancer `masque.yml` refait tout avec les côtes du jour, et une tuile identique garde son empreinte (le Worker n'est pas renvoyé si rien
-ne change, la date de fabrication du manifeste mise à part).
+**Mesures** (7 décembre 2026, côtes du 6 décembre, eaux intérieures d'Overture du 18 novembre, planète d'OpenStreetMap du 1er novembre ; ordinateur à
+8 processus) : 12 209 tuiles (racine 1, monde 1 144, zone 1 129, fin 9 935) et le manifeste, 110 Mio, un seul Worker (12 212 fichiers avec `_headers` et
+`empreinte.json`, sous la garde de 15 000), en 787 s de calcul, mesurées avec l'ordinateur à la limite de sa mémoire (jusqu'à 11 Go pour la fabrication et ses
+processus, dont 4,8 Go pour ranger les eaux par tuile). Sans les eaux intérieures : 3 758 tuiles, 41 Mio, 249 s. Une tuile fine pèse 7,8 Ko en moyenne (99 Ko au
+plus). Les eaux de la zone : 1 015 311 gardées sur 1 224 163 lues chez Overture, en 38 min depuis l'ordinateur au débit de sa liaison (1,5 à 3,6 Mo/s) et
+3,2 Go de mémoire. Le rayon et le nombre de pas des angles sont pris ligne par ligne : le masque fait en tuiles fines de 2 048 pixels au zoom 9 a exactement
+les mêmes pixels. Sur un runner de GitHub (4 processeurs, 16 Go), durée et mémoire non mesurées. Rien n'est refait par les passages d'ICON : relancer
+`masque.yml` refait tout avec les côtes du jour et la dernière version d'Overture, et une tuile identique garde son empreinte (le Worker n'est pas renvoyé si
+rien ne change, la date de fabrication du manifeste mise à part).
 
 Un passage d'essai sur une petite zone, sans le monde et sans rien envoyer :
 `python masque.py essai --bornes OUEST SUD EST NORD --complets DOSSIER --large FICHIER.om --sortie S` (tuiles, image de contrôle `controle.png`, comptes). Une heure du
-modèle de la mer : `python masque.py large --sortie FICHIER.om`. Dépendances : `requirements-masque.txt` (scipy, shapely, pyshp, omfiles). Essais sans réseau :
+modèle de la mer : `python masque.py large --sortie FICHIER.om`. Les eaux intérieures d'une emprise (la zone fine par défaut) :
+`python masque.py eaux --sortie EAUX.pkl [--bornes OUEST SUD EST NORD] [--cache DOSSIER]`, à donner à `fabriquer` ou `essai` par `--eaux EAUX.pkl`. Dépendances :
+`requirements-masque.txt` (scipy, shapely, pyshp, omfiles, duckdb). Essais sans réseau :
 `python -m pytest test_masque.py` (le calcul par tuiles est comparé au même calcul sur un seul tableau, pixel à pixel).
 
 ## Le feu
@@ -1039,5 +1052,7 @@ Service information [Year]" ou une mention proche. Réutilisation sous licence C
 interpolées et prolongées vers la mer par l'atelier. Elles sont fournies à titre d'information : ce ne sont
 pas des alertes, que seuls les services nationaux peuvent émettre.
 
-Masque de la mer : côtes (c) contributeurs OpenStreetMap, polygones de terre d'osmdata.openstreetmap.de (ODbL) ; le large
-d'après le modèle océanique de Météo-France publié par Open-Meteo (CC BY 4.0). `masque.json` porte la mention dans `source`.
+Masque de la mer : côtes (c) contributeurs OpenStreetMap, polygones de terre d'osmdata.openstreetmap.de (ODbL) ; eaux intérieures
+(c) contributeurs OpenStreetMap, Overture Maps Foundation (thème `base` d'Overture, ODbL ; la mention que demande
+[Overture](https://docs.overturemaps.org/attribution)) ; le large d'après le modèle océanique de Météo-France publié par Open-Meteo
+(CC BY 4.0). `masque.json` porte la mention dans `source`.

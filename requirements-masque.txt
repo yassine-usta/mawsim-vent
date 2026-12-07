@@ -7,3 +7,5 @@ shapely>=2.0
 pyshp>=2.3
 # Le large : une heure du modèle de température de l'eau (mer.py).
 omfiles>=1.2.0
+# Les eaux intérieures : les fichiers publics d'Overture Maps lus par emprise (extension httpfs, chargée par DuckDB au premier usage).
+duckdb>=2.0
