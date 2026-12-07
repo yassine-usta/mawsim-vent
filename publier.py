@@ -404,6 +404,25 @@ def add_relief(index, live, suffix, read=read_json):
         index.setdefault("layers", {})["relief"] = entry
 
 
+MASQUE_WORKER = PREFIXE + "masque"  # le masque exact de la mer (masque.py) : un Worker à part, fait une fois, qui sert masque.json
+
+
+def add_seamask(index, live, suffix, read=read_json):
+    """L'entrée "seamask" de l'index : l'adresse du Worker du masque de la mer et de son manifeste (masque.py, masque.yml, fait une fois
+    et lancé à la main). Comme le relief : écrite quand le manifeste répond, reprise de l'index en ligne sinon ; tant qu'il n'existe pas,
+    pas d'entrée (l'app garde alors sa règle d'avant)."""
+    base = base_url(MASQUE_WORKER, suffix)
+    try:
+        manifest = read(base + "masque.json")
+        if manifest.get("kind") != "seamask" or not manifest.get("levels"):
+            raise ValueError("manifeste du masque illisible")
+        entry = {"kind": "seamask", "base": base, "latest": "masque.json", "source": manifest.get("source", ""), "kept": True}
+    except Exception:
+        entry = get_entry(live, "seamask")
+    if entry:
+        index.setdefault("layers", {})["seamask"] = entry
+
+
 SATELLITE_WORKER = PREFIXE + "satellite"  # satellite composé : Workers à part, publiés toutes les 20 minutes par satellite.py
 
 
@@ -626,6 +645,7 @@ def cloudflare(site, options=None, deploy=wrangler_deploy, live=None, read=read_
         add_stations(index, live, suffix, read)
         add_satellite(index, live, suffix, read)
         add_relief(index, live, suffix, read)
+        add_seamask(index, live, suffix, read)
     add_models(index, live, suffix, read, now, check=not options.sans_envoi)
     print_report(families, carried)
 

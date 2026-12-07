@@ -1,0 +1,9 @@
+numpy>=2.0
+pillow>=11.0
+# Eau profonde, morceaux et bord rendu (masque.py).
+scipy>=1.13
+# Trait de côte : lecture des polygones de terre d'OpenStreetMap et index spatial (relief.py, masque.py).
+shapely>=2.0
+pyshp>=2.3
+# Le large : une heure du modèle de température de l'eau (mer.py).
+omfiles>=1.2.0

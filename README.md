@@ -515,6 +515,62 @@ un avertissement dans le journal et `"ecart"` dans son `empreinte.json` : une tu
 qu'AWS n'a pas (404) n'est pas publiée et est comptée ; les polygones d'OpenStreetMap sont ceux du jour du lancement (la côte bouge peu, un nouveau lancement refait tout).
 Les segfaults de GEOS (prédicats préparés lus par plusieurs fils) sont évités par un verrou autour des opérations de géométrie.
 
+## Le masque de la mer
+
+`masque.py` fabrique **une fois** le masque exact de la mer : pour chaque pixel, sa part en **mer ouverte** (reliée au large) et sa part en **eau fermée** (de la
+mer pour OpenStreetMap, mais que la règle ne relie pas au large : une lagune derrière un passage étroit, un port fermé, un chenal) ; la terre est le reste, lacs et
+sebkhas compris (pour OpenStreetMap, un lac est de la terre). L'application s'en sert pour séparer la terre de la mer là où la côte d'un modèle météo est fausse
+d'une maille. Comme le relief, ce n'est pas une famille du calcul d'ICON : workflow `masque.yml` (lancé à la main, sans calendrier), Worker `mawsim-masque`, entrée
+fixe `layers.seamask` de l'index (`publier.py`, `add_seamask`, écrite quand le manifeste répond, reprise de l'index en ligne sinon). Contrat pour l'app :
+`couloirs/format-masque-mer.md`.
+
+**Les niveaux**, chacun sur la grille `z/x/y` de Web Mercator avec sa taille de tuile. Un pixel d'un niveau est la moyenne de 4 x 4 pixels du niveau plus fin
+(256 x 256 pour la racine), tous dans une même tuile : **une tuile uniforme n'est pas publiée**, le niveau plus large a exactement sa valeur au même endroit, et la
+racine est toujours publiée.
+
+| Niveau | Zoom | Taille | Pixel (équateur ; 37° N) | Zone |
+|---|---|---|---|---|
+| `racine` | 0 | 256 px | 156 km (une tuile du zoom 8) | le monde |
+| `monde` | 6 | 1 024 px | 611 m ; 488 m | le monde |
+| `zone` | 8 | 1 024 px | 153 m ; 122 m | de 18,28° O à 61,88° E, de 13,92 à 47,99° N |
+| `fin` | 9 | 2 048 px | 38 m ; 30,5 m | la même |
+
+La zone fine est celle du relief au zoom 10 (Méditerranée, Maghreb, Proche-Orient), calée sur les bords des tuiles du zoom 8 : les tuiles du niveau `fin` sont
+exactement les filles de celles du niveau `zone`. Une tuile est d'un niveau si son zoom est celui du niveau et son centre dans ses bornes (la règle du relief).
+
+**Le codage** : PNG RVB sans canal alpha ; rouge = part de mer ouverte, vert = part d'eau fermée, en 255es ; bleu à 0 (réservé) ; terre = 255 - rouge - vert.
+
+**La règle**, celle de la carte de la mer de l'app (`SeaReach`) faite une fois pour toute la zone :
+
+1. le dessin : chaque pixel a 4 x 4 sous-pixels, de la terre si leur centre est dans un polygone de terre d'OpenStreetMap (complets dans la zone fine, simplifiés
+   pour le monde ; nombre d'enroulement non nul, car les morceaux découpés se recouvrent de 50 m). Le remplissage est calculé sur les coordonnées de la grille
+   entière : deux fenêtres qui se recouvrent dessinent les mêmes sous-pixels. Le dessin de Pillow (celui du relief) compte les bords d'un polygone et arrondit
+   ses sommets dans la fenêtre ; il n'est pas employé ici ;
+2. l'eau profonde : l'eau entière à plus de 350 m au sol (`CLEARANCE`) de tout pixel qui n'est pas de l'eau entière (distance euclidienne exacte, rayon ligne par
+   ligne selon la latitude) : un passage de moins de 700 m ne relie rien ;
+3. le large : les points où les quatre mailles du modèle de température de l'eau sont en mer (`mer.open_sea`, les départs de la carte de la mer) et, là où ce modèle
+   n'a pas d'eau à moins d'une maille, les points d'eau à plus de 10 km de toute terre (`FAR` : la Caspienne, des eaux antarctiques) ;
+4. la connexité de toute la zone : passe A, chaque tuile avec une marge (le rayon, les pas des angles et deux pixels) : son eau profonde et ses morceaux numérotés ;
+   puis les morceaux de deux tuiles voisines qui se touchent par leur bord sont joints (union-find) ; un morceau est relié s'il est joint à un point du large par
+   n'importe quel chemin. Le niveau fin est calculé sur la zone et un anneau d'une tuile autour. Rien ne dépend d'une fenêtre : une lagune ou un estuaire est
+   ouvert ou fermé d'un seul tenant, sans couture aux bords des tuiles ;
+5. passe B, chaque tuile : l'eau reliée reprend son bord jusqu'à la côte (l'eau entière à moins de 350 m, quelques pas de plus dans les angles, les pixels de côte qui
+   la touchent), avec les bandes des huit tuiles voisines. Le reste de l'eau est fermé.
+
+Le niveau du monde est fait de même à sa propre finesse hors de la zone fine (le rayon y passe sous le pixel aux latitudes moyennes : un passage d'un pixel d'eau
+entière relie) ; dans la zone fine, le monde et la racine sont les moyennes du niveau fin. Le bord de 180° n'est pas raccordé.
+
+**Mesures** (7 décembre 2026, côtes du 6 décembre, ordinateur à 8 processus) : 2 482 tuiles (racine 1, monde 1 103, zone 412, fin 966) et le manifeste,
+46 Mio, un seul Worker (2 485 fichiers avec `_headers` et `empreinte.json`, loin de la garde de 15 000), en 341 s de calcul. Une tuile fine pèse 27 Ko en moyenne
+(110 Ko au plus). Sur un runner de GitHub (4 processeurs), environ un quart d'heure de calcul est attendu, plus les téléchargements (non mesuré). Rien n'est refait
+par les passages d'ICON : relancer `masque.yml` refait tout avec les côtes du jour, et une tuile identique garde son empreinte (le Worker n'est pas renvoyé si rien
+ne change, la date de fabrication du manifeste mise à part).
+
+Un passage d'essai sur une petite zone, sans le monde et sans rien envoyer :
+`python masque.py essai --bornes OUEST SUD EST NORD --complets DOSSIER --large FICHIER.om --sortie S` (tuiles, image de contrôle `controle.png`, comptes). Une heure du
+modèle de la mer : `python masque.py large --sortie FICHIER.om`. Dépendances : `requirements-masque.txt` (scipy, shapely, pyshp, omfiles). Essais sans réseau :
+`python -m pytest test_masque.py` (le calcul par tuiles est comparé au même calcul sur un seul tableau, pixel à pixel).
+
 ## Le feu
 
 `feu.py` ajoute la famille `f/` : le danger de feu, donné par l'indice forêt-météo (FWI, "Fire Weather
@@ -806,6 +862,7 @@ requêtes par jour de l'offre gratuite. Un Worker garde au plus 20 000 fichiers 
 | `mawsim-index` | `index.json` |
 | `mawsim-vent`, `mawsim-air`, `mawsim-ciel`, `mawsim-nuages`, `mawsim-precipitations`, `mawsim-soleil`, `mawsim-poussiere`, `mawsim-uv`, `mawsim-eau`, `mawsim-courants`, `mawsim-vagues`, `mawsim-feu` | les tuiles de la famille, sous le dossier de leur empreinte (`<empreinte>/t/...`, `<empreinte>/a/...`) |
 | `mawsim-relief`, `mawsim-relief-2` à `-6` | le relief de la terre seule (`relief.py`, `relief.yml`), fait une fois : tuiles `z/x/y.png` et manifeste `relief.json` |
+| `mawsim-masque` | le masque exact de la mer (`masque.py`, `masque.yml`), fait une fois : tuiles `z/x/y.png` de quatre niveaux et manifeste `masque.json` |
 | `mawsim-minuteur` | le minuteur (voir plus bas), sans adresse publique |
 
 Le nom d'un Worker est celui du module de la famille (table `WORKERS` de `publier.py`). Une famille nouvelle crée son
@@ -980,3 +1037,6 @@ Service information [Year]" ou une mention proche. Réutilisation sous licence C
 [conditions du CEMS](https://ewds.climate.copernicus.eu/licences/terms-of-use-cems)). Les valeurs sont
 interpolées et prolongées vers la mer par l'atelier. Elles sont fournies à titre d'information : ce ne sont
 pas des alertes, que seuls les services nationaux peuvent émettre.
+
+Masque de la mer : côtes (c) contributeurs OpenStreetMap, polygones de terre d'osmdata.openstreetmap.de (ODbL) ; le large
+d'après le modèle océanique de Météo-France publié par Open-Meteo (CC BY 4.0). `masque.json` porte la mention dans `source`.

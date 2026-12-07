@@ -1,0 +1,88 @@
+# Le masque exact de la mer : pour chaque pixel, sa part de mer ouverte et sa part d'eau fermée, à 30 m dans la zone fine (Méditerranée,
+# Maghreb, Proche-Orient) et à 490 m pour le monde, tiré des côtes d'OpenStreetMap, et publié sur Cloudflare (masque.py,
+# masque_publier.py ; README, "Le masque de la mer").
+#
+# Lancé à la main seulement (onglet Actions, "Masque de la mer", "Run workflow") : les côtes ne changent pas d'un calcul d'ICON à
+# l'autre, et un lancement refait tout. Pas de calendrier.
+#
+# Une seule tâche, sur tous les processeurs du runner : les polygones de terre (simplifiés pour le monde, complets pour la zone fine :
+# 950 Mo), une heure du modèle de température de l'eau (2 Mo, d'où partent les eaux reliées au large), la fabrication, puis l'envoi du
+# Worker mawsim-masque (2 485 fichiers le 7 décembre 2026, sous la garde de 15 000). Ensuite, la prochaine publication de l'index
+# (vent.yml, publier.py add_seamask) écrit l'entrée fixe `layers.seamask`.
+#
+# Rien de propre au compte dans ce dépôt : les secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID et CLOUDFLARE_SOUS_DOMAINE, comme
+# vent.yml. Avec "essai" coché, le masque est fait et rangé, rien n'est envoyé.
+name: Masque de la mer
+
+on:
+  workflow_dispatch:
+    inputs:
+      essai:
+        description: Fabriquer et ranger sans rien envoyer à Cloudflare
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: masque
+  cancel-in-progress: false
+
+env:
+  DONNEES: donnees-osm
+
+jobs:
+  masque:
+    runs-on: ubuntu-latest
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@v7
+        with:
+          python-version: "3.12"
+          cache: pip
+          cache-dependency-path: requirements-masque.txt
+
+      - run: pip install --quiet -r requirements-masque.txt
+
+      # Les polygones de terre d'OpenStreetMap (ODbL) : les simplifiés (24 Mo, le monde) et les complets (950 Mo, la zone fine).
+      - name: Télécharger les polygones de terre
+        run: python relief.py telecharger --dossier "$DONNEES" --complets
+
+      # Une heure du modèle de température de l'eau (Open-Meteo, CC BY 4.0) : seule sa grille de mer sert, le large d'où partent les eaux
+      # reliées.
+      - name: Le large du modèle de la mer
+        run: python masque.py large --sortie large.om
+
+      - name: Fabriquer le masque
+        run: python masque.py fabriquer --simplifies "$DONNEES/simplifies" --complets "$DONNEES/complets" --large large.om --sortie tuiles --travail travail
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: comptes
+          path: |
+            travail/compte.json
+            tuiles/masque.json
+          retention-days: 30
+          if-no-files-found: error
+
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "22"
+
+      - run: npm ci --prefix cloudflare --no-audit --no-fund
+
+      - name: Publier mawsim-masque
+        env:
+          CLOUDFLARE_API_TOKEN: ${{ secrets.CLOUDFLARE_API_TOKEN }}
+          CLOUDFLARE_ACCOUNT_ID: ${{ secrets.CLOUDFLARE_ACCOUNT_ID }}
+          CLOUDFLARE_SOUS_DOMAINE: ${{ secrets.CLOUDFLARE_SOUS_DOMAINE }}
+          ESSAI: ${{ inputs.essai }}
+        run: |
+          echo "::add-mask::${CLOUDFLARE_SOUS_DOMAINE%%.*}"
+          if [ "$ESSAI" = "true" ]; then SANS="--sans-envoi"; else SANS=""; fi
+          python masque_publier.py tuiles --dossier envoi $SANS
