@@ -20,7 +20,7 @@ Les niveaux (LEVELS), du plus large au plus fin, chacun sur la grille z/x/y de W
   racine  zoom 0, 256 px   (un pixel : une tuile du zoom 8)        le monde, toujours publiée ;
   monde   zoom 6, 1 024 px (le pixel du zoom 8 : 490 m à 37° N)     le monde ;
   zone    zoom 8, 1 024 px (le pixel du zoom 10 : 122 m)            la zone fine ;
-  fin     zoom 9, 2 048 px (le pixel du zoom 12 : 30,5 m)           la zone fine.
+  fin     zoom 10, 1 024 px (le pixel du zoom 12 : 30,5 m)          la zone fine.
 
 La zone fine est celle du relief au zoom 10 (relief.LAYERS : Méditerranée, Maghreb, Proche-Orient), calée sur les bords des tuiles
 du zoom 8. Un pixel d'un niveau est la moyenne de 4 x 4 pixels du niveau plus fin (256 x 256 pour la racine), tous dans une même
@@ -34,7 +34,8 @@ Comment, par blocs avec marges (une tuile et une bande autour), la connexité é
   2. les morceaux sont joints d'une tuile à l'autre par leurs bords (union-find) : un morceau est relié au large s'il est joint,
      par n'importe quel chemin de la zone, à un morceau qui contient un point du large. Rien ne dépend de la fenêtre d'une tuile ;
   3. passe B, chaque tuile : l'eau reliée reprend son bord jusqu'à la côte, comme dans SeaReach (l'eau entière à moins du rayon,
-     quelques pas de plus dans les angles, les pixels de côte qui la touchent), avec les bandes des tuiles voisines.
+     quelques pas de plus dans les angles, les pixels de côte qui la touchent), avec les bandes des tuiles voisines. Le rayon et le
+     nombre de pas sont pris ligne par ligne : le résultat ne dépend pas du découpage en tuiles.
 
 Le niveau fin est calculé sur la zone et un anneau d'une tuile autour (les bords de la zone ont leurs voisines). Le niveau du monde
 est calculé de même à sa propre finesse (polygones simplifiés) : le rayon y passe sous le pixel aux latitudes moyennes, un
@@ -113,7 +114,9 @@ LEVELS = (
     {"id": "racine", "zoom": 0, "size": 256, "bounds": relief.WORLD},
     {"id": "monde", "zoom": 6, "size": 1024, "bounds": relief.WORLD},
     {"id": "zone", "zoom": 8, "size": 1024, "bounds": ZONE},
-    {"id": "fin", "zoom": 9, "size": 2048, "bounds": ZONE},
+    # Tuiles de 1 024 pixels au zoom 10 (choix de l'utilisateur, 7 décembre 2026) : quatre fois moins de pixels à décoder par tuile sur le
+    # téléphone que celles de 2 048 au zoom 9 recommandées par l'étude, pour les mêmes pixels et un seul Worker.
+    {"id": "fin", "zoom": 10, "size": 1024, "bounds": ZONE},
 )
 
 
@@ -146,6 +149,12 @@ def radius_px(lvl, lat):
 def steps_for(radius):
     """Les pas de plus dans l'eau entière qui rattrapent le fond des angles rentrants (SeaReach)."""
     return max(2, int(0.45 * radius) + 1)
+
+
+def steps_rows(radius_rows):
+    """steps_for ligne par ligne, comme le rayon : le résultat ne dépend pas du découpage en tuiles (pris à la ligne du milieu de chaque
+    tuile, le nombre de pas changeait vers 34,6° N d'une rangée de tuiles de 1 024 pixels à sa mère de 2 048, le 7 décembre 2026)."""
+    return np.maximum(2, np.floor(0.45 * np.asarray(radius_rows, dtype=np.float64)).astype(np.int64) + 1)
 
 
 def margin_for(lvl, max_lat):
@@ -267,14 +276,20 @@ def deep_water(land, radius_rows):
 
 def restore(land, reached, radius_rows, steps):
     """Les pixels que garde l'eau reliée (SeaReach, point 4) : l'eau entière à moins du rayon d'un pixel relié (une boule autour d'un
-    pixel profond ne contient que de l'eau : rien n'est traversé), puis [steps] pas dans l'eau entière (le fond des angles), puis les
-    pixels de côte (ni eau ni terre entières) qui touchent le tout, même en diagonale."""
+    pixel profond ne contient que de l'eau : rien n'est traversé), puis des pas dans l'eau entière (le fond des angles : [steps], un
+    nombre ou un par ligne ; le pas k n'entre que dans les lignes qui en ont au moins k), puis les pixels de côte (ni eau ni terre
+    entières) qui touchent le tout, même en diagonale."""
     ndi = _ndi()
     if not reached.any():
         return reached.copy()
     full = land == 0
     grown = reached | (full & (ndi.distance_transform_edt(~reached) <= np.asarray(radius_rows)[:, None]))
-    grown = ndi.binary_dilation(grown, structure=four(), iterations=steps, mask=full) | grown
+    allowed = np.broadcast_to(np.asarray(steps), (land.shape[0],))[:, None]
+    for step in range(1, int(allowed.max()) + 1):
+        ring = ndi.binary_dilation(grown, structure=four()) & full & ~grown & (allowed >= step)
+        if not ring.any():
+            break
+        grown = grown | ring
     partial = (land > 0) & (land < FULL)
     return grown | (partial & ndi.binary_dilation(grown, structure=ndi.generate_binary_structure(2, 2)))
 
@@ -541,7 +556,7 @@ def finish(task):
     if kind == "mer" and not reached.any():
         return (x, y), CLOSED
     rows = np.full(span, radius) if radius is not None else radius_px(lvl, row_latitudes(lvl, y * size - margin, span))
-    kept = restore(land, reached, rows, steps_for(float(rows[span // 2])))
+    kept = restore(land, reached, rows, steps_rows(rows))
     core = (slice(margin, margin + size), slice(margin, margin + size))
     water = WATER[FULL - land[core]]
     red = np.where(kept[core], water, 0).astype(np.uint8)

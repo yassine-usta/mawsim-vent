@@ -7,7 +7,7 @@
 #
 # Une seule tâche, sur tous les processeurs du runner : les polygones de terre (simplifiés pour le monde, complets pour la zone fine :
 # 950 Mo), une heure du modèle de température de l'eau (2 Mo, d'où partent les eaux reliées au large), la fabrication, puis l'envoi du
-# Worker mawsim-masque (2 485 fichiers le 7 décembre 2026, sous la garde de 15 000). Ensuite, la prochaine publication de l'index
+# Worker mawsim-masque (3 761 fichiers le 7 décembre 2026, sous la garde de 15 000). Ensuite, la prochaine publication de l'index
 # (vent.yml, publier.py add_seamask) écrit l'entrée fixe `layers.seamask`.
 #
 # Rien de propre au compte dans ce dépôt : les secrets CLOUDFLARE_API_TOKEN, CLOUDFLARE_ACCOUNT_ID et CLOUDFLARE_SOUS_DOMAINE, comme

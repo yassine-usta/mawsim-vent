@@ -64,14 +64,16 @@ class TestGrid:
         zones = masque.zone_tiles(masque.ZONE, 8)
         assert len(zones) == 57 * 29 == len(masque.zone_tiles(masque.RELIEF_ZONE, 8))
         # Les tuiles du zoom 9 de centre dans la zone sont exactement les filles de celles du zoom 8.
-        fine = {(x, y) for x in masque.tile_columns(9, masque.ZONE) for y in masque.tile_rows(9, masque.ZONE)}
-        assert fine == {(2 * x + i, 2 * y + j) for x, y in zones for i in (0, 1) for j in (0, 1)}
+        fine = {(x, y) for x in masque.tile_columns(10, masque.ZONE) for y in masque.tile_rows(10, masque.ZONE)}
+        assert fine == {(4 * x + i, 4 * y + j) for x, y in zones for i in range(4) for j in range(4)}
+        assert masque.level("fin")["zoom"] == 10 and masque.level("fin")["size"] == 1024
 
     def test_the_radius_is_350_m_on_the_ground(self):
         fine = masque.level("fin")
         assert float(masque.radius_px(fine, 0.0)) == pytest.approx(350 / 38.2185, rel=1e-4)
         assert float(masque.radius_px(fine, 37.0)) == pytest.approx(11.468, abs=0.01)
         assert masque.steps_for(11.47) == 6 and masque.steps_for(1.0) == 2
+        assert masque.steps_rows([1.0, 11.47, 13.4]).tolist() == [2, 6, 7]  # ligne par ligne, comme le rayon
         # La marge couvre le rayon, les pas des angles et la côte au plus grand rayon du niveau.
         assert masque.margin_for(fine, 49.0) == 14 + 7 + 2
 
@@ -154,15 +156,23 @@ class TestRule:
 
 # --- le calcul par tuiles est celui d'un seul tenant ------------------------------------------------------------------------------------
 
-FINE = {"id": "fin", "zoom": 13, "size": 128, "bounds": (19.0, 36.0, 21.0, 38.0)}  # le pixel du zoom 12, comme le vrai niveau fin, en petites tuiles
-ZONE = {"id": "zone", "zoom": 12, "size": 64, "bounds": (19.0, 36.0, 21.0, 38.0)}
-X0, Y0 = 4550, 3188  # la tuile du zoom 13 en haut à gauche du domaine (37° N, 20° E, en pleine mer) : 2 x 2 tuiles de la zone, 4 x 4 fines
+AREA = 512  # le domaine de la scène, en pixels du zoom 12 sur un côté
+BOUNDS = (19.0, 36.0, 21.0, 38.0)
+X0, Y0 = 4550 * 128, 3188 * 128  # son coin en haut à gauche, en pixels du zoom 12 (37° N, 20° E, en pleine mer)
+
+
+def fine_of(size):
+    """Le niveau fin de la scène : le pixel du zoom 12, comme le vrai, en tuiles de [size] pixels (128 : zoom 13 ; 256 : zoom 12)."""
+    return {"id": "fin", "zoom": 12 + int(round(math.log2(256 / size))), "size": size, "bounds": BOUNDS}
+
+
+FINE = fine_of(128)
 
 
 def coast_scene():
     """Une côte nord-sud au pixel 380 du domaine (près d'un bord de tuile, 384), une lagune fermée par un chenal de 18 pixels (550 m),
     une lagune ouverte par une passe de 30 pixels (915 m), une baie en biais, une île en losange dans la mer."""
-    ox, oy = X0 * FINE["size"], Y0 * FINE["size"]
+    ox, oy = X0, Y0
 
     def b(left, top, right, bottom):
         return box_px(FINE, ox + left, oy + top, ox + right, oy + bottom)
@@ -177,61 +187,62 @@ def coast_scene():
     return [land, island], (ox, oy)
 
 
-def tiled(tmp_path, geoms, seeds_lonlat):
-    zones = [(X0 // 2 + i, Y0 // 2 + j) for i in range(2) for j in range(2)]
-    tiles = [(2 * x + i, 2 * y + j) for x, y in zones for i in range(2) for j in range(2)]
-    ring = masque.ring_of(tiles, 2 ** FINE["zoom"])
+def tiled(tmp_path, geoms, seeds_lonlat, size=128):
+    """Les passes A et B sur le domaine découpé en tuiles de [size] pixels, et un anneau d'une tuile : (rouge, eau) du domaine."""
+    fine = fine_of(size)
+    count = AREA // size
+    tiles = [(X0 // size + i, Y0 // size + j) for i in range(count) for j in range(count)]
+    ring = masque.ring_of(tiles, 2 ** fine["zoom"])
     lon, lat = seeds_lonlat
-    seeds = masque.seeds_by_tile(FINE, np.array(lon), np.array(lat), set(tiles) | set(ring))
-    surveys, opens, folder, margin, counts = masque.reach_level(FINE, tiles, ring, coast_file(tmp_path, geoms), seeds, str(tmp_path / "w"), 1,
-                                                                log=lambda *a: None)
+    seeds = masque.seeds_by_tile(fine, np.array(lon), np.array(lat), set(tiles) | set(ring))
+    surveys, opens, folder, margin, counts = masque.reach_level(fine, tiles, ring, coast_file(tmp_path, geoms, f"cote-{size}.pkl"), seeds,
+                                                                str(tmp_path / f"w{size}"), 1, log=lambda *a: None)
     values = {}
     for tile in tiles:
-        _, value = masque.finish(masque.finish_task(FINE, tile, surveys, opens, folder, margin, None))
+        _, value = masque.finish(masque.finish_task(fine, tile, surveys, opens, folder, margin, None))
         values[tile] = value
-    size = FINE["size"]
-    red = np.zeros((4 * size, 4 * size), np.uint8)
+    red = np.zeros((AREA, AREA), np.uint8)
     water = np.zeros_like(red)
     for (x, y), value in values.items():
         r, w = masque.expand(value, size)
-        red[(y - Y0) * size:(y - Y0 + 1) * size, (x - X0) * size:(x - X0 + 1) * size] = r
-        water[(y - Y0) * size:(y - Y0 + 1) * size, (x - X0) * size:(x - X0 + 1) * size] = w
+        top, left = y * size - Y0, x * size - X0
+        red[top:top + size, left:left + size] = r
+        water[top:top + size, left:left + size] = w
     return red, water, values, margin, counts
 
 
-def single(geoms, seeds_px, margin):
-    """La même règle sur un seul tableau : le domaine, l'anneau d'une tuile, et la marge."""
-    size = FINE["size"]
-    span = 6 * size + 2 * margin
-    col0, row0 = (X0 - 1) * size - margin, (Y0 - 1) * size - margin
-    land = masque.land_array(masque.draw_land(relief.Coast(geoms), FINE, col0, row0, span, span), span, span)
-    radius = masque.radius_px(FINE, masque.row_latitudes(FINE, row0, span))
-    steps = {masque.steps_for(float(r)) for r in radius}
-    assert len(steps) == 1  # le même nombre de pas dans toutes les tuiles de la scène
+def single(geoms, seeds_px, margin, size=128):
+    """La même règle sur un seul tableau : le domaine, l'anneau d'une tuile de [size] pixels, et la marge."""
+    fine = fine_of(size)
+    span = AREA + 2 * size + 2 * margin
+    col0, row0 = X0 - size - margin, Y0 - size - margin
+    land = masque.land_array(masque.draw_land(relief.Coast(geoms), fine, col0, row0, span, span), span, span)
+    radius = masque.radius_px(fine, masque.row_latitudes(fine, row0, span))
     deep = masque.deep_water(land, radius)
     inside = np.zeros_like(deep)
-    inside[margin:margin + 6 * size, margin:margin + 6 * size] = True  # le calcul par tuiles ne relie qu'à travers le domaine et l'anneau
+    inside[margin:span - margin, margin:span - margin] = True  # le calcul par tuiles ne relie qu'à travers le domaine et l'anneau
     seeds = np.zeros_like(deep)
     for col, row in seeds_px:
         seeds[row - row0, col - col0] = True
     ndi = masque._ndi()
     labels, _ = ndi.label(deep & inside, structure=masque.four())
     found = np.unique(labels[seeds])
-    kept = masque.restore(land, np.isin(labels, found[found > 0]), radius, steps.pop())
-    core = (slice(margin + size, margin + 5 * size), slice(margin + size, margin + 5 * size))
+    kept = masque.restore(land, np.isin(labels, found[found > 0]), radius, masque.steps_rows(radius))
+    core = (slice(margin + size, margin + size + AREA), slice(margin + size, margin + size + AREA))
     water = masque.WATER[masque.FULL - land[core]]
     return np.where(kept[core], water, 0).astype(np.uint8), water
 
 
 class TestTiles:
-    def test_the_tiles_give_exactly_the_single_array(self, tmp_path):
+    @pytest.mark.parametrize("size", [128, 256])
+    def test_the_tiles_give_exactly_the_single_array(self, tmp_path, size):
         geoms, (ox, oy) = coast_scene()
         seed_px = [(ox + 600, oy + 300)]  # dans l'anneau, à l'est : le départ passe d'une tuile à l'autre
-        red, water, values, margin, counts = tiled(tmp_path, geoms, tuple(zip(*[lonlat_px(FINE, c, r) for c, r in seed_px])))
-        ref_red, ref_water = single(geoms, seed_px, margin)
+        red, water, values, margin, counts = tiled(tmp_path, geoms, tuple(zip(*[lonlat_px(FINE, c, r) for c, r in seed_px])), size)
+        ref_red, ref_water = single(geoms, seed_px, margin, size)
         assert (water == ref_water).all()
         assert (red == ref_red).all(), int((red != ref_red).sum())
-        assert counts["genres"]["cote"] >= 6 and counts["jointures"] > 0
+        assert counts["genres"]["cote"] >= 2 and counts["jointures"] > 0
         # Ce que la scène doit dire.
         assert red[130, 180] == 0 and water[130, 180] == 255  # la lagune derrière le chenal de 550 m : fermée
         assert red[360, 180] == 255  # la lagune derrière la passe de 915 m : ouverte
@@ -243,6 +254,14 @@ class TestTiles:
         island = (water[80:142, 440:502] < 255) & (water[80:142, 440:502] > 0)
         assert island.any() and (red[80:142, 440:502][island] == water[80:142, 440:502][island]).all()  # la côte de l'île suit la mer
 
+    def test_two_tilings_give_the_same_pixels(self, tmp_path):
+        """Le niveau fin passé de 2 048 à 1 024 pixels : les mêmes pixels, quel que soit le découpage (le rayon et les pas pris ligne par ligne)."""
+        geoms, (ox, oy) = coast_scene()
+        seeds = tuple(zip(*[lonlat_px(FINE, ox + 600, oy + 300)]))
+        small = tiled(tmp_path, geoms, seeds, 128)
+        large = tiled(tmp_path, geoms, seeds, 256)
+        assert (small[0] == large[0]).all() and (small[1] == large[1]).all()
+
     def test_without_a_seed_in_reach_everything_is_closed(self, tmp_path):
         geoms, _ = coast_scene()
         red, water, _, _, counts = tiled(tmp_path, geoms, ([], []))
@@ -250,9 +269,8 @@ class TestTiles:
 
     def test_a_tile_of_closed_water_gets_its_edge_back_from_an_open_neighbour(self, tmp_path):
         """Une tuile toute d'eau non reliée par elle-même (sa voisine porte le départ) : elle est jointe par son bord, donc ouverte."""
-        ox, oy = X0 * FINE["size"], Y0 * FINE["size"]
-        far_land = box_px(FINE, ox - 2000, oy - 2000, ox - 1000, oy - 1000)
-        seed_px = [(ox + 10, oy + 10)]
+        far_land = box_px(FINE, X0 - 2000, Y0 - 2000, X0 - 1000, Y0 - 1000)
+        seed_px = [(X0 + 10, Y0 + 10)]
         red, water, values, _, counts = tiled(tmp_path, [far_land], tuple(zip(*[lonlat_px(FINE, c, r) for c, r in seed_px])))
         assert all(value == masque.OPEN for value in values.values()) and counts["genres"] == {"mer": 36}
 
@@ -314,9 +332,10 @@ class TestSeeds:
 
     def test_seeds_are_sorted_by_tile_in_tile_pixels(self):
         fine = masque.level("fin")
-        lon, lat = lonlat_px(fine, 2048 * 270 + 5, 2048 * 199 + 7)
+        size = fine["size"]
+        lon, lat = lonlat_px(fine, size * 813 + 5, size * 597 + 7)
         found = masque.seeds_by_tile(fine, np.array([lon]), np.array([lat]))
-        assert list(found) == [(270, 199)] and found[(270, 199)][0][0] == 5 and found[(270, 199)][1][0] == 7
+        assert list(found) == [(813, 597)] and found[(813, 597)][0][0] == 5 and found[(813, 597)][1][0] == 7
         assert masque.seeds_by_tile(fine, np.array([lon]), np.array([lat]), {(0, 0)}) == {}
 
 
@@ -438,7 +457,7 @@ class TestBuild:
     def test_the_real_manifest_levels(self):
         tallies = {name: masque.Tally() for name in ("racine", "monde", "zone", "fin")}
         data = masque.manifest(tallies, osm="2026-12-06")
-        assert [(lvl["zoom"], lvl["tile_size"], lvl["pixel_zoom"]) for lvl in data["levels"]] == [(0, 256, 0), (6, 1024, 8), (8, 1024, 10), (9, 2048, 12)]
+        assert [(lvl["zoom"], lvl["tile_size"], lvl["pixel_zoom"]) for lvl in data["levels"]] == [(0, 256, 0), (6, 1024, 8), (8, 1024, 10), (10, 1024, 12)]
         assert data["levels"][3]["bounds"] == [-18.28125, round(masque.ZONE[1], 6), 61.875, round(masque.ZONE[3], 6)]
         assert data["osm"] == "2026-12-06"
 

@@ -533,7 +533,7 @@ racine est toujours publiée.
 | `racine` | 0 | 256 px | 156 km (une tuile du zoom 8) | le monde |
 | `monde` | 6 | 1 024 px | 611 m ; 488 m | le monde |
 | `zone` | 8 | 1 024 px | 153 m ; 122 m | de 18,28° O à 61,88° E, de 13,92 à 47,99° N |
-| `fin` | 9 | 2 048 px | 38 m ; 30,5 m | la même |
+| `fin` | 10 | 1 024 px | 38 m ; 30,5 m | la même |
 
 La zone fine est celle du relief au zoom 10 (Méditerranée, Maghreb, Proche-Orient), calée sur les bords des tuiles du zoom 8 : les tuiles du niveau `fin` sont
 exactement les filles de celles du niveau `zone`. Une tuile est d'un niveau si son zoom est celui du niveau et son centre dans ses bornes (la règle du relief).
@@ -560,9 +560,10 @@ exactement les filles de celles du niveau `zone`. Une tuile est d'un niveau si s
 Le niveau du monde est fait de même à sa propre finesse hors de la zone fine (le rayon y passe sous le pixel aux latitudes moyennes : un passage d'un pixel d'eau
 entière relie) ; dans la zone fine, le monde et la racine sont les moyennes du niveau fin. Le bord de 180° n'est pas raccordé.
 
-**Mesures** (7 décembre 2026, côtes du 6 décembre, ordinateur à 8 processus) : 2 482 tuiles (racine 1, monde 1 103, zone 412, fin 966) et le manifeste,
-46 Mio, un seul Worker (2 485 fichiers avec `_headers` et `empreinte.json`, loin de la garde de 15 000), en 341 s de calcul. Une tuile fine pèse 27 Ko en moyenne
-(110 Ko au plus). Sur un runner de GitHub (4 processeurs), environ un quart d'heure de calcul est attendu, plus les téléchargements (non mesuré). Rien n'est refait
+**Mesures** (7 décembre 2026, côtes du 6 décembre, ordinateur à 8 processus) : 3 758 tuiles (racine 1, monde 1 103, zone 412, fin 2 242) et le manifeste,
+41 Mio, un seul Worker (3 761 fichiers avec `_headers` et `empreinte.json`, loin de la garde de 15 000), en 249 s de calcul. Une tuile fine pèse 9,4 Ko en moyenne
+(54 Ko au plus). Le rayon et le nombre de pas des angles sont pris ligne par ligne : le masque fait en tuiles fines de 2 048 pixels au zoom 9 a exactement les
+mêmes pixels. Sur un runner de GitHub (4 processeurs), environ un quart d'heure de calcul est attendu, plus les téléchargements (non mesuré). Rien n'est refait
 par les passages d'ICON : relancer `masque.yml` refait tout avec les côtes du jour, et une tuile identique garde son empreinte (le Worker n'est pas renvoyé si rien
 ne change, la date de fabrication du manifeste mise à part).
 
