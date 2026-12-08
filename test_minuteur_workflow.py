@@ -1,8 +1,10 @@
 """Essais sans réseau de .github/workflows/minuteur.yml : l'envoi du minuteur depuis GitHub Actions.
 
 Les scripts des étapes sont lancés par bash, avec un faux wrangler qui note ses arguments et ce qu'il reçoit sur
-l'entrée standard : aucun appel à Cloudflare."""
+l'entrée standard : aucun appel à Cloudflare. Vérifie aussi que les durées où le minuteur attend un passage suivent les timeout-minutes
+des workflows qu'il lance."""
 import os
+import re
 import subprocess
 
 import pytest
@@ -143,3 +145,40 @@ def test_the_timer_needs_the_index_worker():
     assert "::add-mask::" in run and "mawsim-index." in run and "exit 1" in run
     with open(os.path.join(ROOT, "cloudflare", "minuteur", "wrangler.toml"), encoding="utf-8") as source:
         assert 'service = "mawsim-index"' in source.read()
+
+
+def longest_run_minutes(path):
+    """La durée la plus longue d'un passage du workflow [path] : les timeout-minutes de ses travaux, bout à bout selon needs."""
+    with open(path, encoding="utf-8") as source:
+        jobs = yaml.safe_load(source)["jobs"]
+    ends = {}
+
+    def end(name):
+        if name not in ends:
+            needs = jobs[name].get("needs", [])
+            needs = [needs] if isinstance(needs, str) else needs
+            ends[name] = jobs[name]["timeout-minutes"] + max((end(need) for need in needs), default=0)
+        return ends[name]
+
+    return max(end(name) for name in jobs)
+
+
+def test_the_timer_waits_for_a_started_run_no_longer_than_github_lets_it_run():
+    """DUREE_MAX_MINUTES (minuteur.js) : les timeout-minutes de chaque workflow lancé, bout à bout, et la marge. Au-delà, le
+    minuteur tient le passage pour perdu (passages fantômes du 7 décembre 2026) : plus court, il doublerait un vrai passage."""
+    root = os.path.join(ROOT, "cloudflare", "minuteur")
+    with open(os.path.join(root, "src", "minuteur.js"), encoding="utf-8") as source:
+        code = source.read()
+    block = code[code.index("export const DUREE_MAX_MINUTES = {"):]
+    block = block[:block.index("};")]
+    found = {key: sum(int(term) for term in terms.split("+"))
+             for key, terms in re.findall(r"(\w+): ([\d +]+?) \+ MARGE_DUREE_MINUTES,", block)}
+    with open(os.path.join(root, "wrangler.toml"), encoding="utf-8") as source:
+        config = source.read()
+    variables = {"vent": "WORKFLOW", "stations": "WORKFLOW_STATIONS", "satellite": "WORKFLOW_SATELLITE", "modeles": "WORKFLOW_MODELES"}
+    expected = {}
+    for key, variable in variables.items():
+        workflow = re.search(rf'^{variable} = "([^"]+)"$', config, re.M).group(1)
+        expected[key] = longest_run_minutes(os.path.join(ROOT, ".github", "workflows", workflow))
+    assert found == expected
+    assert int(re.search(r"export const MARGE_DUREE_MINUTES = (\d+);", code).group(1)) >= 10

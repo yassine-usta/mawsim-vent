@@ -6,7 +6,8 @@
 // workflow_dispatch quand un calcul complet n'est pas encore en ligne.
 //
 // Garde-fous :
-//   - il ne lance rien si un passage de vent.yml est en attente ou en cours ;
+//   - il ne lance rien si un passage de vent.yml est en attente ou en cours, le temps qu'un vrai passage peut l'être (au-delà,
+//     c'est un fantôme de GitHub : voir PERDU_EN_FILE_MINUTES ; règle commune aux quatre workflows) ;
 //   - il ne lance pas plus de MAX_ESSAIS passages pour un même calcul (sur les dernières FENETRE_HEURES), succès
 //     compris : un passage qui ne met pas le calcul en ligne n'est pas relancé en boucle ;
 //   - il attend ATTENTE_MINUTES après un essai avant le suivant.
@@ -58,6 +59,41 @@ export const ATTENTE_SAUTE_MINUTES = 60;
 // à 40 minutes après H ; le cron de cinq minutes tombe sur :20, :25, :30 et :50, :55, :00).
 export const FENETRES_STATIONS = [[20, 34], [50, 4]];
 const EN_COURS = new Set(["queued", "in_progress", "waiting", "requested", "pending"]);
+// Un passage que GitHub montre en attente ou en cours peut n'être qu'un fantôme : le 7 décembre 2026 à 19 h 20 UTC, un passage du
+// satellite et un des stations, lancés à la même seconde, sont restés "queued" sans aucun travail, et GitHub refusait de les
+// annuler (409 : terminés pour lui). Le minuteur les attendait sans fin : ni images du satellite ni relevés pendant 19 heures.
+// Un passage ne retient donc les lancements que le temps qu'un vrai passage peut attendre ou tourner :
+//   - pas encore commencé (queued, waiting, requested, pending) : PERDU_EN_FILE_MINUTES après son départ (la file de GitHub prend
+//     d'ordinaire moins d'une minute) ;
+//   - commencé (in_progress) : DUREE_MAX_MINUTES de son workflow, au-delà de laquelle GitHub l'a arrêté.
+// Passé ce temps, il est tenu pour perdu. Si c'était un vrai passage, le groupe de concurrence de son workflow fait attendre celui
+// que le minuteur lance : jamais deux passages ensemble.
+export const PERDU_EN_FILE_MINUTES = 30;
+// La durée la plus longue d'un passage commencé, par workflow : les timeout-minutes de ses travaux bout à bout (vent.yml : preparer,
+// puis publier-cloudflare) et une marge pour la mise en route des machines (test_minuteur_workflow.py vérifie qu'elle les suit).
+export const MARGE_DUREE_MINUTES = 15;
+export const DUREE_MAX_MINUTES = {
+  vent: 90 + 60 + MARGE_DUREE_MINUTES,
+  stations: 45 + MARGE_DUREE_MINUTES,
+  satellite: 25 + MARGE_DUREE_MINUTES,
+  modeles: 90 + MARGE_DUREE_MINUTES,
+};
+
+/**
+ * Le premier des [passages] qui retient les lancements : en attente ou en cours, et pas tenu pour perdu (voir
+ * PERDU_EN_FILE_MINUTES) ; undefined sinon. [dureeMax] : la DUREE_MAX_MINUTES de son workflow. Le départ est run_started_at (le
+ * dernier essai d'un passage relancé), sinon created_at ; un départ illisible retient : on ne lance pas un passage dont on ne sait
+ * pas s'il doublerait un autre.
+ */
+export function passageEnCours(passages, maintenant, dureeMax) {
+  return passages.find((p) => {
+    if (!EN_COURS.has(p.status)) return false;
+    const depart = Date.parse(p.run_started_at || p.created_at);
+    if (Number.isNaN(depart)) return true;
+    const limite = p.status === "in_progress" ? dureeMax : PERDU_EN_FILE_MINUTES;
+    return maintenant.getTime() - depart < limite * 60e3;
+  });
+}
 
 /** "2026-11-22T06:00:00Z" ou "2026-11-22T06:00Z" -> "2026-11-22T06:00Z" (la forme de l'index). */
 export function heure(texte) {
@@ -75,11 +111,11 @@ function plusRecent(a, b) {
  *
  * icon, cams : les latest.json d'Open-Meteo (ou null s'ils sont illisibles).
  * index : l'index publié (ou null : premier passage, ou index injoignable).
- * passages : les derniers passages de vent.yml (API de GitHub : status, conclusion, display_title, created_at).
+ * passages : les derniers passages de vent.yml (API de GitHub : status, conclusion, display_title, created_at, run_started_at).
  * maintenant : une Date.
  */
 export function decider({ icon, cams, index, passages, maintenant }) {
-  const enCours = passages.find((p) => EN_COURS.has(p.status));
+  const enCours = passageEnCours(passages, maintenant, DUREE_MAX_MINUTES.vent);
   if (enCours) return { action: "attendre", raison: `passage en cours (${enCours.display_title})` };
 
   let cible = null;
@@ -128,7 +164,7 @@ export function dansFenetreStations(maintenant) {
 export function deciderStations({ passages, maintenant }) {
   if (!dansFenetreStations(maintenant)) return { action: "rien", raison: "hors fenêtre (:20 à :34, :50 à :04)" };
   if (!Array.isArray(passages)) return { action: "rien", raison: "passages illisibles : pas de lancement" };
-  const enCours = passages.find((p) => EN_COURS.has(p.status));
+  const enCours = passageEnCours(passages, maintenant, DUREE_MAX_MINUTES.stations);
   if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };
   const limite = maintenant.getTime() - ECART_STATIONS_MINUTES * 60e3;
   const recent = passages.find((p) => Date.parse(p.created_at) > limite);
@@ -154,7 +190,7 @@ export function deciderSatellite({ passages, maintenant }) {
   if (apres < FENETRE_SATELLITE[0] || apres > FENETRE_SATELLITE[1]) {
     return { action: "rien", raison: `hors de la fenêtre de parution (H + ${FENETRE_SATELLITE[0]} à H + ${FENETRE_SATELLITE[1]} min)` };
   }
-  const enCours = passages.find((p) => EN_COURS.has(p.status));
+  const enCours = passageEnCours(passages, maintenant, DUREE_MAX_MINUTES.satellite);
   if (enCours) return { action: "attendre", raison: "passage en attente ou en cours" };
   const limite = maintenant.getTime() - ECART_SATELLITE_MINUTES * 60e3;
   if (passages.some((p) => Date.parse(p.created_at) > limite)) {
@@ -218,7 +254,7 @@ export function deciderModele({ cle, modele, latest, complement = null, passages
   if (miens[0] && miens[0].conclusion === "skipped" && maintenant.getTime() - Date.parse(miens[0].created_at) < ATTENTE_SAUTE_MINUTES * 60e3) {
     return { action: "rien", raison: `dernier passage sauté (Cloudflare pas allumé) : un essai par ${ATTENTE_SAUTE_MINUTES} min` };
   }
-  const enCours = miens.find((p) => EN_COURS.has(p.status));
+  const enCours = passageEnCours(miens, maintenant, DUREE_MAX_MINUTES.modeles);
   if (enCours) return { action: "attendre", raison: `passage en cours (${enCours.display_title})` };
 
   const cible = calculCible(modele, latest);

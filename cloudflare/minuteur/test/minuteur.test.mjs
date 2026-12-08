@@ -211,9 +211,10 @@ test("dans la fenêtre et sans passage, stations.yml est lancé", () => {
 });
 
 for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
-  test(`un passage de stations ${status} n'est jamais doublé, même vieux`, () => {
+  test(`un passage de stations ${status} n'est pas doublé, même commencé il y a plus de ${ECART_STATIONS_MINUTES} minutes`, () => {
     const maintenant = A(25);
-    const d = deciderStations({ passages: [passageStations(120, maintenant, status)], maintenant });
+    // Plus vieux que l'écart, mais pas encore tenu pour perdu (voir les passages fantômes, plus bas).
+    const d = deciderStations({ passages: [passageStations(PERDU_EN_FILE_MINUTES - 1, maintenant, status)], maintenant });
     assert.equal(d.action, "attendre");
   });
 }
@@ -299,7 +300,9 @@ test("vent.yml et stations.yml se lancent chacun pour soi dans le même tour", a
 
 test("un passage de vent.yml en cours ne retient pas stations.yml, et inversement", async () => {
   const maintenant = A(25);
-  let { env, lances } = fauxServeursDeux({ ventPrets: false, passagesVent: [{ ...passage("Vent", 3, "in_progress", null) }] });
+  // Commencé 3 minutes avant ce tour-ci (un passage vieux de plusieurs jours serait tenu pour perdu).
+  const vent = { ...passage("Vent", 3, "in_progress", null), created_at: new Date(maintenant.getTime() - 3 * 60e3).toISOString() };
+  let { env, lances } = fauxServeursDeux({ ventPrets: false, passagesVent: [vent] });
   assert.equal((await tour(env, maintenant)).action, "attendre");
   assert.deepEqual(lances(), ["stations.yml/dispatches"]);
   ({ env, lances } = fauxServeursDeux({ ventPrets: false, passagesStations: [passageStations(3, maintenant, "in_progress")] }));
@@ -364,7 +367,7 @@ test("satellite : sans passage récent, le tour lance un passage (qui attendra l
 test("satellite : jamais de second lancement si un passage attend ou tourne, quel que soit son déclencheur", () => {
   for (const status of ["queued", "in_progress", "waiting", "requested", "pending"]) {
     for (const event of ["workflow_dispatch", "schedule"]) {
-      const d = deciderSatellite({ passages: [passageSatellite(30, S(20), status, event)], maintenant: S(20) });
+      const d = deciderSatellite({ passages: [passageSatellite(PERDU_EN_FILE_MINUTES - 1, S(20), status, event)], maintenant: S(20) });
       assert.equal(d.action, "attendre", `${status} ${event}`);
     }
   }
@@ -651,4 +654,75 @@ test("un tour reste sous 50 sous-requêtes, avec vent, stations, satellite et le
   // + 1 lecture de l'index par la liaison de service (pas un fetch global).
   assert.ok(appels.length + 1 <= 50, `${appels.length + 1} sous-requêtes`);
   console.log(`sous-requêtes d'un tour chargé : ${appels.length + 1}`);
+});
+
+// --- Passages fantômes de GitHub : un passage ne retient que le temps qu'un vrai passage peut attendre ou tourner -----------------
+
+import { DUREE_MAX_MINUTES, PERDU_EN_FILE_MINUTES, passageEnCours } from "../src/minuteur.js";
+
+const F = new Date("2026-12-08T14:20:00Z");
+const depuis = (minutes, status, extra = {}) => ({ status, created_at: new Date(F.getTime() - minutes * 60e3).toISOString(), ...extra });
+
+test(`un passage pas encore commencé retient ${PERDU_EN_FILE_MINUTES} minutes, puis il est tenu pour perdu, quel que soit le workflow`, () => {
+  for (const status of ["queued", "waiting", "requested", "pending"]) {
+    for (const [cle, duree] of Object.entries(DUREE_MAX_MINUTES)) {
+      assert.ok(passageEnCours([depuis(PERDU_EN_FILE_MINUTES - 1, status)], F, duree), `${status} ${cle}`);
+      assert.equal(passageEnCours([depuis(PERDU_EN_FILE_MINUTES, status)], F, duree), undefined, `${status} ${cle}`);
+    }
+  }
+});
+
+test("un passage commencé retient jusqu'à la durée la plus longue de son workflow, puis il est tenu pour perdu", () => {
+  for (const [cle, duree] of Object.entries(DUREE_MAX_MINUTES)) {
+    assert.ok(passageEnCours([depuis(duree - 1, "in_progress")], F, duree), cle);
+    assert.equal(passageEnCours([depuis(duree, "in_progress")], F, duree), undefined, cle);
+  }
+});
+
+test("un passage terminé ne retient pas ; un passage relancé compte depuis son dernier essai ; un départ illisible retient", () => {
+  assert.equal(passageEnCours([depuis(1, "completed", { conclusion: "success" })], F, DUREE_MAX_MINUTES.satellite), undefined);
+  // Relancé : created_at reste celui du premier essai, run_started_at est celui du dernier.
+  const relance = depuis(600, "queued", { run_started_at: new Date(F.getTime() - 2 * 60e3).toISOString() });
+  assert.equal(passageEnCours([relance], F, DUREE_MAX_MINUTES.satellite), relance);
+  assert.ok(passageEnCours([{ status: "queued", created_at: "pas une date" }], F, DUREE_MAX_MINUTES.satellite));
+  assert.ok(passageEnCours([{ status: "in_progress" }], F, DUREE_MAX_MINUTES.satellite));
+  // Un fantôme devant un vrai passage ne le cache pas.
+  const vrai = depuis(3, "in_progress");
+  assert.equal(passageEnCours([depuis(300, "queued"), vrai], F, DUREE_MAX_MINUTES.satellite), vrai);
+});
+
+test("les deux fantômes du 7 décembre 2026 ne retiennent plus le satellite ni les stations", () => {
+  // Lancés à 19 h 20 min 13 s UTC, restés "queued" sans aucun travail ; GitHub refusait de les annuler (409).
+  const fantome = { status: "queued", conclusion: null, event: "workflow_dispatch", created_at: "2026-12-07T19:20:13Z", run_started_at: "2026-12-07T19:20:13Z" };
+  const reussi = { status: "completed", conclusion: "success", event: "workflow_dispatch", created_at: "2026-12-07T19:00:13Z" };
+  const satellite = (quand) => deciderSatellite({ passages: [fantome, reussi], maintenant: new Date(quand) }).action;
+  const stations = (quand) => deciderStations({ passages: [fantome], maintenant: new Date(quand) }).action;
+  // Moins de 30 minutes après : il peut encore être un vrai passage en file, le minuteur attend.
+  assert.equal(satellite("2026-12-07T19:40:00Z"), "attendre");
+  assert.equal(stations("2026-12-07T19:50:00Z"), "attendre");
+  // Au-delà, et le lendemain : tenu pour perdu, le minuteur relance.
+  assert.equal(satellite("2026-12-07T20:00:00Z"), "lancer");
+  assert.equal(stations("2026-12-07T19:55:00Z"), "lancer");
+  assert.equal(satellite("2026-12-08T14:20:00Z"), "lancer");
+  assert.equal(stations("2026-12-08T14:25:00Z"), "lancer");
+});
+
+test("satellite : un tour relance satellite.yml derrière un fantôme", async () => {
+  const fantome = { status: "queued", conclusion: null, event: "workflow_dispatch", created_at: "2026-12-07T19:20:13Z", run_started_at: "2026-12-07T19:20:13Z" };
+  const { env, lances } = fauxServeursSatellite({ passagesSatellite: [fantome] });
+  assert.equal((await tour(env, F)).satellite.action, "lancer");
+  assert.deepEqual(lances(), ["satellite.yml/dispatches"]);
+});
+
+test("vent et modèles : un passage en file depuis longtemps ne retient plus, un passage commencé dans ses délais si", () => {
+  const vent = (p) => decider({ icon: icon("2026-11-22T06:00:00Z"), cams: CAMS, index: index("2026-11-22T00:00Z"), passages: [p], maintenant: MAINTENANT }).action;
+  assert.equal(vent(passage("Vent", PERDU_EN_FILE_MINUTES - 1, "queued", null)), "attendre");
+  assert.equal(vent(passage("Vent", PERDU_EN_FILE_MINUTES, "queued", null)), "lancer");
+  assert.equal(vent(passage("Vent", DUREE_MAX_MINUTES.vent - 1, "in_progress", null)), "attendre");
+  assert.equal(vent(passage("Vent", DUREE_MAX_MINUTES.vent, "in_progress", null)), "lancer");
+  const modele = (p) => decide("ifs", { latest: latest("2026-12-03T00:00:00Z"), passages: [p] }).action;
+  assert.equal(modele(passageModele("ifs 2026-12-02T18:00Z", PERDU_EN_FILE_MINUTES - 1, "queued", null)), "attendre");
+  assert.equal(modele(passageModele("ifs 2026-12-02T18:00Z", PERDU_EN_FILE_MINUTES, "queued", null)), "lancer");
+  assert.equal(modele(passageModele("ifs 2026-12-02T18:00Z", DUREE_MAX_MINUTES.modeles - 1, "in_progress", null)), "attendre");
+  assert.equal(modele(passageModele("ifs 2026-12-02T18:00Z", DUREE_MAX_MINUTES.modeles, "in_progress", null)), "lancer");
 });
